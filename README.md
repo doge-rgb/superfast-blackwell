@@ -1,10 +1,10 @@
 # superfast-blackwell
 
-A C++20 and CUDA inference engine for the 33.12 GiB `Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt` pack with an embedded DFlash2 drafter. The build targets the ARM64 RTX Spark N1X (48 SMs, 24 MiB L2, 120 GiB unified memory) and produces native `sm_121a` code. It implements the pack reader, tokenizer, model, sampler, scheduler and HTTP server locally.
+A bare-metal C++20 and CUDA (`sm_121a`) inference engine for `Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt` with an embedded DFlash2 drafter, built from scratch for ARM64 RTX Spark N1X (48 SMs, 24 MiB L2, 120 GiB unified memory) with its own pack reader, tokenizer, kernels, sampler, scheduler, and HTTP server.
 
-**Measured December 26–27, 2026 on `Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt` + DFlash2 (`sm_121a`, INT8 KV, `temperature=0`).**
+[Basalt](https://github.com/jesdga95/basalt) is currently the fastest local inference framework on this hardware. Below is a direct head-to-head comparison of `superfast-blackwell` against Basalt v0.10.0 on the exact same model pack (`INT8` KV cache, `temperature=0`, DFlash2 enabled).
 
-| Benchmark (Superfast vs Basalt v0.10.0) | Superfast | Basalt v0.10.0 | Speedup / Delta |
+| Benchmark (Superfast vs [Basalt](https://github.com/jesdga95/basalt) v0.10.0) | Superfast | Basalt v0.10.0 | Speedup / Delta |
 |---|---:|---:|---:|
 | Ready time (matched 32-slot / default HTTP) | **8.45 s** / **8.40 s** (`1.12 s` in-process) | 21.10 s / 21.35 s | **2.50× – 2.54× faster** (`15×–20×` in-process) |
 | Peak unified memory (matched 32-slot / default) | **38.71 GiB** / **39.00 GiB** | 63.29 GiB / 56.43 GiB | **-24.58 GiB** / **-17.43 GiB** |
@@ -143,7 +143,7 @@ python3 bench/verify_live_agent_tools.py
 python3 bench/verify_live_agent_tools.py --claude --codex --report build/agent-tools.json
 ```
 
-The [live report](bench/results/live_agent_tools.json) records 13/13 checks on December 27, 2026, including both CLIs. These checks exercise real inference, Anthropic JSON and SSE, cached token accounting, parallel results, thinking signatures, multiline edits, typed values, Chat Completions and Responses continuations with function and custom patch outputs.
+The [live report](bench/results/live_agent_tools.json) records 13/13 checks, including both CLIs. These checks exercise real inference, Anthropic JSON and SSE, cached token accounting, parallel results, thinking signatures, multiline edits, typed values, Chat Completions and Responses continuations with function and custom patch outputs.
 
 The frontend regression suites include 1,223 tokenizer checks and 8,811 mocked HTTP checks covering concurrent requests, Claude Code beta fields, prompt stability, usage accounting and eviction. The live tools script discovers CLI binaries on `PATH` or accepts `CLAUDE_BIN` and `CODEX_BIN` overrides.
 
