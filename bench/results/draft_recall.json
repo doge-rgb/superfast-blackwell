@@ -1,0 +1,84 @@
+{
+  "vocabulary": 248320,
+  "sample": "Every eighth DFlash2 invocation, all seven positions, screened planner, graphs off",
+  "reference": "Full GPU Q8_0 logits, CPU sort with lower ID first on ties and FP64 log-sum-exp",
+  "normalizer_error": "Absolute difference in screened winner log probability, including rescore rounding",
+  "fixtures": {
+    "short_chat": {
+      "prompt_tokens": 60,
+      "rows": 91,
+      "screen_top1_matches": 91,
+      "screen_top16_hits": 1418,
+      "screen_top16_recall": 0.9739011,
+      "screen_mean_abs_normalizer_error": 0.007957722006258813,
+      "screen_max_abs_normalizer_error": 0.07144704845,
+      "full_top16_rank_matches": 1456,
+      "full_max_abs_logprob_error": 1.095230608e-06
+    },
+    "long_code": {
+      "prompt_tokens": 91,
+      "rows": 175,
+      "screen_top1_matches": 175,
+      "screen_top16_hits": 2777,
+      "screen_top16_recall": 0.99178571,
+      "screen_mean_abs_normalizer_error": 0.0031869496799734375,
+      "screen_max_abs_normalizer_error": 0.01699774226,
+      "full_top16_rank_matches": 2800,
+      "full_max_abs_logprob_error": 1.119520114e-06
+    },
+    "structured_json_sql": {
+      "prompt_tokens": 112,
+      "rows": 147,
+      "screen_top1_matches": 147,
+      "screen_top16_hits": 2210,
+      "screen_top16_recall": 0.93962585,
+      "screen_mean_abs_normalizer_error": 0.0030315405116510224,
+      "screen_max_abs_normalizer_error": 0.1534856348,
+      "full_top16_rank_matches": 2352,
+      "full_max_abs_logprob_error": 2.622346827e-06
+    },
+    "reasoning": {
+      "prompt_tokens": 88,
+      "rows": 98,
+      "screen_top1_matches": 98,
+      "screen_top16_hits": 1163,
+      "screen_top16_recall": 0.74170918,
+      "screen_mean_abs_normalizer_error": 0.002302576373254805,
+      "screen_max_abs_normalizer_error": 0.09901654865,
+      "full_top16_rank_matches": 1568,
+      "full_max_abs_logprob_error": 2.896717398e-06
+    },
+    "long_ctx_12k_decode": {
+      "prompt_tokens": 12406,
+      "rows": 182,
+      "screen_top1_matches": 182,
+      "screen_top16_hits": 2759,
+      "screen_top16_recall": 0.94745879,
+      "screen_mean_abs_normalizer_error": 0.00991725426733591,
+      "screen_max_abs_normalizer_error": 0.08923045856,
+      "full_top16_rank_matches": 2912,
+      "full_max_abs_logprob_error": 2.191365397e-06
+    },
+    "long_ctx_32k_decode": {
+      "prompt_tokens": 33148,
+      "rows": 189,
+      "screen_top1_matches": 189,
+      "screen_top16_hits": 2823,
+      "screen_top16_recall": 0.93353175,
+      "screen_mean_abs_normalizer_error": 0.008989030523131046,
+      "screen_max_abs_normalizer_error": 0.04580697587,
+      "full_top16_rank_matches": 3024,
+      "full_max_abs_logprob_error": 1.945004701e-06
+    }
+  },
+  "total": {
+    "rows": 882,
+    "screen_top1_matches": 882,
+    "screen_top16_hits": 13150,
+    "screen_top16_recall": 0.93183107,
+    "screen_mean_abs_normalizer_error": 0.006187103040684215,
+    "screen_max_abs_normalizer_error": 0.1534856348,
+    "full_top16_rank_matches": 14112,
+    "full_max_abs_logprob_error": 2.896717398e-06
+  }
+}

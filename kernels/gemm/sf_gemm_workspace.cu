@@ -1,0 +1,403 @@
+// kernels/gemm/sf_gemm_workspace.cu — Workspace Allocation & Lossless sm_121a Tensor Core Weight Pre-Swizzler
+
+#include "sf_gemm_common.cuh"
+
+#include <cstdio>
+#include <cstdlib>
+#include <unordered_set>
+
+namespace sf::kernels {
+
+namespace {
+
+using namespace gemm_internal;
+
+// Helper to extract unsigned 6-bit value [0..63] at index k in [0..255] of a Q6_K superblock
+__device__ __forceinline__ uint8_t q6k_extract_u6(const BlockQ6_K& blk, int k) {
+    const int half_idx = k >> 7;          // 0 or 1 (128-element half)
+    const int rem128   = k & 127;
+    const int quad     = rem128 >> 5;     // 0..3 (32-element quadrant)
+    const int l        = rem128 & 31;     // 0..31
+
+    const uint8_t ql_byte = blk.ql[half_idx * 64 + ((quad & 1) * 32) + l];
+    const uint8_t low4    = (quad >= 2) ? (ql_byte >> 4) : (ql_byte & 0x0Fu);
+    const uint8_t qh_byte = blk.qh[half_idx * 32 + l];
+    const uint8_t high2   = (qh_byte >> (2 * quad)) & 0x03u;
+    return static_cast<uint8_t>(low4 | (high2 << 4));
+}
+
+// GPU Kernel: Losslessly pre-swizzle raw GGUF Q8_0 [rows, cols] -> SwizzledQ8_0 (1.000x bytes!)
+// Grid: (cols / 32, rows / 16), Block: 32 threads (1 warp)
+__global__ void repack_q8_0_swizzled_kernel(const uint8_t* __restrict__ raw_bytes,
+                                            uint4* __restrict__ out_frags,
+                                            uint32_t* __restrict__ out_scales,
+                                            int rows, int cols) {
+    const int kb   = static_cast<int>(blockIdx.x);
+    const int rt   = static_cast<int>(blockIdx.y);
+    const int lane = static_cast<int>(threadIdx.x);
+    const int g    = lane >> 2;  // 0..7
+    const int t    = lane & 3;   // 0..3
+
+    const int num_kb = cols / 32;
+    const size_t row_bytes = static_cast<size_t>(num_kb) * sizeof(BlockQ8_0);
+
+    const int r0 = rt * 16 + g;
+    const int r1 = r0 + 8;
+
+    const BlockQ8_0* b0 = reinterpret_cast<const BlockQ8_0*>(raw_bytes + static_cast<size_t>(r0) * row_bytes) + kb;
+    const BlockQ8_0* b1 = reinterpret_cast<const BlockQ8_0*>(raw_bytes + static_cast<size_t>(r1) * row_bytes) + kb;
+
+    auto pack4 = [](const int8_t* p) -> uint32_t {
+        return (static_cast<uint32_t>(static_cast<uint8_t>(p[0])))
+             | (static_cast<uint32_t>(static_cast<uint8_t>(p[1])) << 8)
+             | (static_cast<uint32_t>(static_cast<uint8_t>(p[2])) << 16)
+             | (static_cast<uint32_t>(static_cast<uint8_t>(p[3])) << 24);
+    };
+
+    uint4 frag;
+    frag.x = pack4(b0->qs + 4 * t);
+    frag.y = pack4(b1->qs + 4 * t);
+    frag.z = pack4(b0->qs + 16 + 4 * t);
+    frag.w = pack4(b1->qs + 16 + 4 * t);
+
+    const size_t tile_blk_idx = static_cast<size_t>(rt) * num_kb + kb;
+    out_frags[tile_blk_idx * 32 + lane] = frag;
+
+    if (t == 0) {
+        out_scales[tile_blk_idx * 8 + g] = static_cast<uint32_t>(b0->d) | (static_cast<uint32_t>(b1->d) << 16);
+    }
+}
+
+// Quantize each 16-element group to the lowest-error of three UE4M3
+// scales, then scatter the codes into native m16n8k64 fragment order.
+__global__ __launch_bounds__(128)
+void build_draft_nvfp4_head_kernel(const uint8_t* __restrict__ raw_q8_bytes,
+                                   uint32_t* __restrict__ fragments,
+                                   uint8_t* __restrict__ scales) {
+    const int v = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int kb = tid >> 2;
+    const int sub = tid & 3;
+    const BlockQ8_0* row_q8 = reinterpret_cast<const BlockQ8_0*>(
+        raw_q8_bytes + static_cast<size_t>(v) * 64ULL * sizeof(BlockQ8_0));
+    const BlockQ8_0& bq = row_q8[tid >> 1];
+    const int half16    = (tid & 1) << 4;
+    const float dw      = fp16_bits_to_f32(bq.d) * kDraftWeightScale;
+
+    float w[16];
+    float bmax = 0.0f;
+
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const float val = dw * static_cast<float>(bq.qs[half16 + j]);
+        w[j] = val;
+        bmax = fmaxf(bmax, fabsf(val));
+
+    }
+
+    const uint8_t sb_init = static_cast<uint8_t>(
+        __nv_cvt_float_to_fp8(bmax * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3)) & 0x7Fu;
+    const int c_mid = (sb_init == 0x7Fu) ? 0x7Eu : static_cast<int>(sb_init);
+
+    uint8_t  best_sb   = 0u;
+    uint32_t best_w[2] = {0u, 0u};
+    float    best_err2 = 1e38f;
+
+    #pragma unroll
+    for (int delta = -1; delta <= 1; ++delta) {
+        const int cand_i   = min(126, max(0, c_mid + delta));
+        const uint8_t cand = static_cast<uint8_t>(cand_i);
+        const float sd     = ue4m3_to_f32(cand);
+        const float inv    = (sd > 0.0f) ? (1.0f / sd) : 0.0f;
+        uint32_t qw[2];
+        pack_e2m1_sub16(w, inv, qw);
+
+        float err2 = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t code = (qw[(j & 7) >> 2] >> (8 * (j & 3) + (j >= 8 ? 4 : 0))) & 15u;
+            const float mag     = e2m1_mag_f32(code) * sd;
+            const float deq     = (code & 8u) ? -mag : mag;
+            const float diff    = w[j] - deq;
+            err2 += diff * diff;
+        }
+        if (err2 < best_err2) {
+            best_err2 = err2;
+            best_sb   = cand;
+            best_w[0] = qw[0];
+            best_w[1] = qw[1];
+        }
+    }
+
+    const int tile = (v >> 4) * 32 + kb;
+    const int group = v & 7;
+    const int high = (v >> 3) & 1;
+    const int lane = group * 4 + 2 * (sub & 1);
+    // Each lane holds [lo K lo row, lo K hi row, hi K lo row, hi K hi row].
+    uint32_t* dst = fragments + (tile * 32 + lane) * 4 + high + (sub & 2);
+    dst[0] = best_w[0];
+    dst[4] = best_w[1];
+    scales[(tile * 16 + group * 2 + high) * 4 + sub] = best_sb;
+}
+
+// GPU Kernel: Losslessly pre-swizzle raw GGUF Q6_K [rows, cols] -> SwizzledQ6_K (1.000x bytes!)
+// Grid: (cols / 256, rows / 16), Block: 32 threads (1 warp)
+__global__ void repack_q6_k_swizzled_kernel(const uint8_t* __restrict__ raw_bytes,
+                                            uint2* __restrict__ out_ql,
+                                            uint32_t* __restrict__ out_qh,
+                                            uint32_t* __restrict__ out_sc,
+                                            uint32_t* __restrict__ out_d,
+                                            int rows, int cols) {
+    const int sb   = static_cast<int>(blockIdx.x);
+    const int rt   = static_cast<int>(blockIdx.y);
+    const int lane = static_cast<int>(threadIdx.x);
+    const int g    = lane >> 2;  // 0..7
+    const int t    = lane & 3;   // 0..3
+
+    const int num_sb = cols / 256;
+    const size_t row_bytes = static_cast<size_t>(num_sb) * sizeof(BlockQ6_K);
+
+    const int r0 = rt * 16 + g;
+    const int r1 = r0 + 8;
+
+    const BlockQ6_K& b0 = *(reinterpret_cast<const BlockQ6_K*>(raw_bytes + static_cast<size_t>(r0) * row_bytes) + sb);
+    const BlockQ6_K& b1 = *(reinterpret_cast<const BlockQ6_K*>(raw_bytes + static_cast<size_t>(r1) * row_bytes) + sb);
+
+    const size_t tile_sb_idx = static_cast<size_t>(rt) * num_sb + sb;
+
+    if (t == 0) {
+        out_d[tile_sb_idx * 8 + g] = static_cast<uint32_t>(b0.d) | (static_cast<uint32_t>(b1.d) << 16);
+    }
+
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const int k_s0 = 32 * p + 4 * t;
+        const int k_s1 = 32 * p + 16 + 4 * t;
+
+        uint32_t ql_x = 0, ql_y = 0, qh_w = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t u_s0_g  = q6k_extract_u6(b0, k_s0 + j);
+            const uint8_t u_s0_g8 = q6k_extract_u6(b1, k_s0 + j);
+            const uint8_t u_s1_g  = q6k_extract_u6(b0, k_s1 + j);
+            const uint8_t u_s1_g8 = q6k_extract_u6(b1, k_s1 + j);
+
+            const uint32_t b_ql0 = (u_s0_g & 0x0Fu) | ((u_s0_g8 & 0x0Fu) << 4);
+            const uint32_t b_ql1 = (u_s1_g & 0x0Fu) | ((u_s1_g8 & 0x0Fu) << 4);
+            const uint32_t b_qh  = ((u_s0_g >> 4) & 0x03u)
+                                 | (((u_s0_g8 >> 4) & 0x03u) << 2)
+                                 | (((u_s1_g >> 4) & 0x03u) << 4)
+                                 | (((u_s1_g8 >> 4) & 0x03u) << 6);
+
+            ql_x |= (b_ql0 << (8 * j));
+            ql_y |= (b_ql1 << (8 * j));
+            qh_w |= (b_qh  << (8 * j));
+        }
+
+        const size_t pair_idx = tile_sb_idx * 8 + p;
+        out_ql[pair_idx * 32 + lane] = make_uint2(ql_x, ql_y);
+        out_qh[pair_idx * 32 + lane] = qh_w;
+
+        if (t == 0) {
+            const uint32_t sc_pack = (static_cast<uint32_t>(static_cast<uint8_t>(b0.scales[2 * p])))
+                                   | (static_cast<uint32_t>(static_cast<uint8_t>(b1.scales[2 * p])) << 8)
+                                   | (static_cast<uint32_t>(static_cast<uint8_t>(b0.scales[2 * p + 1])) << 16)
+                                   | (static_cast<uint32_t>(static_cast<uint8_t>(b1.scales[2 * p + 1])) << 24);
+            out_sc[pair_idx * 8 + g] = sc_pack;
+        }
+    }
+}
+
+struct PendingLinear {
+    const LinearWeight* w;
+};
+
+void collect_cacheable_weights(const ModelWeights& m, std::vector<const LinearWeight*>& out) {
+    std::unordered_set<const void*> seen;
+    auto push = [&](const LinearWeight& lw) {
+        if (!lw.data || lw.rows <= 0 || lw.cols <= 0) return;
+        if (lw.dtype == TensorDType::Q6_K) {
+            if ((lw.rows % 16) != 0 || (lw.cols % 256) != 0) return;
+        } else if (lw.dtype == TensorDType::Q8_0) {
+            if ((lw.rows % 16) != 0 || (lw.cols % 32) != 0) return;
+        } else {
+            return;
+        }
+        if (seen.insert(lw.data).second) {
+            out.push_back(&lw);
+        }
+    };
+
+    // Cache LM head (Q8_0 [248320, 2048] -> 540 MB in high-BW cudaMalloc!)
+    // Note: token_embd is only row-gathered (16-64 rows * 2KB), so we don't duplicate token_embd unless aliased to lm_head.
+    push(m.lm_head);
+
+    for (int l = 0; l < kNumLayers; ++l) {
+        const auto& tl = m.layers[l];
+        if (!tl.is_qsa) {
+            push(tl.gdn.attn_qkv);
+            push(tl.gdn.attn_gate);
+            push(tl.gdn.ssm_out);
+        } else {
+            push(tl.qsa.attn_q);
+            push(tl.qsa.attn_k);
+            push(tl.qsa.attn_v);
+            push(tl.qsa.attn_output);
+        }
+        push(tl.moe.shexp_gate);
+        push(tl.moe.shexp_up);
+        push(tl.moe.shexp_down);
+    }
+}
+
+} // namespace
+
+bool gemm_init_workspace(const ModelWeights& weights, int max_tokens, GemmWeightCache** out_cache,
+                         void** out_workspace, size_t* out_workspace_bytes, cudaStream_t stream) {
+    (void)max_tokens; // Chunked internally at kWorkspaceChunkM (512) so any max_tokens works in fixed L2-friendly memory!
+
+    if (out_cache) *out_cache = nullptr;
+    if (out_workspace) *out_workspace = nullptr;
+    if (out_workspace_bytes) *out_workspace_bytes = 0;
+
+    size_t ws_bytes = 0;
+    make_workspace_view(nullptr, &ws_bytes);
+
+    void* d_ws = nullptr;
+    if (cudaMalloc(&d_ws, ws_bytes) != cudaSuccess || !d_ws) {
+        return false;
+    }
+    if (cudaMemsetAsync(d_ws, 0, ws_bytes, stream) != cudaSuccess) {
+        cudaFree(d_ws);
+        return false;
+    }
+
+    auto* cache = new GemmWeightCache();
+    cache->ws_host = make_workspace_view(d_ws, nullptr);
+
+    // Collect all unique Q6_K and Q8_0 (lm_head) matrices present in `weights` and pack into one contiguous cudaMalloc slab
+    std::vector<const LinearWeight*> to_pack;
+    collect_cacheable_weights(weights, to_pack);
+
+    // The verifier always uses Q8_0. Allow a full-vocabulary draft comparison
+    // without reserving the optional screening planes or changing graph replay.
+    const char* exact = std::getenv("SF_EXACT_DRAFT_HEAD");
+    const bool use_screen = !(exact && exact[0] == '1' && !exact[1]);
+    size_t total_cache_bytes = 0;
+    for (const LinearWeight* lw : to_pack) {
+        if (lw->dtype == TensorDType::Q8_0) {
+            const size_t n_tiles = static_cast<size_t>(lw->rows / 16) * static_cast<size_t>(lw->cols / 32);
+            total_cache_bytes += align256(n_tiles * 32 * sizeof(uint4));
+            total_cache_bytes += align256(n_tiles * 8 * sizeof(uint32_t));
+            if (use_screen && lw->rows >= 32768 && lw->rows <= 262144 && (lw->rows % 128) == 0 && lw->cols == kHiddenSize) {
+                total_cache_bytes += align256(static_cast<size_t>(lw->rows) * 1024);
+                total_cache_bytes += align256(static_cast<size_t>(lw->rows) * 128);
+            }
+        } else if (lw->dtype == TensorDType::Q6_K) {
+            const size_t n_pairs = static_cast<size_t>(lw->rows / 16) * static_cast<size_t>(lw->cols / 256) * 8ULL;
+            const size_t n_sb_t  = static_cast<size_t>(lw->rows / 16) * static_cast<size_t>(lw->cols / 256);
+            total_cache_bytes += align256(n_pairs * 32 * sizeof(uint2));
+            total_cache_bytes += align256(n_pairs * 32 * sizeof(uint32_t));
+            total_cache_bytes += align256(n_pairs * 8 * sizeof(uint32_t));
+            total_cache_bytes += align256(n_sb_t  * 8 * sizeof(uint32_t));
+        }
+    }
+
+    if (total_cache_bytes > 0) {
+        uint8_t* slab = nullptr;
+        if (cudaMalloc(&slab, total_cache_bytes) == cudaSuccess && slab != nullptr) {
+            cache->device_allocs.push_back(slab);
+            size_t off = 0;
+            auto carve_slab = [&](size_t bytes) -> void* {
+                void* p = slab + off;
+                off += align256(bytes);
+                return p;
+            };
+
+            for (const LinearWeight* lw : to_pack) {
+                if (lw->dtype == TensorDType::Q8_0) {
+                    const int rt = lw->rows / 16;
+                    const int kb = lw->cols / 32;
+                    const size_t n_tiles = static_cast<size_t>(rt) * kb;
+                    auto* d_frags  = static_cast<uint4*>(carve_slab(n_tiles * 32 * sizeof(uint4)));
+                    auto* d_scales = static_cast<uint32_t*>(carve_slab(n_tiles * 8 * sizeof(uint32_t)));
+
+                    dim3 grid(kb, rt);
+                    repack_q8_0_swizzled_kernel<<<grid, 32, 0, stream>>>(
+                        static_cast<const uint8_t*>(lw->data), d_frags, d_scales, lw->rows, lw->cols);
+
+                    SwizzledQ8_0 entry{};
+                    entry.frags  = d_frags;
+                    entry.scales = d_scales;
+                    entry.rows   = lw->rows;
+                    entry.cols   = lw->cols;
+                    cache->q80_map[lw->data] = entry;
+
+                    if (use_screen && lw->rows >= 32768 && lw->rows <= 262144 && (lw->rows % 128) == 0 && lw->cols == kHiddenSize) {
+                        auto* frags = static_cast<uint4*>(carve_slab(static_cast<size_t>(lw->rows) * 1024));
+                        auto* scales = static_cast<uint32_t*>(carve_slab(static_cast<size_t>(lw->rows) * 128));
+                        build_draft_nvfp4_head_kernel<<<lw->rows, 128, 0, stream>>>(
+                            static_cast<const uint8_t*>(lw->data), reinterpret_cast<uint32_t*>(frags),
+                            reinterpret_cast<uint8_t*>(scales));
+                        cache->draft_head_map[lw->data] = DraftNvfp4Head{frags, scales};
+                    }
+                } else if (lw->dtype == TensorDType::Q6_K) {
+                    const int rt = lw->rows / 16;
+                    const int sb = lw->cols / 256;
+                    const size_t n_sb_t  = static_cast<size_t>(rt) * sb;
+                    const size_t n_pairs = n_sb_t * 8ULL;
+
+                    auto* d_ql = static_cast<uint2*>(carve_slab(n_pairs * 32 * sizeof(uint2)));
+                    auto* d_qh = static_cast<uint32_t*>(carve_slab(n_pairs * 32 * sizeof(uint32_t)));
+                    auto* d_sc = static_cast<uint32_t*>(carve_slab(n_pairs * 8 * sizeof(uint32_t)));
+                    auto* d_d  = static_cast<uint32_t*>(carve_slab(n_sb_t  * 8 * sizeof(uint32_t)));
+
+                    dim3 grid(sb, rt);
+                    repack_q6_k_swizzled_kernel<<<grid, 32, 0, stream>>>(
+                        static_cast<const uint8_t*>(lw->data), d_ql, d_qh, d_sc, d_d, lw->rows, lw->cols);
+
+                    SwizzledQ6_K entry{};
+                    entry.ql_swiz = d_ql;
+                    entry.qh_swiz = d_qh;
+                    entry.sc_swiz = d_sc;
+                    entry.d_swiz  = d_d;
+                    entry.rows    = lw->rows;
+                    entry.cols    = lw->cols;
+                    cache->q6k_map[lw->data] = entry;
+                }
+            }
+        } else {
+            // Clear sticky error if optional cache slab couldn't fit; direct zero-copy path still works 100%!
+            cudaGetLastError();
+        }
+    }
+
+    cudaError_t sync_err = cudaStreamSynchronize(stream);
+    if (sync_err != cudaSuccess) {
+        gemm_free_workspace(cache, d_ws);
+        return false;
+    }
+
+    if (out_cache) *out_cache = cache;
+    else {
+        for (void* p : cache->device_allocs) cudaFree(p);
+        delete cache;
+    }
+    if (out_workspace) *out_workspace = d_ws;
+    if (out_workspace_bytes) *out_workspace_bytes = ws_bytes;
+    return true;
+}
+
+void gemm_free_workspace(GemmWeightCache* cache, void* workspace) {
+    if (cache) {
+        for (void* p : cache->device_allocs) {
+            if (p) cudaFree(p);
+        }
+        delete cache;
+    }
+    if (workspace) {
+        cudaFree(workspace);
+    }
+}
+
+} // namespace sf::kernels

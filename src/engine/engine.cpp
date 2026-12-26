@@ -1,0 +1,2267 @@
+// ============================================================================
+// src/engine/engine.cpp — Superfast-Blackwell Master Inference Runtime,
+//   Full-Model CUDA Graph Manager, Hybrid Speculative Tree Orchestrator,
+//   Prefix Checkpoint Cache, and Continuous Multi-Stream Batching Scheduler
+// ============================================================================
+
+#include "sf_engine.hpp"
+
+#include "engine_kernels.cuh"
+#include "gumbel_sampler.cuh"
+#include "prefix_cache.hpp"
+#include "suffix_automaton.hpp"
+#include "tree_planner.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <future>
+#include <mutex>
+#include <random>
+#include <thread>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace sf {
+
+
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+inline double elapsed_ms(Clock::time_point a, Clock::time_point b) noexcept {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+// Canonical decode/tree buckets supported by `EngineGpuBuffers` (M = 1..64)
+constexpr std::array<int, 11> kEngineCaptureBuckets = {
+    1, 2, 4, 8, 12, 16, 20, 24, 32, 48, 64
+};
+
+inline int bucket_index(int M) noexcept {
+    for (size_t i = 0; i < kEngineCaptureBuckets.size(); ++i) {
+        if (kEngineCaptureBuckets[i] == M) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+inline int clamp_decode_bucket(int M) noexcept {
+    for (int b : kEngineCaptureBuckets) {
+        if (M <= b) return b;
+    }
+    return 64;
+}
+
+inline kernels::KvPrecision parse_kv_precision(const std::string& s) noexcept {
+    if (s == "fp8" || s == "e4m3" || s == "mxfp8") return kernels::KvPrecision::FP8;
+    if (s == "bf16" || s == "fp16" || s == "f16")  return kernels::KvPrecision::BF16;
+    return kernels::KvPrecision::INT8;
+}
+
+inline bool request_needs_full_logits(const SamplingParams& sp) noexcept {
+    if (std::isfinite(sp.temperature) && sp.temperature > 0.0f) return true;
+    if (sp.logprobs >= 0) return true;
+    if (sp.penalty_last_n > 0 &&
+        ((sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f) ||
+         sp.frequency_penalty != 0.0f ||
+         sp.presence_penalty != 0.0f)) {
+        return true;
+    }
+    return false;
+}
+
+inline bool request_has_penalties(const SamplingParams& sp) noexcept {
+    return sp.penalty_last_n > 0 &&
+           ((sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f) ||
+            sp.frequency_penalty != 0.0f ||
+            sp.presence_penalty != 0.0f);
+}
+
+inline bool is_stop_token_id(int32_t tok, const GenerateRequest& req) noexcept {
+    if (req.ignore_eos) return false;
+    if (!req.stop_token_ids.empty()) {
+        for (int32_t s : req.stop_token_ids) {
+            if (s == tok) return true;
+        }
+        return false;
+    }
+    return (tok == kTokImEnd || tok == kTokEndOfText);
+}
+
+} // namespace
+
+// ============================================================================
+// Engine::Impl
+// ============================================================================
+
+struct Engine::Impl {
+    enum class SlotPhase : uint8_t {
+        Idle     = 0,
+        Decoding = 1,
+    };
+
+    struct PendingJob {
+        uint64_t                            request_id = 0;
+        Clock::time_point                   submit_tp{};
+        GenerateRequest                     req;
+        std::function<void(GenerateResult)> on_done;
+    };
+
+    struct ActiveSlot {
+        int                                 slot_id        = 0;
+        SlotPhase                           phase          = SlotPhase::Idle;
+        uint64_t                            request_id     = 0;
+        GenerateRequest                     req;
+        std::function<void(GenerateResult)> on_done;
+        GenerateResult                      res;
+
+        Clock::time_point                   submit_tp{};
+        Clock::time_point                   admit_tp{};
+        Clock::time_point                   first_tok_tp{};
+        bool                                has_first_tok  = false;
+        bool                                cancelled      = false;
+
+        std::vector<int32_t>                seq_tokens;      // Committed tokens [0 .. committed_len - 1]
+        int32_t                             committed_len          = 0;
+        int32_t                             pending_anchor         = 0; // Token sitting at `committed_len` (already emitted!)
+        int32_t                             decode_accepted_tokens = 0; // Sum of `num_accepted_tokens` across `decode_steps`
+        uint64_t                            effective_seed         = 0;
+
+        SuffixAutomaton                     suffix{3, 64, 131072};
+        SpecTreePlan                        step_plan{};
+        int                                 batch_row0     = 0;
+    };
+
+    EngineConfig                        cfg_{};
+    std::atomic<bool>                   loaded_{false};
+    std::atomic<bool>                   stop_sched_{false};
+
+    // Pack, device weights, workspaces, & KV/GDN pool
+    BasaltPack                          pack_;
+    ModelWeights                        weights_;
+    kernels::GemmWeightCache*           gemm_cache_     = nullptr;
+    void*                               gemm_ws_        = nullptr;
+    size_t                              gemm_ws_bytes_  = 0;
+    kernels::AttnStatePool*             attn_pool_      = nullptr;
+    EngineGpuBuffers                    gpu_buf_{};
+    size_t                              eng_ws_bytes_   = 0;
+    cudaStream_t                        stream_         = nullptr;
+
+    int                                 active_slots_   = 1;
+    int                                 cache_slots_    = 0;
+    int                                 total_slots_    = 1;
+    int                                 prefill_chunk_  = 4096;
+
+    // Sampler GPU/pinned buffers (up to kMaxTreeNodes = 64 rows, penalty history 256/row)
+    DeviceRowSampleParams*              d_sample_params_ = nullptr;
+    DeviceRowSampleParams*              h_sample_params_ = nullptr;
+    DeviceRowLogprobOut*                d_sample_lps_    = nullptr;
+    DeviceRowLogprobOut*                h_sample_lps_    = nullptr;
+    int32_t*                            d_penalty_hist_  = nullptr;
+    int32_t*                            h_penalty_hist_  = nullptr;
+    static constexpr int                kMaxPenHistFlat  = kMaxTreeNodes * 256;
+
+    // Static Captured CUDA Graphs:
+    //   target_graphs_[bucket_idx][bit 0 = full logits, bit 1 = independent roots]
+    //   df2_graphs_[slot_id]
+    cudaGraphExec_t                     target_graphs_[11][4]{};
+    bool                                target_graph_tried_[11][4]{};
+    std::vector<cudaGraphExec_t>        df2_graphs_;
+    std::vector<uint8_t>                df2_graph_tried_;
+    std::atomic<int32_t>                captured_target_cnt_{0};
+    std::atomic<int32_t>                captured_df2_cnt_{0};
+
+    // Speculative planners, prefix cache, & multi-turn suffix pool
+    PrefixCheckpointCache               prefix_cache_;
+    SessionSuffixPool                   suffix_pool_{48};
+    AdaptiveBucketCosts                 bucket_costs_{};
+    float                               two_block_thresh_ = 0.68f;
+
+    // Scheduler queue & active slots
+    mutable std::mutex                  gpu_step_mu_;
+    mutable std::mutex                  queue_mu_;
+    std::condition_variable             queue_cv_;
+    std::deque<PendingJob>              pending_queue_;
+    std::unordered_set<uint64_t>        cancelled_ids_;
+    std::vector<ActiveSlot>             slots_;
+    std::thread                         sched_thread_;
+    std::atomic<uint64_t>               next_req_id_{1};
+
+    // Live Telemetry & History
+    double                              load_time_ms_         = 0.0;
+    double                              kv_pool_gib_          = 0.0;
+    std::atomic<int32_t>                in_flight_{0};
+    std::atomic<int32_t>                active_decode_cnt_{0};
+    std::atomic<int64_t>                kv_capacity_tokens_{0};
+    std::atomic<int64_t>                kv_used_tokens_{0};
+    std::atomic<uint64_t>               total_requests_{0};
+    std::atomic<uint64_t>               total_prompt_toks_{0};
+    std::atomic<uint64_t>               total_gen_toks_{0};
+    std::atomic<uint64_t>               total_decode_steps_{0};
+    std::atomic<uint64_t>               total_decode_accepted_toks_{0};
+    std::atomic<uint64_t>               total_draft_offered_{0};
+    std::atomic<uint64_t>               total_draft_accepted_{0};
+    std::atomic<double>                 live_decode_tps_{0.0};
+    std::atomic<double>                 peak_decode_tps_{0.0};
+    std::atomic<double>                 last_prefill_tps_{0.0};
+
+    mutable std::mutex                  telemetry_mu_;
+    std::deque<double>                  history_tok_s_;
+    std::deque<RequestMonitorEntry>     recent_requests_;
+    Clock::time_point                   last_tps_tick_{};
+    uint64_t                            last_tick_gen_toks_ = 0;
+
+    ~Impl() { shutdown(); }
+
+    // ------------------------------------------------------------------------
+    // Initialization & Teardown
+    // ------------------------------------------------------------------------
+    bool load(const EngineConfig& cfg, std::string* err_out) {
+        shutdown();
+        const auto t_load0 = Clock::now();
+        cfg_ = cfg;
+        cfg_.max_context = std::clamp<int>(cfg_.max_context, 1, 1048576);
+
+        auto fail = [&](const std::string& msg) -> bool {
+            if (err_out) *err_out = msg;
+            if (cfg_.verbose) std::fprintf(stderr, "[superfast] Engine::load failed: %s\n", msg.c_str());
+            shutdown();
+            return false;
+        };
+
+        cudaError_t rc = cudaSetDevice(cfg_.device_id);
+        if (rc != cudaSuccess) {
+            return fail(std::string("cudaSetDevice failed: ") + cudaGetErrorString(rc));
+        }
+
+        int hi_prio = 0, lo_prio = 0;
+        cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
+        rc = cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, hi_prio);
+        if (rc != cudaSuccess) {
+            return fail(std::string("cudaStreamCreateWithPriority failed: ") + cudaGetErrorString(rc));
+        }
+
+
+        // 1. Zero-copy / UMA load of `.basalt` pack & bind all 40L + DFlash2 device weight views
+        std::string perr;
+        PackOpenOptions popts{};
+        popts.map_to_gpu       = true;
+        popts.prefault_weights = false;
+        popts.include_vision   = false;
+        popts.include_mtp      = false;
+        if (!pack_.open(cfg_.model_path, perr, popts)) {
+            return fail("BasaltPack::open failed: " + perr);
+        }
+        if (!weights_.bind(pack_, perr)) {
+            return fail("ModelWeights::bind failed: " + perr);
+        }
+
+        // 2. Initialize GEMM / MoE workspace & optional Tensor Core repacked weight cache
+        prefill_chunk_ = std::clamp<int>(cfg_.prefill_chunk_size, 256, 4096);
+        if (!kernels::gemm_init_workspace(weights_, prefill_chunk_, &gemm_cache_, &gemm_ws_, &gemm_ws_bytes_, stream_)) {
+            return fail("gemm_init_workspace failed");
+        }
+
+        // 3. Size active slots + dedicated prefix-cache checkpoint slots within unified memory headroom
+        active_slots_ = std::clamp<int>(cfg_.max_running, 1, kMaxBatchRunning);
+        cache_slots_  = cfg_.enable_prefix_cache ? 16 : 0;
+        // Keep total slots comfortable inside unified RAM alongside 33.1 GiB model
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            const size_t reserve_b = static_cast<size_t>(std::max<int32_t>(cfg_.vram_reserve_mib, 4096)) << 20;
+            const size_t usable_b  = (free_b > reserve_b + (3ULL << 30)) ? (free_b - reserve_b - (3ULL << 30)) : (2ULL << 30);
+            // Each slot's fixed GDN+DFlash2+PLE footprint is ~66 MiB
+            const int max_affordable_slots = std::max(2, static_cast<int>(usable_b / (72ULL << 20)));
+            if (active_slots_ + cache_slots_ > max_affordable_slots) {
+                cache_slots_ = std::max(0, std::min(cache_slots_, max_affordable_slots - active_slots_));
+                if (active_slots_ > max_affordable_slots) active_slots_ = max_affordable_slots;
+            }
+        }
+        total_slots_ = active_slots_ + cache_slots_;
+
+        size_t free_before_kv = 0;
+        (void)cudaMemGetInfo(&free_before_kv, &total_b);
+
+        kernels::AttnPoolConfig acfg{};
+        acfg.max_slots      = total_slots_;
+        acfg.max_context    = std::clamp<int>(cfg_.max_context, 4096, 1048576);
+        acfg.max_tree_nodes = kMaxTreeNodes;
+        acfg.kv_precision   = parse_kv_precision(cfg_.kv_dtype);
+        if (!kernels::attn_pool_create(acfg, &attn_pool_, perr)) {
+            return fail("attn_pool_create failed: " + perr);
+        }
+
+        size_t free_after_kv = 0;
+        (void)cudaMemGetInfo(&free_after_kv, &total_b);
+        kv_pool_gib_ = (free_before_kv > free_after_kv)
+                           ? (static_cast<double>(free_before_kv - free_after_kv) / (1024.0 * 1024.0 * 1024.0))
+                           : 0.0;
+        kv_capacity_tokens_.store(kernels::attn_pool_capacity_tokens(attn_pool_),
+                                  std::memory_order_relaxed);
+
+        // 4. Allocate Engine activation, DFlash2, & Coupled Gumbel-Max sampler workspaces
+        char ebuf[256]{};
+        if (!alloc_engine_gpu_buffers(prefill_chunk_, total_slots_, gpu_buf_, &eng_ws_bytes_, ebuf, sizeof(ebuf))) {
+            return fail(ebuf);
+        }
+        if (!alloc_sampler_buffers()) {
+            return fail("alloc_sampler_buffers failed");
+        }
+
+
+        // 5. Initialize Prefix Cache & Active Slot Table
+        prefix_cache_.init(active_slots_, cache_slots_);
+        slots_.resize(static_cast<size_t>(active_slots_));
+        for (int i = 0; i < active_slots_; ++i) {
+            slots_[static_cast<size_t>(i)].slot_id = i;
+        }
+        df2_graphs_.assign(static_cast<size_t>(active_slots_), nullptr);
+        df2_graph_tried_.assign(static_cast<size_t>(active_slots_), 0u);
+
+        // 6. Warmup & Pre-Capture Full-Model CUDA Graphs (40-layer Target + 5-layer DFlash2)
+        if (cfg_.enable_cuda_graphs && cfg_.warmup_graphs) {
+            warmup_cuda_graphs();
+        }
+
+        load_time_ms_ = elapsed_ms(t_load0, Clock::now());
+        last_tps_tick_ = Clock::now();
+        last_tick_gen_toks_ = 0;
+
+        stop_sched_.store(false, std::memory_order_release);
+        loaded_.store(true, std::memory_order_release);
+        sched_thread_ = std::thread([this] { scheduler_loop(); });
+
+        if (cfg_.verbose) {
+            std::fprintf(stderr,
+                "[superfast] Loaded %s in %.2f s (pack=%.2f GiB, kv+state=%.2f GiB, ws=%.2f GiB, "
+                "slots=%d+%d cache, graphs=%d target + %d df2)\n",
+                cfg_.model_alias.c_str(),
+                load_time_ms_ / 1000.0,
+                static_cast<double>(pack_.file_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                kv_pool_gib_,
+                static_cast<double>(gemm_ws_bytes_ + eng_ws_bytes_) / (1024.0 * 1024.0 * 1024.0),
+                active_slots_, cache_slots_,
+                captured_target_cnt_.load(), captured_df2_cnt_.load());
+        }
+        return true;
+    }
+
+    void shutdown() {
+        stop_sched_.store(true, std::memory_order_release);
+        queue_cv_.notify_all();
+        if (sched_thread_.joinable()) {
+            sched_thread_.join();
+        }
+        loaded_.store(false, std::memory_order_release);
+
+        if (stream_) (void)cudaStreamSynchronize(stream_);
+
+        for (int b = 0; b < 11; ++b) {
+            for (int f = 0; f < 4; ++f) {
+                if (target_graphs_[b][f] != nullptr) {
+                    cudaGraphExecDestroy(target_graphs_[b][f]);
+                    target_graphs_[b][f] = nullptr;
+                }
+                target_graph_tried_[b][f] = false;
+            }
+        }
+        for (cudaGraphExec_t& g : df2_graphs_) {
+            if (g != nullptr) {
+                cudaGraphExecDestroy(g);
+                g = nullptr;
+            }
+        }
+        df2_graphs_.clear();
+        df2_graph_tried_.clear();
+        captured_target_cnt_.store(0);
+        captured_df2_cnt_.store(0);
+
+        free_sampler_buffers();
+        free_engine_gpu_buffers(gpu_buf_);
+
+        if (attn_pool_) {
+            kernels::attn_pool_destroy(attn_pool_);
+            attn_pool_ = nullptr;
+        }
+        if (gemm_cache_ || gemm_ws_) {
+            kernels::gemm_free_workspace(gemm_cache_, gemm_ws_);
+            gemm_cache_    = nullptr;
+            gemm_ws_       = nullptr;
+            gemm_ws_bytes_ = 0;
+        }
+        weights_.release();
+        pack_.close();
+
+        if (stream_) {
+            cudaStreamDestroy(stream_);
+            stream_ = nullptr;
+        }
+        slots_.clear();
+        pending_queue_.clear();
+        cancelled_ids_.clear();
+    }
+
+    bool alloc_sampler_buffers() {
+        const size_t pb = static_cast<size_t>(kMaxTreeNodes) * sizeof(DeviceRowSampleParams);
+        const size_t lb = static_cast<size_t>(kMaxTreeNodes) * sizeof(DeviceRowLogprobOut);
+        const size_t hb = static_cast<size_t>(kMaxPenHistFlat) * sizeof(int32_t);
+        bool ok =
+            cudaMalloc(reinterpret_cast<void**>(&d_sample_params_), pb) == cudaSuccess &&
+            cudaHostAlloc(reinterpret_cast<void**>(&h_sample_params_), pb, cudaHostAllocDefault) == cudaSuccess &&
+            cudaMalloc(reinterpret_cast<void**>(&d_sample_lps_), lb) == cudaSuccess &&
+            cudaHostAlloc(reinterpret_cast<void**>(&h_sample_lps_), lb, cudaHostAllocDefault) == cudaSuccess &&
+            cudaMalloc(reinterpret_cast<void**>(&d_penalty_hist_), hb) == cudaSuccess &&
+            cudaHostAlloc(reinterpret_cast<void**>(&h_penalty_hist_), hb, cudaHostAllocDefault) == cudaSuccess;
+        if (!ok) {
+            (void)cudaGetLastError();
+            free_sampler_buffers();
+            return false;
+        }
+        eng_ws_bytes_ += pb + lb + hb;
+        return true;
+    }
+
+    void free_sampler_buffers() {
+        if (d_sample_params_) { cudaFree(d_sample_params_); d_sample_params_ = nullptr; }
+        if (h_sample_params_) { cudaFreeHost(h_sample_params_); h_sample_params_ = nullptr; }
+        if (d_sample_lps_)    { cudaFree(d_sample_lps_); d_sample_lps_ = nullptr; }
+        if (h_sample_lps_)    { cudaFreeHost(h_sample_lps_); h_sample_lps_ = nullptr; }
+        if (d_penalty_hist_)  { cudaFree(d_penalty_hist_); d_penalty_hist_ = nullptr; }
+        if (h_penalty_hist_)  { cudaFreeHost(h_penalty_hist_); h_penalty_hist_ = nullptr; }
+    }
+
+    // ------------------------------------------------------------------------
+    // Static CUDA Graph Capture & Replay
+    // ------------------------------------------------------------------------
+    void prepare_dummy_decode_meta(int M) {
+        DecodeStepMetaBlob& hm = *gpu_buf_.h_meta_pinned;
+        hm = DecodeStepMetaBlob{};
+        for (int m = 0; m < M; ++m) {
+            hm.token_ids[m]  = 0;
+            hm.slots[m]      = 0;
+            hm.positions[m]  = -1; // Safe padded no-op row: zero state mutation during dummy warmup!
+            hm.parent_idx[m] = -1;
+            hm.tree_mask[m]  = (m < 64) ? (1ULL << m) : 0ULL;
+            hm.prev2_ids[2 * m]     = -1;
+            hm.prev2_ids[2 * m + 1] = -1;
+            hm.active_row[m] = 0u;
+        }
+        cudaMemcpyAsync(gpu_buf_.d_meta, &hm, sizeof(hm), cudaMemcpyHostToDevice, stream_);
+    }
+
+    cudaGraphExec_t get_or_capture_target_graph(int M, bool full_logits, bool roots = false) {
+        if (!cfg_.enable_cuda_graphs) return nullptr;
+        const int bidx = bucket_index(M);
+        if (bidx < 0) return nullptr;
+        const int fidx = (full_logits ? 1 : 0) | (roots ? 2 : 0);
+        if (target_graphs_[bidx][fidx] != nullptr) return target_graphs_[bidx][fidx];
+        if (target_graph_tried_[bidx][fidx]) return nullptr;
+        target_graph_tried_[bidx][fidx] = true;
+
+        cudaStreamSynchronize(stream_);
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        emit_target_decode_forward(
+            weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
+            M, full_logits, weights_.dflash2.loaded, stream_, roots);
+        const cudaError_t ce = cudaStreamEndCapture(stream_, &graph);
+        if (ce != cudaSuccess || graph == nullptr) {
+            if (graph) cudaGraphDestroy(graph);
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        cudaGraphExec_t exec = nullptr;
+        const cudaError_t ie = cudaGraphInstantiateWithFlags(&exec, graph, 0);
+        cudaGraphDestroy(graph);
+        if (ie != cudaSuccess || exec == nullptr) {
+            if (exec) cudaGraphExecDestroy(exec);
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        (void)cudaGraphUpload(exec, stream_);
+        cudaStreamSynchronize(stream_);
+        target_graphs_[bidx][fidx] = exec;
+        captured_target_cnt_.fetch_add(1, std::memory_order_relaxed);
+        return exec;
+    }
+
+    cudaGraphExec_t get_or_capture_df2_graph(int slot) {
+        if (!cfg_.enable_cuda_graphs || !weights_.dflash2.loaded ||
+            slot < 0 || slot >= static_cast<int>(df2_graphs_.size())) {
+            return nullptr;
+        }
+        if (df2_graphs_[static_cast<size_t>(slot)] != nullptr) {
+            return df2_graphs_[static_cast<size_t>(slot)];
+        }
+        if (df2_graph_tried_[static_cast<size_t>(slot)] != 0u) {
+            return nullptr;
+        }
+        df2_graph_tried_[static_cast<size_t>(slot)] = 1u;
+
+        cudaStreamSynchronize(stream_);
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, slot, stream_);
+        const cudaError_t ce = cudaStreamEndCapture(stream_, &graph);
+        if (ce != cudaSuccess || graph == nullptr) {
+            if (graph) cudaGraphDestroy(graph);
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        cudaGraphExec_t exec = nullptr;
+        const cudaError_t ie = cudaGraphInstantiateWithFlags(&exec, graph, 0);
+        cudaGraphDestroy(graph);
+        if (ie != cudaSuccess || exec == nullptr) {
+            if (exec) cudaGraphExecDestroy(exec);
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        (void)cudaGraphUpload(exec, stream_);
+        cudaStreamSynchronize(stream_);
+        df2_graphs_[static_cast<size_t>(slot)] = exec;
+        captured_df2_cnt_.fetch_add(1, std::memory_order_relaxed);
+        return exec;
+    }
+
+    void warmup_cuda_graphs() {
+        // 1. Run eager dry-run passes first so any kernel-level `cudaFuncSetAttribute`
+        //    (e.g. dynamic shared memory opt-in) happens outside stream capture!
+        prepare_dummy_decode_meta(24);
+        emit_target_decode_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, 1,  false, weights_.dflash2.loaded, stream_);
+        emit_target_decode_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, 16, true,  weights_.dflash2.loaded, stream_);
+        if (weights_.dflash2.loaded) {
+            gpu_buf_.h_df2_stage_pin[0] = kTokImStart;
+            gpu_buf_.h_df2_stage_pin[1] = 0;
+            cudaMemcpyAsync(gpu_buf_.d_df2_block_toks, &gpu_buf_.h_df2_stage_pin[0], sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(gpu_buf_.d_df2_pos0,       &gpu_buf_.h_df2_stage_pin[1], sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+            emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, 0, stream_);
+        }
+        kernels::attn_slot_reset(attn_pool_, 0, stream_);
+        zero_slot_ple_history(gpu_buf_, 0, stream_);
+        cudaStreamSynchronize(stream_);
+
+        // 2. Pre-capture hot C=1 & multi-stream buckets so first request experiences zero capture latency!
+        for (int b : {1, 4, 8, 12, 16, 20, 24, 32}) {
+            (void)get_or_capture_target_graph(b, /*full_logits=*/false);
+        }
+        for (int b : {1, 16, 24}) {
+            (void)get_or_capture_target_graph(b, /*full_logits=*/true);
+        }
+        for (int b : {16, 32, 64}) {
+            if (active_slots_ >= b) (void)get_or_capture_target_graph(b, false, true);
+        }
+        if (weights_.dflash2.loaded) {
+            (void)get_or_capture_df2_graph(0);
+            kernels::attn_slot_reset(attn_pool_, 0, stream_);
+        }
+        cudaStreamSynchronize(stream_);
+    }
+
+    void run_target_forward_bucket(int M_bucket, bool full_logits, bool roots = false) {
+        if (cudaGraphExec_t g = get_or_capture_target_graph(M_bucket, full_logits, roots)) {
+            if (cudaGraphLaunch(g, stream_) == cudaSuccess) return;
+            (void)cudaGetLastError();
+        }
+        emit_target_decode_forward(
+            weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
+            M_bucket, full_logits, weights_.dflash2.loaded, stream_, roots);
+    }
+
+    // On ATS the GPU would otherwise block on Linux faults for hundreds of
+    // scattered PLE pages during layer 1. Touch just the two ends of each
+    // 72-byte row on Grace. No embedding values travel through a staging buffer.
+    void prime_ple(const int32_t* ids, const int32_t* prev, int rows) const {
+        const auto* t = pack_.find_gguf_tensor("per_layer_token_embd.weight");
+        if (!t || !t->host_ptr || weights_.ple.table_iq4nl != t->host_ptr) return;
+        const volatile uint8_t* table = t->host_ptr;
+        for (int i = 0; i < rows; ++i) {
+            const int c0 = unsigned(ids[i]) < kVocabSize ? ids[i] : 0;
+            int c1 = prev[2*i+1], c2 = prev[2*i];
+            if (unsigned(c1) >= kVocabSize) c1 = kPleEosTokenId;
+            if (c1 == kPleEosTokenId || unsigned(c2) >= kVocabSize) c2 = kPleEosTokenId;
+            uint64_t mix = c0 * kPleMultipliers[0] ^ c1 * kPleMultipliers[1];
+            for (int h = 0; h < kPleHeads; ++h) {
+                if (h == kPleHeadsPerNgram) mix ^= c2 * kPleMultipliers[2];
+                const uint64_t row = kPleHeadOffsets[h] + mix % kPleHeadVocabSizes[h];
+                (void)table[row * kPleRowBytes];
+                (void)table[(row + 1) * kPleRowBytes - 1];
+            }
+        }
+    }
+
+    void run_df2_draft_slot(int slot, int32_t anchor_tok, int32_t pos0) {
+        gpu_buf_.h_df2_stage_pin[0] = anchor_tok;
+        gpu_buf_.h_df2_stage_pin[1] = pos0;
+        cudaMemcpyAsync(gpu_buf_.d_df2_block_toks, &gpu_buf_.h_df2_stage_pin[0],
+                        sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(gpu_buf_.d_df2_pos0, &gpu_buf_.h_df2_stage_pin[1],
+                        sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        if (cudaGraphExec_t g = get_or_capture_df2_graph(slot)) {
+            if (cudaGraphLaunch(g, stream_) == cudaSuccess) return;
+            (void)cudaGetLastError();
+        }
+        emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, slot, stream_);
+    }
+
+    // ------------------------------------------------------------------------
+    // Token Sampling & Streaming Delivery Helpers
+    // ------------------------------------------------------------------------
+    int32_t sample_single_row_from_head(
+        ActiveSlot& st,
+        int32_t draw_pos,
+        int32_t current_input_tok,
+        bool logits_already_computed,
+        DeviceRowLogprobOut* out_lp
+    ) {
+        const SamplingParams& sp = st.req.sampling;
+        const bool need_logits   = request_needs_full_logits(sp);
+        if (!need_logits) {
+            if (!logits_already_computed) {
+                cudaStreamSynchronize(stream_);
+            }
+            return gpu_buf_.h_out_tokens[0];
+        }
+
+        const bool has_pen = request_has_penalties(sp);
+        int take_h = 0;
+        if (has_pen && !st.seq_tokens.empty()) {
+            // `seq_tokens` has length `draw_pos`; +1 for `current_input_tok` = exact `penalty_last_n` window!
+            const int prior_n = std::min<int>(draw_pos, static_cast<int>(st.seq_tokens.size()));
+            take_h = std::min(prior_n, std::min(std::max(0, sp.penalty_last_n - 1), 192));
+            for (int i = 0; i < take_h; ++i) {
+                h_penalty_hist_[i] = st.seq_tokens[static_cast<size_t>(prior_n - take_h + i)];
+            }
+            cudaMemcpyAsync(d_penalty_hist_, h_penalty_hist_,
+                            static_cast<size_t>(take_h) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream_);
+        }
+
+        gpu_buf_.h_meta_pinned->token_ids[0] = current_input_tok;
+        cudaMemcpyAsync(gpu_buf_.d_meta->token_ids, &gpu_buf_.h_meta_pinned->token_ids[0],
+                        sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+
+        DeviceRowSampleParams& rp = h_sample_params_[0];
+        rp               = DeviceRowSampleParams{};
+        rp.seed          = st.effective_seed;
+        rp.draw_pos      = draw_pos;
+        rp.tree_anc_mask = 1ULL; // Includes `current_input_tok` at bit 0!
+        rp.temperature   = sp.temperature;
+        rp.top_p         = sp.top_p;
+        rp.min_p         = sp.min_p;
+        rp.top_k         = sp.top_k;
+        rp.rep_penalty   = sp.repetition_penalty;
+        rp.freq_penalty  = sp.frequency_penalty;
+        rp.pres_penalty  = sp.presence_penalty;
+        rp.hist_offset   = 0;
+        rp.hist_len      = take_h;
+        rp.slot_row0     = 0;
+        rp.want_logprobs = sp.logprobs;
+        rp.active        = 1u;
+
+        cudaMemcpyAsync(d_sample_params_, &rp, sizeof(rp), cudaMemcpyHostToDevice, stream_);
+        const bool want_lp = (sp.logprobs >= 0);
+        launch_coupled_gumbel_sample(
+            gpu_buf_.d_logits, 1, kVocabSize, d_sample_params_,
+            gpu_buf_.d_meta->token_ids, d_penalty_hist_,
+            has_pen, want_lp, gpu_buf_.d_out_tokens,
+            want_lp ? d_sample_lps_ : nullptr, stream_);
+        if (want_lp && out_lp != nullptr) {
+            cudaMemcpyAsync(h_sample_lps_, d_sample_lps_, sizeof(DeviceRowLogprobOut),
+                            cudaMemcpyDeviceToHost, stream_);
+        }
+        cudaStreamSynchronize(stream_);
+        if (want_lp && out_lp != nullptr) *out_lp = h_sample_lps_[0];
+        return gpu_buf_.h_out_tokens[0];
+    }
+
+    // Emit one verified token to `st.res` & callbacks. Returns `false` if generation for `st` is now done!
+    bool deliver_emitted_token(
+        ActiveSlot& st,
+        int32_t tok,
+        TokenSource src,
+        const DeviceRowLogprobOut* lp
+    ) {
+        const auto now = Clock::now();
+        if (!st.has_first_tok) {
+            st.has_first_tok = true;
+            st.first_tok_tp  = now;
+            st.res.ttft_ms   = elapsed_ms(st.submit_tp, now);
+        }
+
+        const bool is_stop = is_stop_token_id(tok, st.req);
+        if (is_stop && !st.req.emit_stop_token) {
+            st.res.finish_reason = "stop";
+            return false;
+        }
+
+        const int32_t out_idx = st.res.generated_tokens++;
+        const int32_t seq_pos = st.res.prompt_tokens + out_idx;
+        st.res.output_tokens.push_back(tok);
+        total_gen_toks_.fetch_add(1, std::memory_order_relaxed);
+
+        if (src == TokenSource::DFlash) {
+            st.res.draft_accepted++;
+            st.res.dflash2_accepted++;
+            total_draft_accepted_.fetch_add(1, std::memory_order_relaxed);
+        } else if (src == TokenSource::Suffix) {
+            st.res.draft_accepted++;
+            st.res.suffix_accepted++;
+            total_draft_accepted_.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        TokenEvent ev{};
+        ev.token_id       = tok;
+        ev.seq_pos        = seq_pos;
+        ev.output_index   = out_idx;
+        ev.is_first_token = (out_idx == 0);
+        ev.is_stop_token  = is_stop;
+        ev.source         = src;
+        ev.cached_prefix_tokens = st.res.cached_prefix_tokens;
+
+        if (st.req.sampling.logprobs >= 0 && lp != nullptr) {
+            ev.logprob = lp->chosen_logprob;
+            st.res.output_logprobs.push_back(lp->chosen_logprob);
+            if (st.req.sampling.logprobs > 0) {
+                const int klp = std::min<int>(lp->num_top, kMaxTopLogprobsOut);
+                ev.top_logprobs.reserve(static_cast<size_t>(klp));
+                for (int j = 0; j < klp; ++j) {
+                    ev.top_logprobs.push_back(TokenLogprob{lp->top_ids[j], lp->top_lps[j]});
+                }
+                st.res.output_top_logprobs.push_back(ev.top_logprobs);
+            }
+        }
+
+        bool keep_going = true;
+        if (st.req.stream_cb) {
+            if (!st.req.stream_cb(ev)) keep_going = false;
+        }
+        if (keep_going && st.req.on_token) {
+            if (!st.req.on_token(tok)) keep_going = false;
+        }
+        if (!keep_going || is_request_cancelled(st.request_id)) {
+            st.cancelled         = true;
+            st.res.finish_reason = "cancelled";
+            return false;
+        }
+        if (is_stop) {
+            st.res.finish_reason = "stop";
+            return false;
+        }
+        if (st.res.generated_tokens >= st.req.max_new_tokens) {
+            st.res.finish_reason = "length";
+            return false;
+        }
+        return true;
+    }
+
+    bool is_request_cancelled(uint64_t req_id) {
+        std::lock_guard<std::mutex> lock(queue_mu_);
+        return cancelled_ids_.count(req_id) > 0;
+    }
+
+    // ------------------------------------------------------------------------
+    // Step 1: Slot Admission & 3-Tier Prefix-Cached / Chunked Prefill
+    // ------------------------------------------------------------------------
+    // Reserve before running any layer. The prefix owns read-only full pages,
+    // while this slot needs an exclusive tail and space for every future commit.
+    bool reserve_request_pages(ActiveSlot& st, int prefix_len) {
+        const int64_t end = int64_t(st.res.prompt_tokens) + std::max(0, st.req.max_new_tokens);
+        if (end > cfg_.max_context) {
+            st.res.error_message = "prompt plus generation exceeds max_context";
+        } else {
+            const int stop = static_cast<int>(std::min<int64_t>(
+                cfg_.max_context, end + kMaxTreeNodes + kKvPageSize));
+            auto reserve = [&] {
+                return kernels::attn_ensure_writable_pages(
+                    attn_pool_, st.slot_id, prefix_len, stop, stream_);
+            };
+            if (reserve()) return true;
+            if (prefix_cache_.live_checkpoints() > 0) {
+                prefix_cache_.clear(attn_pool_, stream_);
+                if (reserve()) return true;
+            }
+            st.res.error_message = "insufficient KV pages for requested prompt and generation";
+        }
+        st.res.ok = false;
+        st.res.finish_reason = "error";
+        retire_slot(st);
+        return false;
+    }
+
+    void admit_and_prefill_slot(ActiveSlot& st, PendingJob&& job) {
+        const auto t_admit = Clock::now();
+        st.phase          = SlotPhase::Decoding;
+        st.request_id     = job.request_id;
+        st.req            = std::move(job.req);
+        st.on_done        = std::move(job.on_done);
+        st.submit_tp      = job.submit_tp;
+        st.admit_tp       = t_admit;
+        st.has_first_tok          = false;
+        st.cancelled              = false;
+        st.committed_len          = 0;
+        st.pending_anchor         = 0;
+        st.decode_accepted_tokens = 0;
+        st.seq_tokens.clear();
+
+        st.res              = GenerateResult{};
+        st.res.ok           = true;
+        st.res.request_id   = st.request_id;
+        st.res.queue_wait_ms= elapsed_ms(st.submit_tp, t_admit);
+
+        const auto& prompt = st.req.prompt_tokens;
+        const int32_t N_p  = static_cast<int32_t>(prompt.size());
+        st.res.prompt_tokens = N_p;
+
+        if (N_p <= 0) {
+            st.res.ok            = false;
+            st.res.finish_reason = "error";
+            st.res.error_message = "prompt_tokens must not be empty";
+            retire_slot(st);
+            return;
+        }
+        if (N_p >= cfg_.max_context) {
+            st.res.ok            = false;
+            st.res.finish_reason = "error";
+            st.res.error_message = "prompt_tokens exceeds max_context";
+            retire_slot(st);
+            return;
+        }
+
+        // Deterministic Philox seed setup
+        if (st.req.sampling.has_seed) {
+            st.effective_seed = st.req.sampling.seed;
+        } else {
+            st.effective_seed = 0x9E3779B97F4A7C15ULL ^ (st.request_id * 0xBF58476D1CE4E5B9ULL);
+        }
+
+        total_requests_.fetch_add(1, std::memory_order_relaxed);
+        total_prompt_toks_.fetch_add(static_cast<uint64_t>(N_p), std::memory_order_relaxed);
+
+        // Warm-start O(1) Suffix Automaton from SessionSuffixPool
+        suffix_pool_.checkout_or_sync(st.req.session_id, prompt.data(), prompt.size(), st.suffix);
+
+        const auto t_pf0 = Clock::now();
+        const bool need_logits = request_needs_full_logits(st.req.sampling);
+
+        // Check PrefixCheckpointCache first (avoids 63 MiB redundant memset on cache hits!)
+        PrefixMatchResult pmatch{};
+        if (cfg_.enable_prefix_cache && prefix_cache_.enabled()) {
+            pmatch = prefix_cache_.match_and_restore(
+                st.req.session_id,
+                prompt.data(),
+                N_p,
+                st.slot_id,
+                attn_pool_,
+                gpu_buf_.d_ple_hist,
+                gpu_buf_.d_head_mixed,
+                stream_);
+        }
+
+        int32_t L_0 = 0;
+        if (pmatch.hit && pmatch.matched_len > 0) {
+            L_0                         = pmatch.matched_len;
+            st.committed_len            = L_0;
+            st.res.cached_prefix_tokens = L_0;
+            st.seq_tokens.assign(prompt.begin(), prompt.begin() + L_0);
+        } else {
+            // Reset GPU slot state cleanly on cold start
+            kernels::attn_slot_reset(attn_pool_, st.slot_id, stream_);
+            zero_slot_ple_history(gpu_buf_, st.slot_id, stream_);
+        }
+        if (!reserve_request_pages(st, L_0)) return;
+        st.res.prefilled_tokens = N_p - L_0;
+
+        int32_t first_tok = 0;
+        DeviceRowLogprobOut first_lp{};
+        const float* save_head_mixed_ptr = nullptr;
+
+        // --------------------------------------------------------------------
+        // TIER 1: 100% Full-Prompt Cache Hit (`L_0 == N_p && has_head_mixed`)
+        //   Zero 40-layer pass! Runs ONLY `lm_head` on restored `d_head_mixed` (<1.5 ms TTFT!)
+        // --------------------------------------------------------------------
+        if (L_0 == N_p && pmatch.has_head_mixed) {
+            if (need_logits) {
+                kernels::launch_lm_head_logits(
+                    weights_.lm_head, gpu_buf_.d_head_mixed, gpu_buf_.d_logits,
+                    /*M=*/1, gemm_cache_, gemm_ws_, stream_);
+            } else {
+                kernels::launch_lm_head_argmax(
+                    weights_.lm_head, gpu_buf_.d_head_mixed, gpu_buf_.d_out_tokens,
+                    /*M=*/1, gemm_cache_, gemm_ws_, stream_);
+            }
+            first_tok = sample_single_row_from_head(
+                st, /*draw_pos=*/N_p - 1, prompt[static_cast<size_t>(N_p - 1)],
+                /*logits_already_computed=*/false, &first_lp);
+            st.committed_len = N_p;
+            st.seq_tokens.assign(prompt.begin(), prompt.end());
+        }
+        // --------------------------------------------------------------------
+        // TIER 2a: 1-Token Uncached Prompt Delta (`N_p - L_0 == 1`)
+        //   Runs the single token in the captured `M = 1` Target Decode CUDA Graph!
+        //   (For `N_p - L_0 >= 2`, e.g. Tier-2 shared-document tail `[mid_cut .. N_p)`,
+        //    falling through to `emit_target_prefill_chunk` evaluates `lm_head` on ONLY `M = 1`
+        //    row instead of `M = 20..32` rows AND matches cold chunked prefill 0-ULP!)
+        // --------------------------------------------------------------------
+        else if (N_p - L_0 == 1) {
+            const int rem      = N_p - L_0;
+            const int M_bucket = clamp_decode_bucket(rem);
+            DecodeStepMetaBlob& hm = *gpu_buf_.h_meta_pinned;
+            for (int r = 0; r < rem; ++r) {
+                const int32_t pos = L_0 + r;
+                hm.token_ids[r]        = prompt[static_cast<size_t>(pos)];
+                hm.slots[r]            = st.slot_id;
+                hm.positions[r]        = pos;
+                hm.parent_idx[r]       = (r == 0) ? -1 : (r - 1);
+                hm.tree_mask[r]        = (r == 63) ? ~0ULL : ((1ULL << (r + 1)) - 1ULL);
+                hm.prev2_ids[2 * r]    = (pos >= 2) ? prompt[static_cast<size_t>(pos - 2)] : -1;
+                hm.prev2_ids[2 * r + 1]= (pos >= 1) ? prompt[static_cast<size_t>(pos - 1)] : -1;
+                hm.active_row[r]       = 1u;
+            }
+            for (int r = rem; r < M_bucket; ++r) {
+                hm.token_ids[r]        = 0;
+                hm.slots[r]            = st.slot_id;
+                hm.positions[r]        = -1;
+                hm.parent_idx[r]       = -1;
+                hm.tree_mask[r]        = (1ULL << r);
+                hm.prev2_ids[2 * r]    = -1;
+                hm.prev2_ids[2 * r + 1]= -1;
+                hm.active_row[r]       = 0u;
+            }
+            gpu_buf_.h_past_pinned[st.slot_id] = L_0;
+            cudaMemcpyAsync(gpu_buf_.d_meta, &hm, sizeof(hm), cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(gpu_buf_.d_past_lens + st.slot_id, &gpu_buf_.h_past_pinned[st.slot_id],
+                            sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+
+            run_target_forward_bucket(M_bucket, need_logits);
+
+            // Commit all `rem` prompt rows `[0 .. rem - 1]` into GDN, QSA, PLE, and DFlash2!
+            kernels::launch_attn_commit_accepted(
+                attn_pool_, st.slot_id, L_0, gpu_buf_.d_iota, nullptr, rem, stream_, true);
+            kernels::launch_ple_commit(
+                gpu_buf_.d_ple_hist, st.slot_id, gpu_buf_.d_ple_norm_out,
+                gpu_buf_.d_iota, nullptr, rem, stream_);
+            if (weights_.dflash2.loaded) {
+                emit_dflash2_commit_taps(
+                    weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
+                    st.slot_id, L_0, rem, gpu_buf_.d_df2_taps, stream_);
+            }
+
+            // Sample first output token from row `rem - 1`
+            if (!need_logits) {
+                cudaStreamSynchronize(stream_);
+                first_tok = gpu_buf_.h_out_tokens[rem - 1];
+            } else {
+                // Move row `rem - 1` logits to row 0 or point sampler directly at `d_logits + (rem - 1) * kVocabSize`
+                float* row_logits = gpu_buf_.d_logits + static_cast<size_t>(rem - 1) * kVocabSize;
+                const bool has_pen = request_has_penalties(st.req.sampling);
+                int take_h = 0;
+                if (has_pen && N_p - 1 > 0) {
+                    take_h = std::min<int>(N_p - 1, std::min<int>(std::max<int>(0, st.req.sampling.penalty_last_n - 1), 192));
+                    for (int i = 0; i < take_h; ++i) {
+                        h_penalty_hist_[i] = prompt[static_cast<size_t>((N_p - 1) - take_h + i)];
+                    }
+                    cudaMemcpyAsync(d_penalty_hist_, h_penalty_hist_,
+                                    static_cast<size_t>(take_h) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_);
+                }
+                DeviceRowSampleParams& rp = h_sample_params_[0];
+                rp               = DeviceRowSampleParams{};
+                rp.seed          = st.effective_seed;
+                rp.draw_pos      = N_p - 1;
+                rp.tree_anc_mask = (1ULL << (rem - 1)); // Only `prompt[N_p - 1]` (prior tokens are in `d_penalty_hist_`)!
+                rp.temperature   = st.req.sampling.temperature;
+                rp.top_p         = st.req.sampling.top_p;
+                rp.min_p         = st.req.sampling.min_p;
+                rp.top_k         = st.req.sampling.top_k;
+                rp.rep_penalty   = st.req.sampling.repetition_penalty;
+                rp.freq_penalty  = st.req.sampling.frequency_penalty;
+                rp.pres_penalty  = st.req.sampling.presence_penalty;
+                rp.hist_offset   = 0;
+                rp.hist_len      = take_h;
+                rp.slot_row0     = 0;
+                rp.want_logprobs = st.req.sampling.logprobs;
+                rp.active        = 1u;
+                cudaMemcpyAsync(d_sample_params_, &rp, sizeof(rp), cudaMemcpyHostToDevice, stream_);
+                const bool want_lp = (st.req.sampling.logprobs >= 0);
+                launch_coupled_gumbel_sample(
+                    row_logits, 1, kVocabSize, d_sample_params_,
+                    gpu_buf_.d_meta->token_ids, d_penalty_hist_,
+                    has_pen, want_lp, gpu_buf_.d_out_tokens,
+                    want_lp ? d_sample_lps_ : nullptr, stream_);
+                if (want_lp) {
+                    cudaMemcpyAsync(h_sample_lps_, d_sample_lps_, sizeof(DeviceRowLogprobOut),
+                                    cudaMemcpyDeviceToHost, stream_);
+                }
+                cudaStreamSynchronize(stream_);
+                if (want_lp) first_lp = h_sample_lps_[0];
+                first_tok = gpu_buf_.h_out_tokens[0];
+            }
+
+            st.committed_len = N_p;
+            st.seq_tokens.assign(prompt.begin(), prompt.end());
+            save_head_mixed_ptr = gpu_buf_.d_head_mixed + static_cast<size_t>(rem - 1) * kHiddenSize;
+        }
+        // --------------------------------------------------------------------
+        // TIER 3: High-TFLOPS Chunked Tensor Core Prefill (`N_p - L_0 >= 2`)
+        //   Evaluates `lm_head` ONLY on the 1 final row (`M = 1`), zero wasted pass!
+        //   - For `N_p <= 256`: run ONE single undivided pass and checkpoint at `N_p`.
+        //   - For `N_p > 256`: use `body_cut = (N_p - 17) & ~3` so the tail chunk is ALWAYS
+        //     `17 .. 20` tokens (`<= 24`, hitting fast narrow-M decode MoE without re-sweeping
+        //     the 18.12 GiB expert slab!) while caching the shared document prefix!
+        // --------------------------------------------------------------------
+        else {
+            const bool cache_on = (cfg_.enable_prefix_cache && prefix_cache_.enabled());
+            int32_t mid_cut = -1;
+            if (cache_on && N_p > 256) {
+                const int32_t tc = PrefixCheckpointCache::find_system_or_turn_cut(prompt.data(), L_0, N_p);
+                if (tc >= L_0 + 128 && N_p - tc >= 8 && N_p - tc <= 24) {
+                    mid_cut = tc;
+                } else {
+                    const int32_t body_cut = (N_p - 17) & ~3; // Guarantees 17 <= N_p - body_cut <= 20 (strictly <= 24!)
+                    if (body_cut > L_0 + 64) {
+                        mid_cut = body_cut;
+                    } else if (tc >= L_0 + 128 && N_p - tc >= 16) {
+                        mid_cut = tc;
+                    }
+                }
+            }
+            const int32_t df2_win_start = std::max<int32_t>(0, N_p - kDfWindow);
+
+            std::vector<int32_t> chunk_prev2;
+            int32_t cur_pos = L_0;
+            while (cur_pos < N_p) {
+                int32_t next_end = std::min<int32_t>(N_p, cur_pos + prefill_chunk_);
+                if (mid_cut > cur_pos && mid_cut < next_end) {
+                    next_end = mid_cut; // Pause at most ONCE at `<= 20`-token tail boundary
+                }
+                const int chunk_len = next_end - cur_pos;
+                const bool is_final = (next_end == N_p);
+                const int tap_tail  = (next_end > df2_win_start)
+                                          ? (next_end - std::max<int32_t>(cur_pos, df2_win_start))
+                                          : 0;
+
+                chunk_prev2.resize(static_cast<size_t>(chunk_len) * 2);
+                for (int r = 0; r < chunk_len; ++r) {
+                    const int32_t p = cur_pos + r;
+                    chunk_prev2[static_cast<size_t>(2 * r)]     = (p >= 2) ? prompt[static_cast<size_t>(p - 2)] : -1;
+                    chunk_prev2[static_cast<size_t>(2 * r + 1)] = (p >= 1) ? prompt[static_cast<size_t>(p - 1)] : -1;
+                }
+
+                cudaMemcpyAsync(gpu_buf_.d_prefill_toks, prompt.data() + cur_pos,
+                                static_cast<size_t>(chunk_len) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream_);
+                cudaMemcpyAsync(gpu_buf_.d_prefill_prev2, chunk_prev2.data(),
+                                chunk_prev2.size() * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream_);
+
+                prime_ple(prompt.data() + cur_pos, chunk_prev2.data(), chunk_len);
+                emit_target_prefill_chunk(
+                    weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
+                    st.slot_id, cur_pos, chunk_len,
+                    /*eval_last_token_head=*/is_final,
+                    /*full_logits=*/need_logits,
+                    tap_tail, stream_);
+
+                cur_pos = next_end;
+
+                if (cache_on && mid_cut > 0 && cur_pos == mid_cut) {
+                    prefix_cache_.save_checkpoint(
+                        st.req.session_id, prompt.data(), cur_pos, st.slot_id,
+                        attn_pool_, gpu_buf_.d_ple_hist, /*d_head_mixed_src=*/nullptr, stream_);
+                }
+            }
+
+            st.committed_len = N_p;
+            st.seq_tokens.assign(prompt.begin(), prompt.end());
+
+            first_tok = sample_single_row_from_head(
+                st, /*draw_pos=*/N_p - 1, prompt[static_cast<size_t>(N_p - 1)],
+                /*logits_already_computed=*/false, &first_lp);
+            save_head_mixed_ptr = gpu_buf_.d_head_mixed;
+        }
+
+        const auto t_pf1 = Clock::now();
+        st.res.prefill_ms = elapsed_ms(t_pf0, t_pf1);
+        if (st.res.prefill_ms > 0.0) {
+            st.res.prefill_tok_per_s = static_cast<double>(N_p) / (st.res.prefill_ms / 1000.0);
+            last_prefill_tps_.store(st.res.prefill_tok_per_s, std::memory_order_relaxed);
+        }
+
+        // Stream first generated token (`y_1`) IMMEDIATELY (recording exact TTFT before async/D2H checkpoint save)!
+        bool keep_going = false;
+        if (st.req.max_new_tokens > 0) {
+            keep_going = deliver_emitted_token(st, first_tok, TokenSource::Target, &first_lp);
+        } else {
+            st.res.finish_reason = "length";
+        }
+
+        // Save full-prompt Tier-1 checkpoint (`committed_len == N_p`, `d_head_mixed` intact)
+        if (save_head_mixed_ptr != nullptr && cfg_.enable_prefix_cache && prefix_cache_.enabled() && N_p >= 8) {
+            prefix_cache_.save_checkpoint(
+                st.req.session_id, prompt.data(), N_p, st.slot_id,
+                attn_pool_, gpu_buf_.d_ple_hist, save_head_mixed_ptr, stream_);
+        }
+
+        if (st.req.max_new_tokens <= 0 || !keep_going) {
+            retire_slot(st);
+            return;
+        }
+        st.pending_anchor = first_tok;
+    }
+
+    // ------------------------------------------------------------------------
+    // Step 1b: Fused Multi-Slot Batched Prefill (`C = 2..64` Concurrent Arrivals)
+    //   Sweeps all 40 layers' dense & 18.12 GiB MoE weights ONCE across all arriving
+    //   short/medium requests instead of `C` serial 40-layer prefill sweeps!
+    // ------------------------------------------------------------------------
+    void admit_and_prefill_batch(std::vector<ActiveSlot*>& free_slots, std::vector<PendingJob>& jobs) {
+        const size_t n = jobs.size();
+        if (n == 0) return;
+        if (n == 1) {
+            admit_and_prefill_slot(*free_slots[0], std::move(jobs[0]));
+            return;
+        }
+
+        struct BatchCand {
+            ActiveSlot* st       = nullptr;
+            int32_t     N_p      = 0;
+            int32_t     L_0      = 0;
+            int32_t     rem      = 0;
+            bool        need_log = false;
+            Clock::time_point t_pf0{};
+        };
+
+        std::vector<BatchCand> cands;
+        cands.reserve(n);
+
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t np = static_cast<int32_t>(jobs[i].req.prompt_tokens.size());
+            // Route invalid, empty, or multi-chunk (`> prefill_chunk_`) prompts through single-slot prefill
+            if (np <= 0 || np >= cfg_.max_context || np > prefill_chunk_) {
+                admit_and_prefill_slot(*free_slots[i], std::move(jobs[i]));
+                continue;
+            }
+
+            ActiveSlot& st = *free_slots[i];
+            const auto t_admit = Clock::now();
+            st.phase                  = SlotPhase::Decoding;
+            st.request_id             = jobs[i].request_id;
+            st.req                    = std::move(jobs[i].req);
+            st.on_done                = std::move(jobs[i].on_done);
+            st.submit_tp              = jobs[i].submit_tp;
+            st.admit_tp               = t_admit;
+            st.has_first_tok          = false;
+            st.cancelled              = false;
+            st.committed_len          = 0;
+            st.pending_anchor         = 0;
+            st.decode_accepted_tokens = 0;
+            st.seq_tokens.clear();
+
+            st.res               = GenerateResult{};
+            st.res.ok            = true;
+            st.res.request_id    = st.request_id;
+            st.res.queue_wait_ms = elapsed_ms(st.submit_tp, t_admit);
+            st.res.prompt_tokens = np;
+
+            if (st.req.sampling.has_seed) {
+                st.effective_seed = st.req.sampling.seed;
+            } else {
+                st.effective_seed = 0x9E3779B97F4A7C15ULL ^ (st.request_id * 0xBF58476D1CE4E5B9ULL);
+            }
+
+            total_requests_.fetch_add(1, std::memory_order_relaxed);
+            total_prompt_toks_.fetch_add(static_cast<uint64_t>(np), std::memory_order_relaxed);
+            suffix_pool_.checkout_or_sync(st.req.session_id, st.req.prompt_tokens.data(),
+                                          st.req.prompt_tokens.size(), st.suffix);
+
+            const auto t_pf0 = Clock::now();
+            const bool need_log = request_needs_full_logits(st.req.sampling);
+
+            PrefixMatchResult pmatch{};
+            if (cfg_.enable_prefix_cache && prefix_cache_.enabled()) {
+                pmatch = prefix_cache_.match_and_restore(
+                    st.req.session_id, st.req.prompt_tokens.data(), np,
+                    st.slot_id, attn_pool_, gpu_buf_.d_ple_hist, gpu_buf_.d_head_mixed, stream_);
+            }
+
+            int32_t L_0 = 0;
+            if (pmatch.hit && pmatch.matched_len > 0) {
+                L_0                         = pmatch.matched_len;
+                st.committed_len            = L_0;
+                st.res.cached_prefix_tokens = L_0;
+                st.seq_tokens.assign(st.req.prompt_tokens.begin(), st.req.prompt_tokens.begin() + L_0);
+            } else {
+                kernels::attn_slot_reset(attn_pool_, st.slot_id, stream_);
+                zero_slot_ple_history(gpu_buf_, st.slot_id, stream_);
+            }
+            if (!reserve_request_pages(st, L_0)) continue;
+            st.res.prefilled_tokens = np - L_0;
+
+            // Instant Tier-1 full-prompt cache hit (<1.5 ms, zero 40-layer sweep!)
+            if (L_0 == np && pmatch.has_head_mixed) {
+                DeviceRowLogprobOut first_lp{};
+                if (need_log) {
+                    kernels::launch_lm_head_logits(
+                        weights_.lm_head, gpu_buf_.d_head_mixed, gpu_buf_.d_logits,
+                        /*M=*/1, gemm_cache_, gemm_ws_, stream_);
+                } else {
+                    kernels::launch_lm_head_argmax(
+                        weights_.lm_head, gpu_buf_.d_head_mixed, gpu_buf_.d_out_tokens,
+                        /*M=*/1, gemm_cache_, gemm_ws_, stream_);
+                }
+                const int32_t first_tok = sample_single_row_from_head(
+                    st, np - 1, st.req.prompt_tokens[static_cast<size_t>(np - 1)], false, &first_lp);
+                st.committed_len = np;
+                st.seq_tokens    = st.req.prompt_tokens;
+                st.res.prefill_ms = elapsed_ms(t_pf0, Clock::now());
+                if (st.res.prefill_ms > 0.0) {
+                    st.res.prefill_tok_per_s = static_cast<double>(np) / (st.res.prefill_ms / 1000.0);
+                }
+                if (st.req.max_new_tokens <= 0) {
+                    st.res.finish_reason = "length";
+                    retire_slot(st);
+                } else if (!deliver_emitted_token(st, first_tok, TokenSource::Target, &first_lp)) {
+                    retire_slot(st);
+                } else {
+                    st.pending_anchor = first_tok;
+                }
+                continue;
+            }
+
+            cands.push_back(BatchCand{&st, np, L_0, np - L_0, need_log, t_pf0});
+        }
+
+        // Neighboring prompts with compatible arithmetic can share HC
+        // projections. BatchCand carries the original slot and completion.
+        std::stable_sort(cands.begin(), cands.end(),
+            [](const BatchCand& a, const BatchCand& b) { return a.rem < b.rem; });
+
+        // Pack `cands` into fused `<= prefill_chunk_` (`4096`-row, `<= 64`-slot) 40-layer sweeps!
+        std::vector<int32_t> h_toks;
+        std::vector<int32_t> h_prev2;
+        std::vector<int32_t> h_slots;
+        std::vector<int32_t> h_parent;
+
+        size_t cur = 0;
+        while (cur < cands.size()) {
+            const auto t_sub0 = Clock::now();
+            BatchedPrefillSlice slices[kMaxTreeNodes]{};
+            int sub_B = 0;
+            int sub_rows = 0;
+            bool sub_any_logits   = false;
+            bool sub_any_pen      = false;
+            bool sub_any_logprobs = false;
+
+            h_toks.clear();
+            h_prev2.clear();
+            h_slots.clear();
+            h_parent.clear();
+
+            while (cur < cands.size() && sub_B < kMaxTreeNodes) {
+                const BatchCand& bc = cands[cur];
+                if (sub_B > 0 && sub_rows + bc.rem > prefill_chunk_) break;
+
+                const auto& prompt = bc.st->req.prompt_tokens;
+                const int32_t df2_win_start = std::max<int32_t>(0, bc.N_p - kDfWindow);
+                const int32_t tap_beg = std::max<int32_t>(bc.L_0, df2_win_start);
+
+                slices[sub_B].slot    = bc.st->slot_id;
+                slices[sub_B].pos0    = bc.L_0;
+                slices[sub_B].row_off = sub_rows;
+                slices[sub_B].len     = bc.rem;
+                slices[sub_B].tap_off = tap_beg - bc.L_0;
+                slices[sub_B].tap_len = std::max<int32_t>(0, bc.N_p - tap_beg);
+
+                for (int r = 0; r < bc.rem; ++r) {
+                    const int g = sub_rows + r;
+                    const int32_t p = bc.L_0 + r;
+                    h_toks.push_back(prompt[static_cast<size_t>(p)]);
+                    h_prev2.push_back((p >= 2) ? prompt[static_cast<size_t>(p - 2)] : -1);
+                    h_prev2.push_back((p >= 1) ? prompt[static_cast<size_t>(p - 1)] : -1);
+                    h_slots.push_back(bc.st->slot_id);
+                    h_parent.push_back((r == 0) ? -1 : (g - 1));
+                }
+
+                gpu_buf_.h_accepted_pin[sub_B] = sub_rows + bc.rem - 1;
+                if (bc.need_log) sub_any_logits = true;
+                if (request_has_penalties(bc.st->req.sampling)) sub_any_pen = true;
+                if (bc.st->req.sampling.logprobs >= 0) sub_any_logprobs = true;
+
+                sub_rows += bc.rem;
+                ++sub_B;
+                ++cur;
+            }
+
+            cudaMemcpyAsync(gpu_buf_.d_prefill_toks, h_toks.data(),
+                            h_toks.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(gpu_buf_.d_prefill_prev2, h_prev2.data(),
+                            h_prev2.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(gpu_buf_.d_prefill_slots, h_slots.data(),
+                            h_slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(gpu_buf_.d_prefill_parent, h_parent.data(),
+                            h_parent.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(gpu_buf_.d_accepted_idx, gpu_buf_.h_accepted_pin,
+                            static_cast<size_t>(sub_B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+
+            prime_ple(h_toks.data(), h_prev2.data(), sub_rows);
+            emit_target_batched_prefill(
+                weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
+                slices, sub_B, sub_rows,
+                /*any_greedy=*/!sub_any_logits,
+                /*any_full_logits=*/sub_any_logits,
+                stream_);
+
+            if (sub_any_logits) {
+                int pen_cursor = 0;
+                DecodeStepMetaBlob& hm = *gpu_buf_.h_meta_pinned;
+                for (int b = 0; b < sub_B; ++b) {
+                    const BatchCand& bc      = cands[cur - static_cast<size_t>(sub_B - b)];
+                    const auto& prompt       = bc.st->req.prompt_tokens;
+                    const SamplingParams& sp = bc.st->req.sampling;
+                    const bool slot_pen      = request_has_penalties(sp);
+
+                    hm.token_ids[b] = prompt[static_cast<size_t>(bc.N_p - 1)];
+
+                    int slot_hist_off = pen_cursor;
+                    int take_h        = 0;
+                    if (slot_pen && bc.N_p - 1 > 0) {
+                        take_h = std::min<int>(bc.N_p - 1, std::min<int>(std::max<int>(0, sp.penalty_last_n - 1), 192));
+                        if (pen_cursor + take_h <= kMaxPenHistFlat) {
+                            for (int h = 0; h < take_h; ++h) {
+                                h_penalty_hist_[pen_cursor + h] = prompt[static_cast<size_t>((bc.N_p - 1) - take_h + h)];
+                            }
+                            pen_cursor += take_h;
+                        } else {
+                            take_h = 0;
+                        }
+                    }
+
+                    DeviceRowSampleParams& rp = h_sample_params_[b];
+                    rp               = DeviceRowSampleParams{};
+                    rp.seed          = bc.st->effective_seed;
+                    rp.draw_pos      = bc.N_p - 1;
+                    rp.tree_anc_mask = 1ULL;
+                    rp.temperature   = sp.temperature;
+                    rp.top_p         = sp.top_p;
+                    rp.min_p         = sp.min_p;
+                    rp.top_k         = sp.top_k;
+                    rp.rep_penalty   = sp.repetition_penalty;
+                    rp.freq_penalty  = sp.frequency_penalty;
+                    rp.pres_penalty  = sp.presence_penalty;
+                    rp.hist_offset   = slot_hist_off;
+                    rp.hist_len      = take_h;
+                    rp.slot_row0     = b;
+                    rp.want_logprobs = sp.logprobs;
+                    rp.active        = 1u;
+                }
+
+                cudaMemcpyAsync(gpu_buf_.d_meta->token_ids, gpu_buf_.h_meta_pinned->token_ids,
+                                static_cast<size_t>(sub_B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+                cudaMemcpyAsync(d_sample_params_, h_sample_params_,
+                                static_cast<size_t>(sub_B) * sizeof(DeviceRowSampleParams), cudaMemcpyHostToDevice, stream_);
+                if (sub_any_pen && pen_cursor > 0) {
+                    cudaMemcpyAsync(d_penalty_hist_, h_penalty_hist_,
+                                    static_cast<size_t>(pen_cursor) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+                }
+                launch_coupled_gumbel_sample(
+                    gpu_buf_.d_logits, sub_B, kVocabSize,
+                    d_sample_params_, gpu_buf_.d_meta->token_ids, d_penalty_hist_,
+                    sub_any_pen, sub_any_logprobs, gpu_buf_.d_out_tokens,
+                    sub_any_logprobs ? d_sample_lps_ : nullptr, stream_);
+                if (sub_any_logprobs) {
+                    cudaMemcpyAsync(h_sample_lps_, d_sample_lps_,
+                                    static_cast<size_t>(sub_B) * sizeof(DeviceRowLogprobOut),
+                                    cudaMemcpyDeviceToHost, stream_);
+                }
+            }
+
+            cudaStreamSynchronize(stream_);
+            const auto t_sub1 = Clock::now();
+            const double batch_pf_ms = elapsed_ms(t_sub0, t_sub1);
+            if (batch_pf_ms > 0.0) {
+                last_prefill_tps_.store(static_cast<double>(sub_rows) / (batch_pf_ms / 1000.0),
+                                        std::memory_order_relaxed);
+            }
+
+            // Deliver first token across ALL `sub_B` concurrent streams immediately!
+            for (int b = 0; b < sub_B; ++b) {
+                BatchCand& bc  = cands[cur - static_cast<size_t>(sub_B - b)];
+                ActiveSlot& st = *bc.st;
+                st.committed_len     = bc.N_p;
+                st.seq_tokens        = st.req.prompt_tokens;
+                st.res.prefill_ms    = elapsed_ms(bc.t_pf0, t_sub1);
+                if (st.res.prefill_ms > 0.0) {
+                    st.res.prefill_tok_per_s = static_cast<double>(bc.N_p) / (st.res.prefill_ms / 1000.0);
+                }
+
+                const int32_t first_tok = gpu_buf_.h_out_tokens[b];
+                const DeviceRowLogprobOut* lp_ptr =
+                    (sub_any_logprobs && st.req.sampling.logprobs >= 0) ? &h_sample_lps_[b] : nullptr;
+
+                if (st.req.max_new_tokens <= 0) {
+                    st.res.finish_reason = "length";
+                    retire_slot(st);
+                } else if (!deliver_emitted_token(st, first_tok, TokenSource::Target, lp_ptr)) {
+                    retire_slot(st);
+                } else {
+                    st.pending_anchor = first_tok;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Step 2: DFlash2 Lattice Draft Extractor (Target-Conditioned 7-Position Block)
+    // ------------------------------------------------------------------------
+    void populate_dflash2_lattice(ActiveSlot& st, int /*slot_budget*/, int /*rem_gen*/, DFlash2Lattice& lat) {
+        lat = DFlash2Lattice{};
+        constexpr int D1 = kDfBlockSize - 1; // 7
+
+        const auto t_d0 = Clock::now();
+        run_df2_draft_slot(st.slot_id, st.pending_anchor, st.committed_len);
+        cudaStreamSynchronize(stream_);
+        const double d_ms = elapsed_ms(t_d0, Clock::now());
+
+        lat.num_positions    = D1;
+        lat.top_k            = kDfTopK;
+        lat.has_pairs        = true;
+        lat.pairs_include_unary = true;
+        lat.has_primary_path = true;
+
+        for (int p = 0; p < D1; ++p) {
+            lat.primary_ids[p]  = gpu_buf_.h_df2_draft_ids[p];
+            lat.primary_conf[p] = gpu_buf_.h_df2_conf[p];
+            for (int k = 0; k < kDfTopK; ++k) {
+                lat.cand_id[p][k] = gpu_buf_.h_df2_top_ids[p * kDfTopK + k];
+                lat.cand_lp[p][k] = gpu_buf_.h_df2_top_lps[p * kDfTopK + k];
+                for (int kp = 0; kp < kDfTopK; ++kp) {
+                    lat.pairs[p][kp][k] = gpu_buf_.h_df2_pairs[(p * kDfTopK + kp) * kDfTopK + k];
+                }
+            }
+        }
+
+        // Note: DFlash2's 5-layer KV ring requires target hidden-state taps `{20,24,28,32,36}` at every
+        // context position; chaining a 2nd DFlash2 block before target verification attends to unverified
+        // mask-token KV (`[248077 x 7]`). Coherent depth extension beyond +7 (+8..+24) is instead grafted
+        // at zero GPU cost via `SuffixAutomaton::propose_after` inside `TreePlanner`!
+        bucket_costs_.observe_draft_ms(d_ms);
+    }
+
+    // ------------------------------------------------------------------------
+    // Step 3: Multi-Stream Continuous-Batching & Speculative Tree Decode Step
+    // ------------------------------------------------------------------------
+    void run_decode_batch_step(std::vector<ActiveSlot*>& batch) {
+        const int C = static_cast<int>(batch.size());
+        if (C <= 0) return;
+
+        // 4-Gear Automatic Per-Slot Tree Budget Policy:
+        //   C == 1     : Full Hybrid DFlash2 (1 or 2 block) + Suffix Multi-Branch Tree (M <= 32)
+        //   C == 2..4  : 1-Block DFlash2 + Suffix Sub-Trees (M_slot <= 12, M_total <= 48)
+        //   C == 5..16 : Zero-Cost O(1) Suffix Automaton Sub-Trees (M_slot <= 64/C, M_total <= 64)
+        // Optional per-request speculative mode tag in `session_id` (e.g. "__spec:none:1", "__spec:none_tc:1",
+        // "__spec:df2_tc:16", "__spec:sfx_tc:16", "__spec:hyb_tc:24") for zero-reload 0-ULP parity tests!
+        int force_min_bucket = 1;
+        auto parse_req_spec_tag = [&](const std::string& sid, DrafterMode& io_mode, int& io_budget) -> bool {
+            if (sid.rfind("__spec:", 0) != 0) return false;
+            const std::string rest = sid.substr(7);
+            const size_t colon = rest.find(':');
+            std::string mstr = (colon == std::string::npos) ? rest : rest.substr(0, colon);
+            if (colon != std::string::npos) {
+                io_budget = std::max(1, std::atoi(rest.substr(colon + 1).c_str()));
+            }
+            if (mstr.size() > 3 && mstr.substr(mstr.size() - 3) == "_tc") {
+                force_min_bucket = std::max(force_min_bucket, 8);
+                mstr.resize(mstr.size() - 3);
+            }
+            if (mstr == "none" || io_budget <= 1) { io_mode = DrafterMode::None; io_budget = 1; }
+            else if (mstr == "df2" || mstr == "dflash2") io_mode = DrafterMode::DFlash2;
+            else if (mstr == "sfx" || mstr == "suffix")  io_mode = DrafterMode::Suffix;
+            else if (mstr == "hyb" || mstr == "hybrid")  io_mode = DrafterMode::Hybrid;
+            return true;
+        };
+
+        //   C == 1     : Full Hybrid DFlash2 + Suffix Multi-Branch Tree (M <= 24..32)
+        //   C == 2..16 : Wide Tensor-Core Continuous Batching + High-Precision Order-6/12 Suffix Superblocks!
+        //   C >= 17    : Pure Wide Tensor-Core 1-Token-Per-Slot Continuous Batching (M_total = C <= 64)
+        DrafterMode eff_drafter = cfg_.drafter;
+        int eff_budget          = cfg_.spec_tree_budget;
+        if (C == 1) {
+            (void)parse_req_spec_tag(batch[0]->req.session_id, eff_drafter, eff_budget);
+        }
+        const bool spec_enabled = (eff_drafter != DrafterMode::None && eff_budget > 1);
+        int per_slot_budget = 1;
+        if (spec_enabled) {
+            if (C == 1)       per_slot_budget = std::clamp<int>(eff_budget, 2, kMaxSpecTreeNodes);
+            else if (C <= 4)  per_slot_budget = std::min<int>({eff_budget, 8,  kMaxTreeNodes / C});
+            else if (C <= 16) per_slot_budget = std::min<int>({eff_budget, 4,  kMaxTreeNodes / C});
+            else              per_slot_budget = 1;
+        }
+
+        const bool use_neural_df2 =
+            weights_.dflash2.loaded &&
+            (eff_drafter == DrafterMode::Hybrid || eff_drafter == DrafterMode::DFlash2 || eff_drafter == DrafterMode::Mtp) &&
+            (C == 1) && (per_slot_budget > 1);
+        const bool use_suffix =
+            (eff_drafter == DrafterMode::Hybrid || eff_drafter == DrafterMode::Suffix) &&
+            (per_slot_budget > 1);
+
+        // 1. Build per-slot speculative tree plans & pack into global batch `[0 .. total_rows - 1]`
+        int total_rows = 0;
+        bool batch_needs_logits   = false;
+        bool batch_any_penalties  = false;
+        bool batch_any_logprobs   = false;
+
+        DecodeStepMetaBlob& hm = *gpu_buf_.h_meta_pinned;
+
+        for (int i = 0; i < C; ++i) {
+            ActiveSlot& st = *batch[static_cast<size_t>(i)];
+            const int rem_gen = st.req.max_new_tokens - st.res.generated_tokens;
+
+            // Keep `st.suffix` synchronized up through `[seq_tokens ..., pending_anchor]`
+            if (st.suffix.size() == static_cast<size_t>(st.committed_len)) {
+                st.suffix.append(st.pending_anchor);
+            } else if (st.suffix.size() != static_cast<size_t>(st.committed_len + 1)) {
+                st.suffix.sync(st.seq_tokens.data(), st.seq_tokens.size());
+                st.suffix.append(st.pending_anchor);
+            }
+
+            DrafterMode slot_mode = eff_drafter;
+            int slot_b = per_slot_budget;
+            (void)parse_req_spec_tag(st.req.session_id, slot_mode, slot_b);
+            slot_b = std::min({slot_b, per_slot_budget, rem_gen});
+            const bool slot_df2 = use_neural_df2 &&
+                (slot_mode == DrafterMode::Hybrid || slot_mode == DrafterMode::DFlash2 || slot_mode == DrafterMode::Mtp);
+            bool slot_sfx = use_suffix &&
+                (slot_mode == DrafterMode::Hybrid || slot_mode == DrafterMode::Suffix);
+
+            // In multi-stream batches (C >= 2), only expand Suffix tokens on high-certainty Order-6/12 matches
+            // so general prose stays in compact M = C Tensor Core buckets without wasted MoE DRAM traffic!
+            if (C >= 2 && slot_sfx) {
+                SuffixBranchProposal peek_c{};
+                if (st.suffix.propose_branches(slot_b, 1, &peek_c) <= 0 || peek_c.match_len < 6) {
+                    slot_sfx = false;
+                }
+            }
+
+            if (slot_b <= 1 || (!slot_df2 && !slot_sfx) || rem_gen <= 0 ||
+                st.committed_len + slot_b + 2 >= cfg_.max_context) {
+                st.step_plan = TreePlanner::build_single_token(st.pending_anchor, st.committed_len);
+            } else {
+                // Zero-Cost Grace-CPU Suffix Superblock Fast-Path:
+                // When SuffixAutomaton already has an Order-6 or Order-12 lock-on continuation (>= 8 tokens)
+                // at low/greedy temperature, skip the 6.4 ms DFlash2 GPU draft pass + host sync completely!
+                bool skip_df2_for_sfx_lockon = false;
+                if (slot_df2 && slot_sfx &&
+                    (!std::isfinite(st.req.sampling.temperature) || st.req.sampling.temperature <= 0.25f)) {
+                    SuffixBranchProposal peek{};
+                    if (st.suffix.propose_branches(16, 1, &peek) > 0 &&
+                        peek.match_len >= 6 && peek.length >= 8) {
+                        skip_df2_for_sfx_lockon = true;
+                    }
+                }
+
+                DFlash2Lattice lat{};
+                const DFlash2Lattice* lat_ptr = nullptr;
+                const bool run_df2_now = slot_df2 && !skip_df2_for_sfx_lockon;
+                if (run_df2_now) {
+                    populate_dflash2_lattice(st, slot_b, rem_gen, lat);
+                    lat_ptr = &lat;
+                }
+                st.step_plan = TreePlanner::build_hybrid_tree(
+                    st.pending_anchor,
+                    st.committed_len,
+                    std::min(slot_b, kMaxTreeNodes - total_rows - (C - 1 - i)),
+                    rem_gen,
+                    st.req.sampling,
+                    lat_ptr,
+                    slot_sfx ? &st.suffix : nullptr,
+                    bucket_costs_,
+                    run_df2_now);
+            }
+
+            st.batch_row0 = total_rows;
+            gpu_buf_.h_past_pinned[st.slot_id] = st.committed_len;
+
+            const SpecTreePlan& pl = st.step_plan;
+            for (int m = 0; m < pl.num_nodes; ++m) {
+                const int g = st.batch_row0 + m;
+                hm.token_ids[g]  = pl.tokens[m];
+                hm.slots[g]      = st.slot_id;
+                hm.positions[g]  = pl.positions[m];
+                hm.parent_idx[g] = (pl.parent_row[m] >= 0) ? (st.batch_row0 + pl.parent_row[m]) : -1;
+                hm.tree_mask[g]  = (pl.tree_anc_mask[m] << static_cast<uint32_t>(st.batch_row0));
+                hm.active_row[g] = 1u;
+
+                // Exact Layer-1 PLE `prev2_ids` (`[2*g] = t-2`, `[2*g+1] = t-1`) along tree ancestors!
+                int32_t prev1 = -1;
+                int32_t prev2 = -1;
+                if (pl.parent_row[m] >= 0) {
+                    const int p1 = pl.parent_row[m];
+                    prev1 = pl.tokens[p1];
+                    if (pl.parent_row[p1] >= 0) {
+                        prev2 = pl.tokens[pl.parent_row[p1]];
+                    } else if (st.committed_len >= 1) {
+                        prev2 = st.seq_tokens[static_cast<size_t>(st.committed_len - 1)];
+                    }
+                } else {
+                    if (st.committed_len >= 1) prev1 = st.seq_tokens[static_cast<size_t>(st.committed_len - 1)];
+                    if (st.committed_len >= 2) prev2 = st.seq_tokens[static_cast<size_t>(st.committed_len - 2)];
+                }
+                hm.prev2_ids[2 * g]     = prev2;
+                hm.prev2_ids[2 * g + 1] = prev1;
+            }
+
+            total_rows += pl.num_nodes;
+            if (request_needs_full_logits(st.req.sampling)) batch_needs_logits  = true;
+            if (request_has_penalties(st.req.sampling))     batch_any_penalties = true;
+            if (st.req.sampling.logprobs >= 0)              batch_any_logprobs  = true;
+
+            st.res.decode_steps++;
+            st.res.draft_depth_offered       += pl.primary_depth;
+            st.res.draft_tree_nodes_verified += std::max(0, pl.num_nodes - 1);
+            total_decode_steps_.fetch_add(1, std::memory_order_relaxed);
+            total_draft_offered_.fetch_add(static_cast<uint64_t>(pl.primary_depth), std::memory_order_relaxed);
+        }
+
+        const int M_bucket = clamp_decode_bucket(std::max(total_rows, force_min_bucket));
+        for (int g = total_rows; g < M_bucket; ++g) {
+            hm.token_ids[g]        = 0;
+            hm.slots[g]            = batch[0]->slot_id;
+            hm.positions[g]        = -1;
+            hm.parent_idx[g]       = -1;
+            hm.tree_mask[g]        = (g < 64) ? (1ULL << g) : 0ULL;
+            hm.prev2_ids[2 * g]    = -1;
+            hm.prev2_ids[2 * g + 1]= -1;
+            hm.active_row[g]       = 0u;
+        }
+
+        // 2. Upload step metadata & launch 40-Layer Target CUDA Graph!
+        const auto t_v0 = Clock::now();
+        cudaMemcpyAsync(gpu_buf_.d_meta, &hm, sizeof(hm), cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(gpu_buf_.d_past_lens, gpu_buf_.h_past_pinned,
+                        static_cast<size_t>(total_slots_) * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream_);
+
+        prime_ple(hm.token_ids, hm.prev2_ids, total_rows);
+        // Every live slot contributes at least one row. Equality excludes
+        // every speculative child, independently of the padded graph bucket.
+        const bool independent_roots = C >= 8 && C == total_rows;
+        run_target_forward_bucket(M_bucket, batch_needs_logits, independent_roots);
+
+        // 3. If any slot uses stochastic sampling, penalties, or logprobs, run GPU Coupled Gumbel-Max!
+        if (batch_needs_logits) {
+            int pen_cursor = 0;
+            for (int i = 0; i < C; ++i) {
+                const ActiveSlot& st   = *batch[static_cast<size_t>(i)];
+                const SpecTreePlan& pl = st.step_plan;
+                const SamplingParams& sp = st.req.sampling;
+                const bool slot_pen    = request_has_penalties(sp);
+
+                int slot_hist_off = pen_cursor;
+                int slot_max_h    = 0;
+                if (slot_pen && st.committed_len > 0) {
+                    slot_max_h = std::min<int>(st.committed_len, std::min<int>(sp.penalty_last_n, 192));
+                    if (pen_cursor + slot_max_h <= kMaxPenHistFlat) {
+                        for (int h = 0; h < slot_max_h; ++h) {
+                            h_penalty_hist_[pen_cursor + h] =
+                                st.seq_tokens[static_cast<size_t>(st.committed_len - slot_max_h + h)];
+                        }
+                        pen_cursor += slot_max_h;
+                    } else {
+                        slot_max_h = 0;
+                    }
+                }
+
+                for (int m = 0; m < pl.num_nodes; ++m) {
+                    const int g = st.batch_row0 + m;
+                    DeviceRowSampleParams& rp = h_sample_params_[g];
+                    rp               = DeviceRowSampleParams{};
+                    rp.seed          = st.effective_seed;
+                    rp.draw_pos      = pl.positions[m];
+                    rp.tree_anc_mask = pl.tree_anc_mask[m]; // Relative to `slot_row0`!
+                    rp.temperature   = sp.temperature;
+                    rp.top_p         = sp.top_p;
+                    rp.min_p         = sp.min_p;
+                    rp.top_k         = sp.top_k;
+                    rp.rep_penalty   = sp.repetition_penalty;
+                    rp.freq_penalty  = sp.frequency_penalty;
+                    rp.pres_penalty  = sp.presence_penalty;
+                    // Trim prior history by `depth[m] + 1` (since `tree_anc_mask[m]` has `depth[m] + 1` tokens)
+                    // so `[prior + tree_anc]` equals the exact `penalty_last_n` window!
+                    const int want_prior = slot_pen
+                                               ? std::min<int>(slot_max_h, std::max<int>(0, sp.penalty_last_n - (pl.depth[m] + 1)))
+                                               : 0;
+                    rp.hist_offset   = slot_hist_off + (slot_max_h - want_prior);
+                    rp.hist_len      = want_prior;
+                    rp.slot_row0     = st.batch_row0;
+                    rp.want_logprobs = sp.logprobs;
+                    rp.active        = 1u;
+                }
+            }
+            for (int g = total_rows; g < M_bucket; ++g) {
+                h_sample_params_[g]        = DeviceRowSampleParams{};
+                h_sample_params_[g].active = 0u;
+            }
+
+            cudaMemcpyAsync(d_sample_params_, h_sample_params_,
+                            static_cast<size_t>(M_bucket) * sizeof(DeviceRowSampleParams),
+                            cudaMemcpyHostToDevice, stream_);
+            if (batch_any_penalties && pen_cursor > 0) {
+                cudaMemcpyAsync(d_penalty_hist_, h_penalty_hist_,
+                                static_cast<size_t>(pen_cursor) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream_);
+            }
+
+            launch_coupled_gumbel_sample(
+                gpu_buf_.d_logits, M_bucket, kVocabSize,
+                d_sample_params_, gpu_buf_.d_meta->token_ids, d_penalty_hist_,
+                batch_any_penalties, batch_any_logprobs,
+                gpu_buf_.d_out_tokens,
+                batch_any_logprobs ? d_sample_lps_ : nullptr,
+                stream_);
+            if (batch_any_logprobs) {
+                cudaMemcpyAsync(h_sample_lps_, d_sample_lps_,
+                                static_cast<size_t>(total_rows) * sizeof(DeviceRowLogprobOut),
+                                cudaMemcpyDeviceToHost, stream_);
+            }
+        }
+
+        cudaStreamSynchronize(stream_);
+        if (C == 1) {
+            bucket_costs_.observe_verify_ms(M_bucket, elapsed_ms(t_v0, Clock::now()));
+        }
+
+        // 4. Verify each slot's tree, coalesce all accepted-row commits, and deliver tokens!
+        struct SlotCommitInfo {
+            ActiveSlot* st         = nullptr;
+            int         keep_off   = 0;
+            int         n_keep     = 0;
+            int         pre_len    = 0;
+            bool        slot_alive = true;
+            bool        commit_df2 = false;
+        };
+
+        SlotCommitInfo cinfo[kMaxTreeNodes]{};
+        int total_keep = 0;
+
+        for (int i = 0; i < C; ++i) {
+            ActiveSlot& st         = *batch[static_cast<size_t>(i)];
+            const SpecTreePlan& pl = st.step_plan;
+            const TreeVerifyOutcome out = TreePlanner::verify_tree_picks(
+                pl, gpu_buf_.h_out_tokens + st.batch_row0);
+            const int keep_off = total_keep;
+            int n_keep = 0;
+            bool slot_alive = true;
+            for (int k = 0; k < out.num_accepted_tokens; ++k) {
+                const int global_row = st.batch_row0 + out.accepted_rows[k];
+                gpu_buf_.h_accepted_pin[total_keep++] = global_row;
+                ++n_keep;
+
+                const DeviceRowLogprobOut* lp_ptr =
+                    (batch_any_logprobs && st.req.sampling.logprobs >= 0) ? &h_sample_lps_[global_row] : nullptr;
+                if (!deliver_emitted_token(st, out.emitted_tokens[k], out.emitted_sources[k], lp_ptr)) {
+                    slot_alive = false;
+                    break;
+                }
+            }
+
+            st.decode_accepted_tokens += n_keep;
+            total_decode_accepted_toks_.fetch_add(
+                static_cast<uint64_t>(n_keep), std::memory_order_relaxed);
+
+            const bool skip_df2_commit =
+                (st.req.session_id.rfind("__spec:none", 0) == 0 ||
+                 st.req.session_id.rfind("__spec:sfx", 0) == 0);
+            const int pre_len = st.committed_len;
+
+            if (n_keep > 0) {
+                // Advance committed `seq_tokens`: row 0 committed `pending_anchor`, rows `1..n_keep-1`
+                // committed `emitted_tokens[0..n_keep-2]`, and `emitted_tokens[n_keep-1]` is new `pending_anchor`!
+                st.seq_tokens.push_back(st.pending_anchor);
+                for (int k = 0; k + 1 < n_keep; ++k) {
+                    st.seq_tokens.push_back(out.emitted_tokens[k]);
+                }
+                st.committed_len += n_keep;
+                st.pending_anchor = out.emitted_tokens[n_keep - 1];
+
+                // Append newly emitted tokens `[0 .. n_keep - 2]` into `st.suffix`
+                for (int k = 0; k + 1 < n_keep; ++k) {
+                    st.suffix.append(out.emitted_tokens[k]);
+                }
+            }
+
+            cinfo[i].st         = &st;
+            cinfo[i].keep_off   = keep_off;
+            cinfo[i].n_keep     = n_keep;
+            cinfo[i].pre_len    = pre_len;
+            cinfo[i].slot_alive = slot_alive;
+            cinfo[i].commit_df2 = (n_keep > 0) && weights_.dflash2.loaded && !skip_df2_commit &&
+                                  ((slot_alive && use_neural_df2) || cfg_.enable_prefix_cache);
+        }
+
+        if (total_keep > 0) {
+            // Single coalesced H2D upload of all accepted row indices across all `C` slots!
+            cudaMemcpyAsync(gpu_buf_.d_accepted_idx, gpu_buf_.h_accepted_pin,
+                            static_cast<size_t>(total_keep) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream_);
+
+            Df2CommitSlice df_slices[kMaxTreeNodes]{};
+            int n_df_slices = 0;
+
+            for (int i = 0; i < C; ++i) {
+                const SlotCommitInfo& ci = cinfo[i];
+                if (ci.n_keep <= 0) continue;
+                const int32_t* slot_d_acc = gpu_buf_.d_accepted_idx + ci.keep_off;
+
+                kernels::launch_attn_commit_accepted(
+                    attn_pool_, ci.st->slot_id, ci.pre_len,
+                    slot_d_acc, nullptr, ci.n_keep, stream_, true, independent_roots);
+                kernels::launch_ple_commit(
+                    gpu_buf_.d_ple_hist, ci.st->slot_id, gpu_buf_.d_ple_norm_out,
+                    slot_d_acc, nullptr, ci.n_keep, stream_);
+
+                if (ci.commit_df2) {
+                    df_slices[n_df_slices].slot    = ci.st->slot_id;
+                    df_slices[n_df_slices].pos0    = ci.pre_len;
+                    df_slices[n_df_slices].row_off = ci.keep_off;
+                    df_slices[n_df_slices].n_rows  = ci.n_keep;
+                    ++n_df_slices;
+                }
+            }
+
+            // Single fused DFlash2 tap gather + `fc` + `hidden_norm` + 5x `(k_proj, v_proj)` across ALL `C` slots
+            // (eliminates 31 redundant 13-kernel DFlash2 weight reads per step at `C = 32`!)
+            if (n_df_slices > 0) {
+                launch_gather_df2_commit_taps(
+                    gpu_buf_.d_df2_taps, gpu_buf_.d_accepted_idx,
+                    gpu_buf_.d_df2_commit_taps, total_keep, stream_);
+                if (n_df_slices == 1 && df_slices[0].row_off == 0 && df_slices[0].n_rows == total_keep) {
+                    emit_dflash2_commit_taps(
+                        weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
+                        df_slices[0].slot, df_slices[0].pos0, df_slices[0].n_rows,
+                        gpu_buf_.d_df2_commit_taps, stream_);
+                } else {
+                    emit_dflash2_batched_commit_taps(
+                        weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
+                        df_slices, n_df_slices, total_keep,
+                        gpu_buf_.d_df2_commit_taps, stream_, n_df_slices == C);
+                }
+            }
+        }
+
+        // Commits and subsequent work share the stream. Overlap planning
+        // until retirement or prefill reuses the pinned accepted-row buffer.
+        // The verify fence always precedes the next decode write to this buffer.
+        for (int i = 0; i < C; ++i) {
+            if (!cinfo[i].slot_alive) {
+                cudaStreamSynchronize(stream_);
+                break;
+            }
+        }
+        for (int i = 0; i < C; ++i) {
+            if (!cinfo[i].slot_alive) {
+                retire_slot(*cinfo[i].st);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Slot Retirement, Multi-Turn Prefix Checkin, & Telemetry Updates
+    // ------------------------------------------------------------------------
+    void retire_slot(ActiveSlot& st) {
+        const auto now = Clock::now();
+        st.res.total_ms = elapsed_ms(st.submit_tp, now);
+        if (st.has_first_tok) {
+            st.res.decode_ms = elapsed_ms(st.first_tok_tp, now);
+            if (st.res.decode_ms > 0.05 && st.res.generated_tokens > 1) {
+                st.res.decode_tok_per_s =
+                    static_cast<double>(st.res.generated_tokens - 1) / (st.res.decode_ms / 1000.0);
+            } else if (st.res.total_ms > 0.05 && st.res.generated_tokens >= 1) {
+                st.res.decode_tok_per_s =
+                    static_cast<double>(st.res.generated_tokens) / (st.res.total_ms / 1000.0);
+            }
+        }
+        if (st.res.decode_steps > 0) {
+            st.res.mean_accepted_len =
+                static_cast<double>(st.decode_accepted_tokens) / static_cast<double>(st.res.decode_steps);
+        }
+        if (st.res.draft_depth_offered > 0) {
+            st.res.acceptance_rate =
+                static_cast<double>(st.res.draft_accepted) / static_cast<double>(st.res.draft_depth_offered);
+        }
+
+        // Save completed conversation history into `SessionSuffixPool` & `PrefixCheckpointCache`
+        if (st.res.ok && !st.seq_tokens.empty()) {
+            st.suffix.sync(st.seq_tokens.data(), st.seq_tokens.size());
+            if (st.pending_anchor > 0) st.suffix.append(st.pending_anchor);
+            suffix_pool_.checkin(st.req.session_id, st.suffix);
+
+            if (cfg_.enable_prefix_cache && prefix_cache_.enabled() &&
+                st.committed_len >= 16 && st.committed_len > st.res.prompt_tokens) {
+                prefix_cache_.save_checkpoint(
+                    st.req.session_id, st.seq_tokens.data(), st.committed_len,
+                    st.slot_id, attn_pool_, gpu_buf_.d_ple_hist,
+                    /*d_head_mixed_src=*/nullptr, stream_);
+            }
+        }
+
+        // Release slot's physical KV pages beyond floor
+        kernels::attn_slot_reset(attn_pool_, st.slot_id, stream_);
+
+        // Record monitor entry for `/api/monitor`
+        {
+            std::lock_guard<std::mutex> tlock(telemetry_mu_);
+            RequestMonitorEntry me{};
+            me.request_id           = st.request_id;
+            me.prompt_tokens        = st.res.prompt_tokens;
+            me.cached_tokens        = st.res.cached_prefix_tokens;
+            me.predicted_tokens     = st.res.generated_tokens;
+            me.prompt_per_second    = st.res.prefill_tok_per_s;
+            me.predicted_per_second = st.res.decode_tok_per_s;
+            me.draft_n              = st.res.draft_depth_offered;
+            me.draft_n_accepted     = st.res.draft_accepted;
+            me.mean_accepted_len    = st.res.mean_accepted_len;
+            me.finish_reason        = st.res.finish_reason;
+            recent_requests_.push_back(std::move(me));
+            if (recent_requests_.size() > 32) recent_requests_.pop_front();
+        }
+
+        if (st.res.decode_tok_per_s > 0.0) {
+            live_decode_tps_.store(st.res.decode_tok_per_s, std::memory_order_relaxed);
+            double prev_peak = peak_decode_tps_.load(std::memory_order_relaxed);
+            while (st.res.decode_tok_per_s > prev_peak &&
+                   !peak_decode_tps_.compare_exchange_weak(prev_peak, st.res.decode_tok_per_s)) {}
+        }
+
+        {
+            std::lock_guard<std::mutex> qlock(queue_mu_);
+            cancelled_ids_.erase(st.request_id);
+        }
+
+        auto cb    = std::move(st.on_done);
+        auto final = std::move(st.res);
+        st.phase   = SlotPhase::Idle;
+        st.seq_tokens.clear();
+        st.committed_len = 0;
+
+        in_flight_.fetch_sub(1, std::memory_order_release);
+        if (cb) cb(std::move(final));
+    }
+
+    void tick_live_throughput() {
+        const auto now = Clock::now();
+        const double dt_s = elapsed_ms(last_tps_tick_, now) / 1000.0;
+        if (dt_s < 0.50) return;
+
+        const uint64_t cur_gen = total_gen_toks_.load(std::memory_order_relaxed);
+        const uint64_t delta   = (cur_gen >= last_tick_gen_toks_) ? (cur_gen - last_tick_gen_toks_) : 0;
+        const double tps       = static_cast<double>(delta) / dt_s;
+        last_tps_tick_         = now;
+        last_tick_gen_toks_    = cur_gen;
+
+        if (tps > 0.0) {
+            live_decode_tps_.store(tps, std::memory_order_relaxed);
+            double prev_peak = peak_decode_tps_.load(std::memory_order_relaxed);
+            while (tps > prev_peak && !peak_decode_tps_.compare_exchange_weak(prev_peak, tps)) {}
+        } else if (in_flight_.load(std::memory_order_relaxed) == 0) {
+            live_decode_tps_.store(0.0, std::memory_order_relaxed);
+        }
+
+        std::lock_guard<std::mutex> tlock(telemetry_mu_);
+        history_tok_s_.push_back(tps);
+        if (history_tok_s_.size() > 60) history_tok_s_.pop_front();
+    }
+
+    // ------------------------------------------------------------------------
+    // Background Continuous-Batching Scheduler Loop
+    // ------------------------------------------------------------------------
+    void scheduler_loop() {
+        cudaSetDevice(cfg_.device_id);
+        std::vector<ActiveSlot*> active_batch;
+        active_batch.reserve(static_cast<size_t>(active_slots_));
+
+        while (!stop_sched_.load(std::memory_order_acquire)) {
+            // 1. Count currently active decoding slots
+            active_batch.clear();
+            int64_t used_kv = 0;
+            for (auto& s : slots_) {
+                if (s.phase == SlotPhase::Decoding) {
+                    active_batch.push_back(&s);
+                    used_kv += s.committed_len;
+                }
+            }
+            active_decode_cnt_.store(static_cast<int32_t>(active_batch.size()), std::memory_order_relaxed);
+            kv_used_tokens_.store(used_kv, std::memory_order_relaxed);
+
+            // 2. If completely idle, block on condition variable (waking every 500 ms for metrics history)
+            if (active_batch.empty()) {
+                std::unique_lock<std::mutex> lock(queue_mu_);
+                queue_cv_.wait_for(lock, std::chrono::milliseconds(500), [&] {
+                    return stop_sched_.load(std::memory_order_relaxed) || !pending_queue_.empty();
+                });
+                if (stop_sched_.load(std::memory_order_acquire)) break;
+                // Adaptive HTTP burst coalescing: when concurrent TCP clients fire together (e.g. C=4..32),
+                // poll in 220 us steps ONLY while new requests keep arriving (single C=1 requests add just
+                // 0.22 ms, while 32 concurrent HTTP threads coalesce into ONE fused 40-layer prefill!).
+                if (!pending_queue_.empty() && active_slots_ > 1 &&
+                    pending_queue_.size() < static_cast<size_t>(active_slots_)) {
+                    for (int spin = 0; spin < 14; ++spin) {
+                        const size_t prev_q = pending_queue_.size();
+                        if (prev_q >= static_cast<size_t>(active_slots_)) break;
+                        lock.unlock();
+                        std::this_thread::sleep_for(std::chrono::microseconds(220));
+                        lock.lock();
+                        if (stop_sched_.load(std::memory_order_relaxed)) break;
+                        if (pending_queue_.size() == prev_q) break; // No new arrival in last 220 us -> fire immediately!
+                    }
+                }
+            }
+
+            // 3. Admit all pending requests into free slots & run fused batched Prefill + Token #1
+            {
+                std::vector<ActiveSlot*> free_slots;
+                std::vector<PendingJob>  admit_jobs;
+                for (auto& s : slots_) {
+                    if (s.phase == SlotPhase::Idle) free_slots.push_back(&s);
+                }
+                if (!free_slots.empty()) {
+                    std::lock_guard<std::mutex> lock(queue_mu_);
+                    while (!pending_queue_.empty() && admit_jobs.size() < free_slots.size()) {
+                        PendingJob job = std::move(pending_queue_.front());
+                        pending_queue_.pop_front();
+                        if (cancelled_ids_.erase(job.request_id) > 0) {
+                            in_flight_.fetch_sub(1, std::memory_order_release);
+                            if (job.on_done) {
+                                GenerateResult cr{};
+                                cr.ok            = false;
+                                cr.request_id    = job.request_id;
+                                cr.finish_reason = "cancelled";
+                                job.on_done(std::move(cr));
+                            }
+                            continue;
+                        }
+                        admit_jobs.push_back(std::move(job));
+                    }
+                }
+                if (!admit_jobs.empty()) {
+                    free_slots.resize(admit_jobs.size());
+                    std::lock_guard<std::mutex> glock(gpu_step_mu_);
+                    cudaStreamSynchronize(stream_);
+                    admit_and_prefill_batch(free_slots, admit_jobs);
+                }
+            }
+
+            // 4. Rebuild active decode batch & execute one fused Continuous-Batch / Speculative-Tree step!
+            {
+                std::lock_guard<std::mutex> glock(gpu_step_mu_);
+                active_batch.clear();
+                used_kv = 0;
+                for (auto& s : slots_) {
+                    if (s.phase == SlotPhase::Decoding) {
+                        if (is_request_cancelled(s.request_id)) {
+                            s.cancelled         = true;
+                            s.res.finish_reason = "cancelled";
+                            retire_slot(s);
+                            continue;
+                        }
+                        active_batch.push_back(&s);
+                        used_kv += s.committed_len;
+                    }
+                }
+                active_decode_cnt_.store(static_cast<int32_t>(active_batch.size()), std::memory_order_relaxed);
+                kv_used_tokens_.store(used_kv, std::memory_order_relaxed);
+
+                if (!active_batch.empty()) {
+                    run_decode_batch_step(active_batch);
+                }
+            }
+            tick_live_throughput();
+        }
+    }
+};
+
+// ============================================================================
+// Public sf::Engine Forwarding Methods
+// ============================================================================
+
+Engine::Engine() : impl_(std::make_unique<Impl>()) {}
+Engine::~Engine() = default;
+Engine::Engine(Engine&&) noexcept = default;
+Engine& Engine::operator=(Engine&&) noexcept = default;
+
+bool Engine::load(const EngineConfig& cfg, std::string* err_out) {
+    return impl_->load(cfg, err_out);
+}
+
+void Engine::shutdown() {
+    if (impl_) impl_->shutdown();
+}
+
+bool Engine::is_loaded() const noexcept {
+    return impl_ && impl_->loaded_.load(std::memory_order_acquire);
+}
+
+const EngineConfig& Engine::config() const noexcept {
+    return impl_->cfg_;
+}
+
+uint64_t Engine::submit(GenerateRequest req, std::function<void(GenerateResult)> on_done) {
+    if (!is_loaded()) {
+        GenerateResult r{};
+        r.ok            = false;
+        r.finish_reason = "error";
+        r.error_message = "Engine is not loaded";
+        if (on_done) on_done(std::move(r));
+        return 0;
+    }
+    const uint64_t id = (req.request_id != 0)
+                            ? req.request_id
+                            : impl_->next_req_id_.fetch_add(1, std::memory_order_relaxed);
+    req.request_id = id;
+    impl_->in_flight_.fetch_add(1, std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> lock(impl_->queue_mu_);
+        impl_->pending_queue_.push_back(Impl::PendingJob{id, Clock::now(), std::move(req), std::move(on_done)});
+    }
+    impl_->queue_cv_.notify_one();
+    return id;
+}
+
+void Engine::cancel(uint64_t request_id) {
+    if (!impl_ || request_id == 0) return;
+    std::lock_guard<std::mutex> lock(impl_->queue_mu_);
+    impl_->cancelled_ids_.insert(request_id);
+    impl_->queue_cv_.notify_one();
+}
+
+GenerateResult Engine::generate(const GenerateRequest& req) {
+    std::promise<GenerateResult> prom;
+    std::future<GenerateResult>  fut = prom.get_future();
+    submit(req, [&prom](GenerateResult r) { prom.set_value(std::move(r)); });
+    return fut.get();
+}
+
+std::vector<GenerateResult> Engine::generate_batch(const std::vector<GenerateRequest>& reqs) {
+    const size_t n = reqs.size();
+    std::vector<GenerateResult> results(n);
+    if (n == 0) return results;
+    if (!is_loaded()) {
+        for (auto& r : results) {
+            r.ok            = false;
+            r.finish_reason = "error";
+            r.error_message = "Engine is not loaded";
+        }
+        return results;
+    }
+
+    std::mutex              done_mu;
+    std::condition_variable done_cv;
+    size_t                  done_cnt = 0;
+
+    // Enqueue ALL `n` requests atomically under one queue lock so the scheduler batches them in lockstep!
+    impl_->in_flight_.fetch_add(static_cast<int32_t>(n), std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> lock(impl_->queue_mu_);
+        const auto now = Clock::now();
+        for (size_t i = 0; i < n; ++i) {
+            GenerateRequest r = reqs[i];
+            const uint64_t id = (r.request_id != 0)
+                                    ? r.request_id
+                                    : impl_->next_req_id_.fetch_add(1, std::memory_order_relaxed);
+            r.request_id = id;
+            impl_->pending_queue_.push_back(Impl::PendingJob{
+                id,
+                now,
+                std::move(r),
+                [&, i](GenerateResult res) {
+                    std::lock_guard<std::mutex> dlock(done_mu);
+                    results[i] = std::move(res);
+                    if (++done_cnt == n) done_cv.notify_one();
+                }});
+        }
+    }
+    impl_->queue_cv_.notify_one();
+
+    std::unique_lock<std::mutex> dlock(done_mu);
+    done_cv.wait(dlock, [&] { return done_cnt == n; });
+    return results;
+}
+
+void Engine::clear_prefix_cache() {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> glock(impl_->gpu_step_mu_);
+    impl_->prefix_cache_.clear(impl_->attn_pool_, impl_->stream_);
+    if (impl_->stream_) (void)cudaStreamSynchronize(impl_->stream_);
+    impl_->suffix_pool_.clear();
+}
+
+EngineStats Engine::stats() const {
+    EngineStats s{};
+    if (!impl_) return s;
+    s.loaded                  = impl_->loaded_.load(std::memory_order_acquire);
+    s.model_alias             = impl_->cfg_.model_alias;
+    s.architecture            = "qwen4exp";
+    s.vocab_size              = kVocabSize;
+    s.max_context             = impl_->cfg_.max_context;
+    s.max_running             = impl_->active_slots_;
+    s.load_time_ms            = impl_->load_time_ms_;
+    s.model_mapped_gib        = static_cast<double>(impl_->pack_.file_bytes()) / (1024.0 * 1024.0 * 1024.0);
+    s.gpu_workspace_gib       = static_cast<double>(impl_->gemm_ws_bytes_ + impl_->eng_ws_bytes_) / (1024.0 * 1024.0 * 1024.0);
+    s.kv_pool_gib             = impl_->kv_pool_gib_;
+
+    s.in_flight_requests      = impl_->in_flight_.load(std::memory_order_relaxed);
+    s.active_decode_slots     = impl_->active_decode_cnt_.load(std::memory_order_relaxed);
+    s.captured_target_graphs  = impl_->captured_target_cnt_.load(std::memory_order_relaxed);
+    s.captured_dflash2_graphs = impl_->captured_df2_cnt_.load(std::memory_order_relaxed);
+
+    s.kv_capacity_tokens      = impl_->kv_capacity_tokens_.load(std::memory_order_relaxed);
+    s.kv_used_tokens          = impl_->kv_used_tokens_.load(std::memory_order_relaxed);
+    s.kv_pages_total          = static_cast<int32_t>(s.kv_capacity_tokens / kKvPageSize);
+    s.kv_pages_used           = static_cast<int32_t>((s.kv_used_tokens + kKvPageSize - 1) / kKvPageSize);
+    s.prefix_cache_blocks     = impl_->prefix_cache_.live_checkpoints();
+    s.prefix_cache_hits_tokens= impl_->prefix_cache_.total_hit_tokens();
+
+    s.total_requests          = impl_->total_requests_.load(std::memory_order_relaxed);
+    s.total_prompt_tokens     = impl_->total_prompt_toks_.load(std::memory_order_relaxed);
+    s.total_generated_tokens  = impl_->total_gen_toks_.load(std::memory_order_relaxed);
+    s.total_decode_steps      = impl_->total_decode_steps_.load(std::memory_order_relaxed);
+    s.total_draft_offered     = impl_->total_draft_offered_.load(std::memory_order_relaxed);
+    s.total_draft_accepted    = impl_->total_draft_accepted_.load(std::memory_order_relaxed);
+
+    s.live_decode_tok_s       = impl_->live_decode_tps_.load(std::memory_order_relaxed);
+    s.peak_decode_tok_s       = impl_->peak_decode_tps_.load(std::memory_order_relaxed);
+    s.last_prefill_tok_s      = impl_->last_prefill_tps_.load(std::memory_order_relaxed);
+    if (s.total_decode_steps > 0) {
+        s.mean_accepted_len =
+            static_cast<double>(impl_->total_decode_accepted_toks_.load(std::memory_order_relaxed)) /
+            static_cast<double>(s.total_decode_steps);
+    }
+
+    {
+        std::lock_guard<std::mutex> tlock(impl_->telemetry_mu_);
+        s.history_tok_s.assign(impl_->history_tok_s_.begin(), impl_->history_tok_s_.end());
+        s.recent_requests.assign(impl_->recent_requests_.begin(), impl_->recent_requests_.end());
+    }
+    return s;
+}
+
+const void* Engine::raw_pack() const noexcept {
+    return (impl_ && impl_->pack_.is_open()) ? static_cast<const void*>(&impl_->pack_) : nullptr;
+}
+
+} // namespace sf

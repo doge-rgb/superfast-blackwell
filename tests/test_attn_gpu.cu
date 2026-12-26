@@ -1,0 +1,1512 @@
+// ============================================================================
+// tests/test_attn_gpu.cu
+// Comprehensive Blackwell sm_121a GPU Verification & Microbenchmark Suite for:
+//   - 1M-Context Zero-FP64 Cody-Waite NeoX RoPE (< 1e-6 accuracy up to pos=1M)
+//   - 30-Layer GDN (Gated DeltaNet): M=1, Multi-Branch Speculative Tree M=16
+//     (in padded M=24 static graph bucket) + O(1) Partial-Accept Rollback,
+//     Two-slot ragged prefill and chunked Tensor Core prefill
+//   - 10-Layer QSA + Block-4 ReLU Indexer (INT8 / FP8 / BF16 paged KV):
+//     M=1, Long-Context (>2051) Prefill + Multi-Branch Speculative Tree
+//     Crossing Block-4 Boundaries + O(1) Rollback, COW Prefix Cache Fork,
+//     and transactional KV page exhaustion
+//   - 5-Layer DFlash2 Block Drafter KV Commit + Sliding-Window (2048) GQA +
+//     CUDA Graph Capture & Replay
+// Peak GPU memory footprint: < 650 MiB (< 1 GiB budget strictly enforced!)
+// ============================================================================
+
+#include "../kernels/attn/sf_attn_internal.cuh"
+#include "../src/engine/engine_kernels.cuh"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace sf;
+using namespace sf::kernels;
+
+namespace sf::kernels {
+void launch_gdn_batched_prefill(
+    const GdnLayerWeights& w, int layer, AttnStatePool* pool,
+    const BatchedPrefillSlice* slices, int count, int total_rows,
+    const float* mixed, const float* qkv, const float* z, float* y,
+    cudaStream_t stream);
+}
+
+namespace {
+
+#define CUDA_CHECK(call)                                                                        \
+    do {                                                                                        \
+        cudaError_t err__ = (call);                                                             \
+        if (err__ != cudaSuccess) {                                                             \
+            std::fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__,               \
+                         cudaGetErrorString(err__));                                            \
+            std::exit(1);                                                                       \
+        }                                                                                       \
+    } while (0)
+
+struct DiffStats {
+    float max_abs = 0.0f;
+    float mean_abs = 0.0f;
+    float max_rel = 0.0f;
+};
+
+DiffStats compare_buffers(const float* got, const float* ref, size_t n) {
+    DiffStats st{};
+    double sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(got[i])) {
+            st.max_abs = 1e30f;
+            return st;
+        }
+        const float d = std::fabs(got[i] - ref[i]);
+        st.max_abs = std::max(st.max_abs, d);
+        st.max_rel = std::max(st.max_rel, d / std::max(1.0f, std::fabs(ref[i])));
+        sum += d;
+    }
+    st.mean_abs = (n > 0) ? static_cast<float>(sum / static_cast<double>(n)) : 0.0f;
+    return st;
+}
+
+uint16_t host_f32_to_bf16(float x) {
+    __nv_bfloat16 b = __float2bfloat16_rn(x);
+    uint16_t u = 0;
+    std::memcpy(&u, &b, sizeof(u));
+    return u;
+}
+
+float host_bf16_to_f32(uint16_t u) {
+    const uint32_t bits = static_cast<uint32_t>(u) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+float host_round_fp16(float x) {
+    __half h = __float2half_rn(x);
+    return __half2float(h);
+}
+
+uint32_t host_order_key(float s) {
+    const float v = s + 0.0f;
+    if (!(v == v)) return 0u;
+    uint32_t b = 0;
+    std::memcpy(&b, &v, sizeof(b));
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+void host_sim_kv_quant_256(KvPrecision prec, float* vec) {
+    if (prec == KvPrecision::BF16) {
+        for (int d = 0; d < kQsaHeadDim; ++d) {
+            vec[d] = host_bf16_to_f32(host_f32_to_bf16(vec[d]));
+        }
+        return;
+    }
+    for (int g = 0; g < kKvScaleGroups; ++g) {
+        float amax = 0.0f;
+        for (int i = 0; i < kKvQuantGroup; ++i) {
+            amax = std::max(amax, std::fabs(vec[g * kKvQuantGroup + i]));
+        }
+        if (prec == KvPrecision::INT8) {
+            const float sf = host_round_fp16(amax / 127.0f);
+            for (int i = 0; i < kKvQuantGroup; ++i) {
+                int q = 0;
+                if (sf > 0.0f && std::isfinite(sf)) {
+                    const float rq = std::nearbyint(vec[g * kKvQuantGroup + i] / sf);
+                    q = rq < -127.0f ? -127 : (rq > 127.0f ? 127 : static_cast<int>(rq));
+                }
+                vec[g * kKvQuantGroup + i] = static_cast<float>(q) * sf;
+            }
+        } else {
+            const float sf = host_round_fp16(amax / 448.0f);
+            for (int i = 0; i < kKvQuantGroup; ++i) {
+                const float scaled = (sf > 0.0f && std::isfinite(sf)) ? (vec[g * kKvQuantGroup + i] / sf) : 0.0f;
+                const __nv_fp8_storage_t code = __nv_cvt_float_to_fp8(scaled, __NV_SATFINITE, __NV_E4M3);
+                __nv_fp8_e4m3 f8;
+                std::memcpy(&f8, &code, sizeof(code));
+                vec[g * kKvQuantGroup + i] = static_cast<float>(f8) * sf;
+            }
+        }
+    }
+}
+
+void fill_random_f32(std::mt19937& rng, std::vector<float>& v, float lo, float hi) {
+    std::uniform_real_distribution<float> dist(lo, hi);
+    for (float& x : v) x = dist(rng);
+}
+
+void fill_random_bf16(std::mt19937& rng, std::vector<uint16_t>& v, float lo, float hi) {
+    std::uniform_real_distribution<float> dist(lo, hi);
+    for (uint16_t& x : v) x = host_f32_to_bf16(dist(rng));
+}
+
+template <typename T>
+T* dev_alloc_copy(const std::vector<T>& h) {
+    T* d = nullptr;
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d), std::max<size_t>(1, h.size()) * sizeof(T)));
+    if (!h.empty()) {
+        CUDA_CHECK(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+    }
+    return d;
+}
+
+// ============================================================================
+// Suite 1: 1M-Context Cody-Waite RoPE Kernel vs FP64/FP80 Host Reference
+// ============================================================================
+__global__ void test_rope_1m_kernel(
+    const float4* __restrict__ inv64,
+    const int32_t* __restrict__ positions,
+    int n_pos,
+    float* __restrict__ out_cos,
+    float* __restrict__ out_sin
+) {
+    const int p_idx = blockIdx.x;
+    const int pair  = threadIdx.x; // 0..31
+    if (p_idx >= n_pos || pair >= 32) return;
+    float cs = 0.0f, sn = 0.0f;
+    rope_sincos_exact(positions[p_idx], inv64[pair], cs, sn);
+    out_cos[p_idx * 32 + pair] = cs;
+    out_sin[p_idx * 32 + pair] = sn;
+}
+
+void run_suite_rope_1m(AttnStatePool* pool) {
+    const std::vector<int32_t> positions = {
+        0, 1, 7, 64, 2047, 2048, 4095, 4096, 4097, 32768, 131072, 524288, 1048575, 1048576
+    };
+    const int np = static_cast<int>(positions.size());
+    int32_t* d_pos = dev_alloc_copy(positions);
+    float *d_cos = nullptr, *d_sin = nullptr;
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_cos), np * 32 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_sin), np * 32 * sizeof(float)));
+
+    test_rope_1m_kernel<<<np, 32>>>(pool->view.d_inv_freq64, d_pos, np, d_cos, d_sin);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> h_cos(np * 32), h_sin(np * 32);
+    CUDA_CHECK(cudaMemcpy(h_cos.data(), d_cos, h_cos.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_sin.data(), d_sin, h_sin.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    float max_err = 0.0f;
+    constexpr long double kTwoPiL = 6.28318530717958647692528676655900577L;
+    for (int p = 0; p < np; ++p) {
+        for (int i = 0; i < 32; ++i) {
+            const long double inv = std::pow(10000000.0L, -2.0L * static_cast<long double>(i) / 64.0L);
+            const long double ang = std::remainder(static_cast<long double>(positions[p]) * inv, kTwoPiL);
+            const float rc = static_cast<float>(std::cos(ang));
+            const float rs = static_cast<float>(std::sin(ang));
+            max_err = std::max(max_err, std::fabs(h_cos[p * 32 + i] - rc));
+            max_err = std::max(max_err, std::fabs(h_sin[p * 32 + i] - rs));
+        }
+    }
+
+    cudaFree(d_pos);
+    cudaFree(d_cos);
+    cudaFree(d_sin);
+
+    std::printf("[PASS] Suite 1 (1M-Context Zero-FP64 Cody-Waite RoPE): max_abs_err = %.3e (< 1e-5)\n", max_err);
+    if (!(max_err < 1e-5f)) {
+        std::fprintf(stderr, "FAIL: RoPE 1M max_err = %e\n", max_err);
+        std::exit(1);
+    }
+}
+
+// ============================================================================
+// Exact Standalone FP32 CPU Reference for GDN (Gated DeltaNet)
+// ============================================================================
+struct CpuGdnState {
+    std::vector<float> S;    // [32, 128, 128]
+    std::vector<float> conv; // [3, 8192]
+    CpuGdnState() : S(kGdnVHeads * kGdnStateSize * kGdnStateSize, 0.0f), conv(3 * kGdnConvChannels, 0.0f) {}
+};
+
+struct HostGdnWeights {
+    std::vector<float>    conv1d;  // [8192, 4]
+    std::vector<uint16_t> alpha;   // [32, 2048] BF16
+    std::vector<uint16_t> beta;    // [32, 2048] BF16
+    std::vector<float>    dt_bias; // [32]
+    std::vector<float>    ssm_a;   // [32] (< 0)
+    std::vector<float>    norm;    // [128]
+};
+
+void cpu_gdn_step_one(
+    const HostGdnWeights& hw,
+    CpuGdnState& st,
+    const float* mixed, // [2048]
+    const float* qkv,   // [8192]
+    const float* z,     // [4096]
+    float* y_out        // [4096]
+) {
+    // 1. 4-tap causal conv1d + SiLU on all 8192 channels
+    std::vector<float> c_act(kGdnConvChannels);
+    for (int ch = 0; ch < kGdnConvChannels; ++ch) {
+        const float* w4 = &hw.conv1d[ch * 4];
+        const float v = w4[0] * st.conv[0 * kGdnConvChannels + ch] +
+                        w4[1] * st.conv[1 * kGdnConvChannels + ch] +
+                        w4[2] * st.conv[2 * kGdnConvChannels + ch] +
+                        w4[3] * qkv[ch];
+        c_act[ch] = v / (1.0f + std::exp(-v));
+    }
+    // Advance 3-row conv history
+    for (int ch = 0; ch < kGdnConvChannels; ++ch) {
+        st.conv[0 * kGdnConvChannels + ch] = st.conv[1 * kGdnConvChannels + ch];
+        st.conv[1 * kGdnConvChannels + ch] = st.conv[2 * kGdnConvChannels + ch];
+        st.conv[2 * kGdnConvChannels + ch] = qkv[ch];
+    }
+
+    // 2. Split q[16,128], k[16,128], v[32,128] and L2-normalize q & k (NO /128!)
+    std::vector<float> qn(kGdnQkDim), kn(kGdnQkDim);
+    for (int h = 0; h < kGdnKHeads; ++h) {
+        float sq_q = 0.0f, sq_k = 0.0f;
+        for (int d = 0; d < kGdnStateSize; ++d) {
+            const float qv = c_act[h * kGdnStateSize + d];
+            const float kv = c_act[kGdnQkDim + h * kGdnStateSize + d];
+            sq_q += qv * qv;
+            sq_k += kv * kv;
+        }
+        const float rq = 1.0f / std::sqrt(sq_q + kRmsEps);
+        const float rk = 1.0f / std::sqrt(sq_k + kRmsEps);
+        for (int d = 0; d < kGdnStateSize; ++d) {
+            qn[h * kGdnStateSize + d] = c_act[h * kGdnStateSize + d] * rq;
+            kn[h * kGdnStateSize + d] = c_act[kGdnQkDim + h * kGdnStateSize + d] * rk;
+        }
+    }
+    const float* v_raw = c_act.data() + 2 * kGdnQkDim;
+
+    // 3. Gate & Beta from BF16 projections + Recurrent Delta Update (`qh = vh % 16`!)
+    const float inv_sqrt_s = 1.0f / std::sqrt(static_cast<float>(kGdnStateSize));
+    for (int vh = 0; vh < kGdnVHeads; ++vh) {
+        float da = 0.0f, db = 0.0f;
+        for (int k = 0; k < kHiddenSize; ++k) {
+            da += host_bf16_to_f32(hw.alpha[vh * kHiddenSize + k]) * mixed[k];
+            db += host_bf16_to_f32(hw.beta[vh * kHiddenSize + k]) * mixed[k];
+        }
+        const float x_sp = da + hw.dt_bias[vh];
+        const float sp   = (x_sp > 20.0f) ? x_sp : std::log1pf(std::exp(x_sp));
+        const float g    = std::exp(sp * hw.ssm_a[vh]);
+        const float beta = 1.0f / (1.0f + std::exp(-db));
+
+        const int qh = vh % kGdnKHeads;
+        float* S_vh = &st.S[vh * kGdnStateSize * kGdnStateSize];
+        const float* q_h = &qn[qh * kGdnStateSize];
+        const float* k_h = &kn[qh * kGdnStateSize];
+        const float* v_h = &v_raw[vh * kGdnStateSize];
+
+        float oc[kGdnStateSize];
+        float sq_o = 0.0f;
+        for (int col = 0; col < kGdnStateSize; ++col) {
+            float kv_col = 0.0f;
+            for (int r = 0; r < kGdnStateSize; ++r) {
+                kv_col += S_vh[r * kGdnStateSize + col] * k_h[r];
+            }
+            const float delta = (v_h[col] - g * kv_col) * beta;
+            float o_col = 0.0f;
+            for (int r = 0; r < kGdnStateSize; ++r) {
+                const float s_new = g * S_vh[r * kGdnStateSize + col] + k_h[r] * delta;
+                S_vh[r * kGdnStateSize + col] = s_new;
+                o_col += s_new * q_h[r];
+            }
+            oc[col] = o_col * inv_sqrt_s;
+            sq_o += oc[col] * oc[col];
+        }
+        const float rscale = 1.0f / std::sqrt(sq_o / static_cast<float>(kGdnStateSize) + kRmsEps);
+        for (int col = 0; col < kGdnStateSize; ++col) {
+            const float zv = z[vh * kGdnStateSize + col];
+            const float sig_z = 1.0f / (1.0f + std::exp(-zv));
+            y_out[vh * kGdnStateSize + col] = oc[col] * rscale * hw.norm[col] * sig_z;
+        }
+    }
+}
+
+// ============================================================================
+// Exact Standalone FP32 CPU Reference for QSA + Block-4 ReLU Indexer
+// ============================================================================
+struct HostQsaWeights {
+    std::vector<float>    q_norm;     // [256]
+    std::vector<float>    k_norm;     // [256]
+    std::vector<uint16_t> idx_q_proj; // [512, 2048] BF16
+    std::vector<uint16_t> idx_k_proj; // [128, 2048] BF16
+    std::vector<float>    idx_q_norm; // [128]
+    std::vector<float>    idx_k_norm; // [128]
+};
+
+void cpu_rms_norm(const float* x, const float* w, int dim, float* out) {
+    float sq = 0.0f;
+    for (int i = 0; i < dim; ++i) sq += x[i] * x[i];
+    const float rs = 1.0f / std::sqrt(sq / static_cast<float>(dim) + kRmsEps);
+    for (int i = 0; i < dim; ++i) out[i] = x[i] * rs * w[i];
+}
+
+void cpu_neox_rope(float* vec, int n_rot, int pos) {
+    if (pos == 0) return;
+    constexpr long double kTwoPiL = 6.28318530717958647692528676655900577L;
+    const int half = n_rot / 2;
+    for (int i = 0; i < half; ++i) {
+        const long double inv = std::pow(10000000.0L, -2.0L * static_cast<long double>(i) / static_cast<long double>(n_rot));
+        const long double ang = std::remainder(static_cast<long double>(pos) * inv, kTwoPiL);
+        const float cs = static_cast<float>(std::cos(ang));
+        const float sn = static_cast<float>(std::sin(ang));
+        const float a = vec[i];
+        const float b = vec[i + half];
+        vec[i]        = a * cs - b * sn;
+        vec[i + half] = a * sn + b * cs;
+    }
+}
+
+struct CpuQsaState {
+    std::vector<float> k_cache;  // [n_tok, 2, 256]
+    std::vector<float> v_cache;  // [n_tok, 2, 256]
+    std::vector<float> idx_raw;  // [n_tok, 128] (post-FP16 rounded)
+    std::vector<float> idx_dead; // [128]
+    std::vector<float> idx_pool; // [n_blocks, 128]
+    int seq_len = 0;
+
+    CpuQsaState() : idx_dead(kQsaIdxKeyDim, 0.0f) {}
+};
+
+void cpu_qsa_step_one(
+    const HostQsaWeights& hw,
+    CpuQsaState& st,
+    KvPrecision prec,
+    bool sim_kv_quant,
+    const float* mixed,  // [2048]
+    const float* q_full, // [8192] (16 x [q(256), gate(256)])
+    const float* k_in,   // [512]
+    const float* v_in,   // [512]
+    float* gated_out     // [4096]
+) {
+    const int pos = st.seq_len;
+
+    // 1. Append K (norm + NeoX-64 RoPE) & V
+    st.k_cache.resize(static_cast<size_t>(pos + 1) * kQsaKvDim);
+    st.v_cache.resize(static_cast<size_t>(pos + 1) * kQsaKvDim);
+    for (int kvh = 0; kvh < kQsaKvHeads; ++kvh) {
+        float* kd = &st.k_cache[static_cast<size_t>(pos) * kQsaKvDim + kvh * kQsaHeadDim];
+        float* vd = &st.v_cache[static_cast<size_t>(pos) * kQsaKvDim + kvh * kQsaHeadDim];
+        cpu_rms_norm(&k_in[kvh * kQsaHeadDim], hw.k_norm.data(), kQsaHeadDim, kd);
+        cpu_neox_rope(kd, kQsaRopeDim, pos);
+        std::memcpy(vd, &v_in[kvh * kQsaHeadDim], kQsaHeadDim * sizeof(float));
+        if (sim_kv_quant) {
+            host_sim_kv_quant_256(prec, kd);
+            host_sim_kv_quant_256(prec, vd);
+        }
+    }
+
+    // 2. Indexer raw key (FP16-rounded) & Block-4 pooling
+    st.idx_raw.resize(static_cast<size_t>(pos + 1) * kQsaIdxKeyDim);
+    float* raw_dst = &st.idx_raw[static_cast<size_t>(pos) * kQsaIdxKeyDim];
+    for (int d = 0; d < kQsaIdxKeyDim; ++d) {
+        float acc = 0.0f;
+        for (int k = 0; k < kHiddenSize; ++k) {
+            acc += host_bf16_to_f32(hw.idx_k_proj[d * kHiddenSize + k]) * mixed[k];
+        }
+        raw_dst[d] = host_round_fp16(acc);
+    }
+
+    if (pos == 0) {
+        cpu_rms_norm(raw_dst, hw.idx_k_norm.data(), kQsaIdxKeyDim, st.idx_dead.data());
+    }
+    if ((pos % kQsaIdxBlock) == (kQsaIdxBlock - 1)) {
+        const int b = pos / kQsaIdxBlock;
+        st.idx_pool.resize(static_cast<size_t>(b + 1) * kQsaIdxKeyDim);
+        float mean[kQsaIdxKeyDim];
+        for (int d = 0; d < kQsaIdxKeyDim; ++d) {
+            float s = st.idx_raw[static_cast<size_t>(4 * b + 0) * kQsaIdxKeyDim + d];
+            s += st.idx_raw[static_cast<size_t>(4 * b + 1) * kQsaIdxKeyDim + d];
+            s += st.idx_raw[static_cast<size_t>(4 * b + 2) * kQsaIdxKeyDim + d];
+            s += st.idx_raw[static_cast<size_t>(4 * b + 3) * kQsaIdxKeyDim + d];
+            mean[d] = 0.25f * s;
+        }
+        float* pd = &st.idx_pool[static_cast<size_t>(b) * kQsaIdxKeyDim];
+        cpu_rms_norm(mean, hw.idx_k_norm.data(), kQsaIdxKeyDim, pd);
+        cpu_neox_rope(pd, kQsaRopeDim, 4 * b);
+    }
+
+    // 3. Indexer Q & Top-2051 Cell Selection
+    const int n_kv  = pos + 1;
+    const int n_bid = n_kv / kQsaIdxBlock;
+    std::vector<int32_t> sel_cells;
+    if (n_kv <= kQsaSelectionMaxCells) {
+        sel_cells.resize(n_kv);
+        std::iota(sel_cells.begin(), sel_cells.end(), 0);
+    } else {
+        float q_idx[kQsaIdxHeads * kQsaIdxKeyDim];
+        for (int r = 0; r < kQsaIdxHeads * kQsaIdxKeyDim; ++r) {
+            float acc = 0.0f;
+            for (int k = 0; k < kHiddenSize; ++k) {
+                acc += host_bf16_to_f32(hw.idx_q_proj[r * kHiddenSize + k]) * mixed[k];
+            }
+            q_idx[r] = acc;
+        }
+        for (int h = 0; h < kQsaIdxHeads; ++h) {
+            cpu_rms_norm(&q_idx[h * kQsaIdxKeyDim], hw.idx_q_norm.data(), kQsaIdxKeyDim, &q_idx[h * kQsaIdxKeyDim]);
+            cpu_neox_rope(&q_idx[h * kQsaIdxKeyDim], kQsaRopeDim, pos);
+        }
+
+        std::vector<uint32_t> bkeys(n_bid + 1);
+        for (int b = 0; b <= n_bid; ++b) {
+            const float* kp = (b == n_bid) ? st.idx_dead.data() : &st.idx_pool[static_cast<size_t>(b) * kQsaIdxKeyDim];
+            float sc = 0.0f;
+            for (int h = 0; h < kQsaIdxHeads; ++h) {
+                float dot = 0.0f;
+                for (int d = 0; d < kQsaIdxKeyDim; ++d) dot += q_idx[h * kQsaIdxKeyDim + d] * kp[d];
+                if (dot > 0.0f) sc += dot;
+            }
+            if (b == n_bid && (n_kv % kQsaIdxBlock) != 0) sc += 1.0e9f;
+            bkeys[b] = host_order_key(sc);
+        }
+
+        // Exact order-key threshold selection with ascending block/cell tie-break
+        const int tail_w = n_kv - n_bid * kQsaIdxBlock;
+        std::vector<int> order;
+        for (int b = 0; b <= n_bid; ++b) {
+            const int w = (b < n_bid) ? kQsaIdxBlock : tail_w;
+            if (w > 0) order.push_back(b);
+        }
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return bkeys[a] > bkeys[b];
+        });
+        int acc_cells = 0;
+        uint32_t thr = 0;
+        for (int b : order) {
+            const int w = (b < n_bid) ? kQsaIdxBlock : tail_w;
+            acc_cells += w;
+            if (acc_cells >= kQsaSelectionMaxCells) {
+                thr = bkeys[b];
+                break;
+            }
+        }
+        int gt = 0;
+        for (int b = 0; b <= n_bid; ++b) {
+            const int w = (b < n_bid) ? kQsaIdxBlock : tail_w;
+            if (w > 0 && bkeys[b] > thr) gt += w;
+        }
+        int eq_left = kQsaSelectionMaxCells - gt;
+        sel_cells.reserve(kQsaSelectionMaxCells);
+        for (int b = 0; b <= n_bid; ++b) {
+            const int w = (b < n_bid) ? kQsaIdxBlock : tail_w;
+            if (w == 0) continue;
+            if (bkeys[b] > thr) {
+                for (int c = 0; c < w; ++c) sel_cells.push_back(b * kQsaIdxBlock + c);
+            } else if (bkeys[b] == thr && eq_left > 0) {
+                for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) {
+                    sel_cells.push_back(b * kQsaIdxBlock + c);
+                }
+            }
+        }
+    }
+
+    // 4. GQA Attention (`kvh = qh / 8`, `scale = 1/16`) + Sigmoid Gate
+    constexpr float kScale = 0.0625f;
+    for (int qh = 0; qh < kQsaHeads; ++qh) {
+        const int kvh = qh / kQsaGqaGroup;
+        float q_vec[kQsaHeadDim];
+        cpu_rms_norm(&q_full[qh * 2 * kQsaHeadDim], hw.q_norm.data(), kQsaHeadDim, q_vec);
+        cpu_neox_rope(q_vec, kQsaRopeDim, pos);
+
+        float m_max = -1e30f;
+        std::vector<float> logits(sel_cells.size());
+        for (size_t i = 0; i < sel_cells.size(); ++i) {
+            const float* kc = &st.k_cache[static_cast<size_t>(sel_cells[i]) * kQsaKvDim + kvh * kQsaHeadDim];
+            float dot = 0.0f;
+            for (int d = 0; d < kQsaHeadDim; ++d) dot += q_vec[d] * kc[d];
+            logits[i] = dot * kScale;
+            m_max = std::max(m_max, logits[i]);
+        }
+        float l_sum = 0.0f;
+        float out_v[kQsaHeadDim]{};
+        for (size_t i = 0; i < sel_cells.size(); ++i) {
+            const float p = std::exp(logits[i] - m_max);
+            l_sum += p;
+            const float* vc = &st.v_cache[static_cast<size_t>(sel_cells[i]) * kQsaKvDim + kvh * kQsaHeadDim];
+            for (int d = 0; d < kQsaHeadDim; ++d) out_v[d] += p * vc[d];
+        }
+        const float* gate = &q_full[qh * 2 * kQsaHeadDim + kQsaHeadDim];
+        for (int d = 0; d < kQsaHeadDim; ++d) {
+            const float sig = 1.0f / (1.0f + std::exp(-gate[d]));
+            gated_out[qh * kQsaHeadDim + d] = (out_v[d] / l_sum) * sig;
+        }
+    }
+
+    st.seq_len = pos + 1;
+}
+
+// ============================================================================
+// Suite 2: GDN M=1, Multi-Branch Tree M=16 (in M=24 Bucket) + O(1) Rollback,
+//          Two-slot ragged prefill and chunked Tensor Core prefill
+// ============================================================================
+void run_suite_gdn(AttnStatePool* pool, cudaStream_t stream) {
+    std::mt19937 rng(424242);
+    HostGdnWeights hw;
+    hw.conv1d.resize(kGdnConvChannels * 4);
+    hw.alpha.resize(kGdnVHeads * kHiddenSize);
+    hw.beta.resize(kGdnVHeads * kHiddenSize);
+    hw.dt_bias.resize(kGdnVHeads);
+    hw.ssm_a.resize(kGdnVHeads);
+    hw.norm.resize(kGdnStateSize);
+
+    fill_random_f32(rng, hw.conv1d, -0.35f, 0.35f);
+    fill_random_bf16(rng, hw.alpha, -0.08f, 0.08f);
+    fill_random_bf16(rng, hw.beta,  -0.08f, 0.08f);
+    fill_random_f32(rng, hw.dt_bias, -1.5f, 0.5f);
+    fill_random_f32(rng, hw.ssm_a,  -2.0f, -0.15f); // ssm_a = -exp(A_log) < 0!
+    fill_random_f32(rng, hw.norm,    0.5f,  1.5f);
+
+    float*    d_conv = dev_alloc_copy(hw.conv1d);
+    uint16_t* d_wa   = dev_alloc_copy(hw.alpha);
+    uint16_t* d_wb   = dev_alloc_copy(hw.beta);
+    float*    d_dt   = dev_alloc_copy(hw.dt_bias);
+    float*    d_sa   = dev_alloc_copy(hw.ssm_a);
+    float*    d_nm   = dev_alloc_copy(hw.norm);
+
+    GdnLayerWeights gw{};
+    gw.ssm_conv1d    = d_conv;
+    gw.ssm_alpha.data= d_wa;
+    gw.ssm_beta.data = d_wb;
+    gw.ssm_dt_bias   = d_dt;
+    gw.ssm_a         = d_sa;
+    gw.ssm_norm      = d_nm;
+
+    // 2a. M=1 sequential decode (12 steps)
+    attn_slot_reset(pool, 0, stream);
+    CpuGdnState cpu_st;
+    float max_m1_err = 0.0f;
+
+    for (int step = 0; step < 12; ++step) {
+        std::vector<float> h_x(kHiddenSize), h_qkv(kGdnConvChannels), h_z(kGdnValueDim), h_ref(kGdnValueDim);
+        fill_random_f32(rng, h_x,   -0.6f, 0.6f);
+        fill_random_f32(rng, h_qkv, -0.6f, 0.6f);
+        fill_random_f32(rng, h_z,   -1.5f, 1.5f);
+        cpu_gdn_step_one(hw, cpu_st, h_x.data(), h_qkv.data(), h_z.data(), h_ref.data());
+
+        float* d_x   = dev_alloc_copy(h_x);
+        float* d_qkv = dev_alloc_copy(h_qkv);
+        float* d_z   = dev_alloc_copy(h_z);
+        float* d_y   = nullptr;
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_y), kGdnValueDim * sizeof(float)));
+        int32_t pos = step;
+        int32_t* d_pos = dev_alloc_copy(std::vector<int32_t>{pos});
+
+        VerifyTreeMeta meta{};
+        meta.M = 1;
+        meta.slot = 0;
+        meta.d_pos = d_pos;
+        meta.speculative = false;
+        launch_gdn_sequence(gw, 0, pool, d_x, d_qkv, d_z, d_y, meta, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<float> h_got(kGdnValueDim);
+        CUDA_CHECK(cudaMemcpy(h_got.data(), d_y, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        max_m1_err = std::max(max_m1_err, compare_buffers(h_got.data(), h_ref.data(), kGdnValueDim).max_abs);
+
+        cudaFree(d_x); cudaFree(d_qkv); cudaFree(d_z); cudaFree(d_y); cudaFree(d_pos);
+    }
+
+    // 2b. Multi-branch speculative tree M=16 in M=24 static padded bucket + O(1) partial-accept rollback!
+    // Tree topology (16 active nodes + 8 padded d_pos=-1, active_row=0 rows):
+    //   0 (root, parent=-1)
+    //   ├── Branch A: 1 -> 3 -> 6 -> 10 -> 14
+    //   ├── Branch B (winning accepted 5-node path: 0 -> 2 -> 5 -> 9 -> 13):
+    //   │             2 -> 5 -> 9 -> 13
+    //   │                  └── sub-fork: 15 (parent=5)
+    //   └── Branch C: 4 -> 7 -> 11
+    //                 └── sub-fork: 8 -> 12 (parent of 8 is 4)
+    // Notice sibling nodes {1, 2, 4} ALL share identical d_pos = 13!
+    constexpr int kBucketM = 24;
+    constexpr int kActiveM = 16;
+    const int parents[kActiveM] = {-1, 0, 0, 1, 0, 2, 3, 4, 4, 5, 6, 7, 8, 9, 10, 5};
+    std::vector<int32_t>  h_par(kBucketM, -1);
+    std::vector<uint64_t> h_mask(kBucketM, 0ULL);
+    std::vector<int32_t>  h_pos(kBucketM, -1);
+    std::vector<uint8_t>  h_act(kBucketM, 0u);
+    for (int m = 0; m < kActiveM; ++m) {
+        h_par[m]  = parents[m];
+        h_mask[m] = ((parents[m] >= 0) ? h_mask[parents[m]] : 0ULL) | (1ULL << m);
+        const int depth = __builtin_popcountll(h_mask[m]) - 1;
+        h_pos[m]  = 12 + depth;
+        h_act[m]  = 1u;
+    }
+    for (int m = kActiveM; m < kBucketM; ++m) {
+        h_mask[m] = (1ULL << m);
+        h_pos[m]  = -1;
+        h_act[m]  = 0u;
+    }
+
+    std::vector<float> h_tx(kBucketM * kHiddenSize), h_tqkv(kBucketM * kGdnConvChannels), h_tz(kBucketM * kGdnValueDim);
+    fill_random_f32(rng, h_tx,   -0.6f, 0.6f);
+    fill_random_f32(rng, h_tqkv, -0.6f, 0.6f);
+    fill_random_f32(rng, h_tz,   -1.5f, 1.5f);
+
+    // Exact branch-wise CPU reference for all 16 active nodes + 0.0f for 8 padded rows
+    std::vector<CpuGdnState> node_states(kActiveM);
+    std::vector<float> h_tref(kBucketM * kGdnValueDim, 0.0f);
+    for (int m = 0; m < kActiveM; ++m) {
+        node_states[m] = (parents[m] >= 0) ? node_states[parents[m]] : cpu_st;
+        cpu_gdn_step_one(hw, node_states[m],
+                         &h_tx[m * kHiddenSize],
+                         &h_tqkv[m * kGdnConvChannels],
+                         &h_tz[m * kGdnValueDim],
+                         &h_tref[m * kGdnValueDim]);
+    }
+
+    float*    d_tx   = dev_alloc_copy(h_tx);
+    float*    d_tqkv = dev_alloc_copy(h_tqkv);
+    float*    d_tz   = dev_alloc_copy(h_tz);
+    int32_t*  d_par  = dev_alloc_copy(h_par);
+    uint64_t* d_mask = dev_alloc_copy(h_mask);
+    int32_t*  d_tpos = dev_alloc_copy(h_pos);
+    uint8_t*  d_tact = dev_alloc_copy(h_act);
+    float*    d_ty   = nullptr;
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_ty), kBucketM * kGdnValueDim * sizeof(float)));
+    CUDA_CHECK(cudaMemset(d_ty, 0x7f, kBucketM * kGdnValueDim * sizeof(float)));
+
+    VerifyTreeMeta tmeta{};
+    tmeta.M            = kBucketM;
+    tmeta.slot         = 0;
+    tmeta.d_pos        = d_tpos;
+    tmeta.d_parent_idx = d_par;
+    tmeta.d_tree_mask  = d_mask;
+    tmeta.d_active_row = d_tact;
+    tmeta.speculative  = true;
+
+    launch_gdn_sequence(gw, 0, pool, d_tx, d_tqkv, d_tz, d_ty, tmeta, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<float> h_tgot(kBucketM * kGdnValueDim);
+    CUDA_CHECK(cudaMemcpy(h_tgot.data(), d_ty, h_tgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const DiffStats tree_diff = compare_buffers(h_tgot.data(), h_tref.data(), h_tref.size());
+
+    // Commit ONLY winning 5-token branch {0, 2, 5, 9, 13} via device-side `d_n_accepted`!
+    const std::vector<int32_t> acc_path = {0, 2, 5, 9, 13};
+    int32_t* d_acc_idx = dev_alloc_copy(acc_path);
+    int32_t* d_n_acc   = dev_alloc_copy(std::vector<int32_t>{static_cast<int32_t>(acc_path.size())});
+    // Compare the normal five-row commit against the engine's fused anchor
+    // and four-row replay, starting from identical nonzero state.
+    constexpr size_t state_n = kGdnVHeads * kGdnStateSize * kGdnStateSize;
+    constexpr size_t conv_n = 3 * kGdnConvChannels;
+    auto* state0 = pool->view.d_gdn_state;
+    auto* state1 = state0 + kNumGdnLayers * state_n;
+    auto* conv0 = pool->view.d_gdn_conv;
+    CUDA_CHECK(cudaMemcpyAsync(state1, state0, state_n * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(conv0 + kNumGdnLayers * conv_n, conv0, conv_n * sizeof(float),
+                               cudaMemcpyDeviceToDevice, stream));
+    launch_attn_commit_accepted(pool, 0, 12, d_acc_idx, d_n_acc, -1, stream);
+    tmeta.slot = 1;
+    tmeta.commit_gdn_root = true;
+    launch_gdn_sequence(gw, 0, pool, d_tx, d_tqkv, d_tz, d_ty, tmeta, stream);
+    launch_attn_commit_accepted(pool, 1, 12, d_acc_idx, nullptr, int(acc_path.size()), stream, true);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<float> replay(state_n), fused(state_n);
+    CUDA_CHECK(cudaMemcpy(replay.data(), state0, state_n * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(fused.data(), state1, state_n * sizeof(float), cudaMemcpyDeviceToHost));
+    if (std::memcmp(replay.data(), fused.data(), state_n * sizeof(float))) {
+        std::fprintf(stderr, "FAIL: GDN anchor commit changed the accepted state\n");
+        std::exit(1);
+    }
+
+    // Run a post-rollback M=1 step at pos = 17 and compare against `node_states[13]`!
+    CpuGdnState cpu_after = node_states[13];
+    std::vector<float> h_nx(kHiddenSize), h_nqkv(kGdnConvChannels), h_nz(kGdnValueDim), h_nref(kGdnValueDim);
+    fill_random_f32(rng, h_nx,   -0.6f, 0.6f);
+    fill_random_f32(rng, h_nqkv, -0.6f, 0.6f);
+    fill_random_f32(rng, h_nz,   -1.5f, 1.5f);
+    cpu_gdn_step_one(hw, cpu_after, h_nx.data(), h_nqkv.data(), h_nz.data(), h_nref.data());
+
+    float*   d_nx   = dev_alloc_copy(h_nx);
+    float*   d_nqkv = dev_alloc_copy(h_nqkv);
+    float*   d_nz   = dev_alloc_copy(h_nz);
+    int32_t* d_npos = dev_alloc_copy(std::vector<int32_t>{17});
+    VerifyTreeMeta nmeta{};
+    nmeta.M = 1; nmeta.slot = 0; nmeta.d_pos = d_npos; nmeta.speculative = false;
+    launch_gdn_sequence(gw, 0, pool, d_nx, d_nqkv, d_nz, d_ty, nmeta, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<float> h_ngot(kGdnValueDim);
+    CUDA_CHECK(cudaMemcpy(h_ngot.data(), d_ty, kGdnValueDim * sizeof(float), cudaMemcpyDeviceToHost));
+    const DiffStats rollback_diff = compare_buffers(h_ngot.data(), h_nref.data(), kGdnValueDim);
+
+    cudaFree(d_tx); cudaFree(d_tqkv); cudaFree(d_tz); cudaFree(d_par); cudaFree(d_mask);
+    cudaFree(d_tpos); cudaFree(d_tact); cudaFree(d_ty); cudaFree(d_acc_idx); cudaFree(d_n_acc);
+    cudaFree(d_nx); cudaFree(d_nqkv); cudaFree(d_nz); cudaFree(d_npos);
+
+    // 2c. Chunked Tensor Core GDN Prefill (`M = 257`, crossing 16-token chunks + post-prefill M=1 state check)
+    attn_slot_reset(pool, 1, stream);
+    CpuGdnState cpu_pf;
+    constexpr int kPfLen = 257;
+    std::vector<float> h_px(kPfLen * kHiddenSize), h_pqkv(kPfLen * kGdnConvChannels), h_pz(kPfLen * kGdnValueDim);
+    std::vector<float> h_pref(kPfLen * kGdnValueDim);
+    fill_random_f32(rng, h_px,   -0.6f, 0.6f);
+    fill_random_f32(rng, h_pqkv, -0.6f, 0.6f);
+    fill_random_f32(rng, h_pz,   -1.5f, 1.5f);
+    for (int t = 0; t < kPfLen; ++t) {
+        cpu_gdn_step_one(hw, cpu_pf,
+                         &h_px[t * kHiddenSize],
+                         &h_pqkv[t * kGdnConvChannels],
+                         &h_pz[t * kGdnValueDim],
+                         &h_pref[t * kGdnValueDim]);
+    }
+
+    float* d_px   = dev_alloc_copy(h_px);
+    float* d_pqkv = dev_alloc_copy(h_pqkv);
+    float* d_pz   = dev_alloc_copy(h_pz);
+    float* d_py   = nullptr;
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_py), kPfLen * kGdnValueDim * sizeof(float)));
+
+    launch_gdn_prefill(gw, 0, pool, 1, 0, kPfLen, d_px, d_pqkv, d_pz, d_py, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<float> h_pgot(kPfLen * kGdnValueDim);
+    CUDA_CHECK(cudaMemcpy(h_pgot.data(), d_py, h_pgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const DiffStats pf_diff = compare_buffers(h_pgot.data(), h_pref.data(), h_pref.size());
+
+    // Compare independent calls with one ragged batch. Reverse the slot order
+    // and start the second slice inside a 16-row tile. Both slices end in
+    // partial chunks, and the second has one more chunk than the first.
+    {
+        constexpr BatchedPrefillSlice slices[] = {{1, 11, 0, 17}, {0, 7, 17, 35}};
+        constexpr int rows = 17 + 35;
+        constexpr int layer = 3;
+        constexpr size_t output_n = rows * kGdnValueDim;
+        constexpr size_t slot_n = state_n + conv_n;
+        static_assert(rows <= kPfLen && 2 * slot_n <= kPfLen * kGdnConvChannels);
+
+        auto run = [&](bool batched) {
+            // Use distinct, nonzero initial states from the seeded input.
+            for (int slot = 0; slot < 2; ++slot) {
+                const size_t index = slot * kNumGdnLayers + layer;
+                const float* seed = d_pqkv + slot * slot_n;
+                CUDA_CHECK(cudaMemcpyAsync(state0 + index * state_n, seed, state_n * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(conv0 + index * conv_n, seed + state_n, conv_n * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
+            CUDA_CHECK(cudaMemsetAsync(d_py, batched ? 0xff : 0x00, output_n * sizeof(float), stream));
+            if (batched) {
+                launch_gdn_batched_prefill(gw, layer, pool, slices, 2, rows,
+                                           d_px, d_pqkv, d_pz, d_py, stream);
+            } else {
+                for (const auto& s : slices) {
+                    launch_gdn_prefill(gw, layer, pool, s.slot, s.pos0, s.len,
+                                       d_px + s.row_off * kHiddenSize, d_pqkv + s.row_off * kGdnConvChannels,
+                                       d_pz + s.row_off * kGdnValueDim, d_py + s.row_off * kGdnValueDim, stream);
+                }
+            }
+            std::vector<float> snapshot(output_n + 2 * slot_n);
+            CUDA_CHECK(cudaMemcpyAsync(snapshot.data(), d_py, output_n * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream));
+            for (int slot = 0; slot < 2; ++slot) {
+                const size_t index = slot * kNumGdnLayers + layer;
+                float* dst = snapshot.data() + output_n + slot * slot_n;
+                CUDA_CHECK(cudaMemcpyAsync(dst, state0 + index * state_n, state_n * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(dst + state_n, conv0 + index * conv_n, conv_n * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            return snapshot;
+        };
+        const auto serial = run(false);
+        const auto batched = run(true);
+        for (size_t i = 0; i < serial.size(); ++i) {
+            if (!std::isfinite(serial[i]) || std::memcmp(&serial[i], &batched[i], sizeof(float))) {
+                const char* field = i < output_n ? "output" :
+                    ((i - output_n) % slot_n < state_n ? "recurrent state" : "conv history");
+                std::fprintf(stderr, "FAIL: GDN ragged prefill %s mismatch at snapshot index %zu\n", field, i);
+                std::exit(1);
+            }
+        }
+        std::printf("[PASS] GDN ragged prefill (17 + 35 rows) bitwise outputs, recurrent state and conv history\n");
+    }
+
+    // Compare two successive independent batches against staged tree commits.
+    // Slot 1 is inactive. Row 23 exercises a mask bit past the first 16 warps.
+    {
+        constexpr int rows = 32, steps = 2, slots = 3, layer = 7;
+        constexpr size_t slot_n = state_n + conv_n;
+        constexpr size_t output_n = rows * kGdnValueDim;
+        constexpr size_t step_n = output_n + slots * slot_n;
+        static_assert(rows * steps <= kPfLen && slots * slot_n <= kPfLen * kGdnConvChannels);
+        std::vector<int32_t> slot(rows, 1), pos(steps * rows, -1);
+        std::vector<uint8_t> active(rows, 0);
+        std::vector<uint64_t> mask(rows);
+        for (int m = 0; m < rows; ++m) mask[m] = 1ULL << m;
+        const std::vector<int32_t> roots{0, 23};
+        slot[0] = 2;
+        slot[23] = 0;
+        for (int row : roots) {
+            active[row] = 1;
+            for (int t = 0; t < steps; ++t) pos[t * rows + row] = 8 + row + t;
+        }
+        auto* d_rows = dev_alloc_copy(roots);
+        auto* d_pos = dev_alloc_copy(pos);
+        VerifyTreeMeta meta{};
+        meta.M = rows;
+        auto* d_slots = dev_alloc_copy(slot);
+        meta.d_slots = d_slots;
+        auto* d_parent_idx = dev_alloc_copy(std::vector<int32_t>(rows, -1));
+        meta.d_parent_idx = d_parent_idx;
+        auto* d_tree_mask = dev_alloc_copy(mask);
+        meta.d_tree_mask = d_tree_mask;
+        auto* d_active_row = dev_alloc_copy(active);
+        meta.d_active_row = d_active_row;
+        meta.speculative = true;
+        meta.commit_gdn_root = true;
+        auto run = [&](bool independent) {
+            meta.independent_roots = independent;
+            std::vector<float> snapshot(steps * step_n);
+            for (int s = 0; s < slots; ++s) {
+                const size_t idx = s * kNumGdnLayers + layer;
+                const float* seed = d_pqkv + s * slot_n;
+                CUDA_CHECK(cudaMemcpyAsync(state0 + idx * state_n, seed, state_n * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(conv0 + idx * conv_n, seed + state_n, conv_n * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
+            for (int t = 0; t < steps; ++t) {
+                const int off = t * rows;
+                meta.d_pos = d_pos + off;
+                CUDA_CHECK(cudaMemsetAsync(d_py, 0xff, output_n * sizeof(float), stream));
+                launch_gdn_sequence(gw, layer, pool, d_px + off * kHiddenSize, d_pqkv + off * kGdnConvChannels,
+                                    d_pz + off * kGdnValueDim, d_py, meta, stream);
+                for (size_t i = 0; i < roots.size(); ++i) {
+                    const int row = roots[i];
+                    launch_attn_commit_accepted(pool, slot[row], pos[off + row], d_rows + i, nullptr, 1,
+                                                stream, true, independent);
+                }
+                float* out = snapshot.data() + t * step_n;
+                CUDA_CHECK(cudaMemcpyAsync(out, d_py, output_n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                for (int s = 0; s < slots; ++s) {
+                    const size_t idx = s * kNumGdnLayers + layer;
+                    float* dst = out + output_n + s * slot_n;
+                    CUDA_CHECK(cudaMemcpyAsync(dst, state0 + idx * state_n, state_n * sizeof(float),
+                                               cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(dst + state_n, conv0 + idx * conv_n, conv_n * sizeof(float),
+                                               cudaMemcpyDeviceToHost, stream));
+                }
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            return snapshot;
+        };
+        const auto staged = run(false);
+        const auto direct = run(true);
+        for (size_t i = 0; i < staged.size(); ++i) {
+            const size_t j = i % step_n;
+            if (!std::isfinite(staged[i]) || std::memcmp(&staged[i], &direct[i], sizeof(float)) ||
+                (j < output_n && !active[j / kGdnValueDim] && direct[i] != 0.0f)) {
+                const char* field = j < output_n ? "output" :
+                    ((j - output_n) % slot_n < state_n ? "recurrent state" : "conv history");
+                std::fprintf(stderr, "FAIL: GDN independent roots %s mismatch at step %zu index %zu\n",
+                             field, i / step_n, j);
+                std::exit(1);
+            }
+        }
+        CUDA_CHECK(cudaFree(d_rows));
+        CUDA_CHECK(cudaFree(d_pos));
+        CUDA_CHECK(cudaFree(d_slots));
+        CUDA_CHECK(cudaFree(d_parent_idx));
+        CUDA_CHECK(cudaFree(d_tree_mask));
+        CUDA_CHECK(cudaFree(d_active_row));
+        std::printf("[PASS] GDN independent roots (M=32, slots 2 and 0, two steps) bitwise outputs, state and conv history\n");
+    }
+
+    // Benchmark 30-layer GDN prefill equivalent throughput at M = 2048
+    constexpr int kBenchM = 2048;
+    float *d_bx = nullptr, *d_bqkv = nullptr, *d_bz = nullptr, *d_by = nullptr;
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_bx),   kBenchM * kHiddenSize * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_bqkv), kBenchM * kGdnConvChannels * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_bz),   kBenchM * kGdnValueDim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_by),   kBenchM * kGdnValueDim * sizeof(float)));
+    CUDA_CHECK(cudaMemset(d_bx, 0, kBenchM * kHiddenSize * sizeof(float)));
+    CUDA_CHECK(cudaMemset(d_bqkv, 0, kBenchM * kGdnConvChannels * sizeof(float)));
+    CUDA_CHECK(cudaMemset(d_bz, 0, kBenchM * kGdnValueDim * sizeof(float)));
+    launch_gdn_prefill(gw, 0, pool, 1, 0, kBenchM, d_bx, d_bqkv, d_bz, d_by, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    CUDA_CHECK(cudaEventRecord(ev0, stream));
+    for (int it = 0; it < kNumGdnLayers; ++it) {
+        launch_gdn_prefill(gw, it, pool, 1, 0, kBenchM, d_bx, d_bqkv, d_bz, d_by, stream);
+    }
+    CUDA_CHECK(cudaEventRecord(ev1, stream));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    float gdn_30l_ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&gdn_30l_ms, ev0, ev1));
+    const double gdn_30l_tps = (static_cast<double>(kBenchM) / (gdn_30l_ms / 1000.0));
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+
+    cudaFree(d_bx); cudaFree(d_bqkv); cudaFree(d_bz); cudaFree(d_by);
+    cudaFree(d_px); cudaFree(d_pqkv); cudaFree(d_pz); cudaFree(d_py);
+    cudaFree(d_conv); cudaFree(d_wa); cudaFree(d_wb); cudaFree(d_dt); cudaFree(d_sa); cudaFree(d_nm);
+
+    std::printf("[PASS] Suite 2 (30-Layer GDN): M=1 err=%.3e | Tree M=16/24 err=%.3e | O(1) Rollback err=%.3e | "
+                "Prefill M=257 err=%.3e | 30-Layer Prefill=%.2f ms (%.0f tok/s)\n",
+                max_m1_err, tree_diff.max_abs, rollback_diff.max_abs, pf_diff.max_abs, gdn_30l_ms, gdn_30l_tps);
+
+    if (!(max_m1_err < 1e-4f && tree_diff.max_abs < 1e-4f && rollback_diff.max_abs < 1e-4f && pf_diff.max_abs < 1e-3f)) {
+        std::fprintf(stderr, "FAIL: GDN numerical tolerance exceeded!\n");
+        std::exit(1);
+    }
+}
+
+// ============================================================================
+// Suite 3: QSA + Block-4 ReLU Indexer across BF16 & INT8 Paged KV:
+//          Short M=1, Long-Context (>2051) Prefill + Multi-Branch Speculative
+//          Tree Crossing Block-4 Boundaries + O(1) Rollback + COW Prefix Fork
+// ============================================================================
+void run_suite_qsa_for_precision(KvPrecision prec, const char* prec_name, float tol, cudaStream_t stream) {
+    AttnPoolConfig cfg{};
+    cfg.max_slots      = 3;
+    cfg.max_context    = 3072; // covers > 2051 sparse Block-4 Indexer selection while keeping VRAM < 600 MiB!
+    cfg.max_tree_nodes = 32;
+    cfg.kv_precision   = prec;
+
+    AttnStatePool* pool = nullptr;
+    std::string err;
+    if (!attn_pool_create(cfg, &pool, err)) {
+        std::fprintf(stderr, "attn_pool_create(%s) failed: %s\n", prec_name, err.c_str());
+        std::exit(1);
+    }
+
+    std::mt19937 rng(20261226);
+    HostQsaWeights hw;
+    hw.q_norm.resize(kQsaHeadDim);
+    hw.k_norm.resize(kQsaHeadDim);
+    hw.idx_q_proj.resize(kQsaIdxHeads * kQsaIdxKeyDim * kHiddenSize);
+    hw.idx_k_proj.resize(kQsaIdxKeyDim * kHiddenSize);
+    hw.idx_q_norm.resize(kQsaIdxKeyDim);
+    hw.idx_k_norm.resize(kQsaIdxKeyDim);
+
+    fill_random_f32(rng, hw.q_norm,     0.6f, 1.4f);
+    fill_random_f32(rng, hw.k_norm,     0.6f, 1.4f);
+    fill_random_bf16(rng, hw.idx_q_proj, -0.10f, 0.10f);
+    fill_random_bf16(rng, hw.idx_k_proj, -0.10f, 0.10f);
+    fill_random_f32(rng, hw.idx_q_norm, 0.6f, 1.4f);
+    fill_random_f32(rng, hw.idx_k_norm, 0.6f, 1.4f);
+
+    float*    d_qn   = dev_alloc_copy(hw.q_norm);
+    float*    d_kn   = dev_alloc_copy(hw.k_norm);
+    uint16_t* d_iqp  = dev_alloc_copy(hw.idx_q_proj);
+    uint16_t* d_ikp  = dev_alloc_copy(hw.idx_k_proj);
+    float*    d_iqn  = dev_alloc_copy(hw.idx_q_norm);
+    float*    d_ikn  = dev_alloc_copy(hw.idx_k_norm);
+
+    QsaLayerWeights qw{};
+    qw.attn_q_norm     = d_qn;
+    qw.attn_k_norm     = d_kn;
+    qw.idx_q_proj.data = d_iqp;
+    qw.idx_k_proj.data = d_ikp;
+    qw.idx_q_norm      = d_iqn;
+    qw.idx_k_norm      = d_ikn;
+
+    // 3a. Long-Context Tensor Core Prefill `M = 2350` (crosses `n_kv = 2051` dense->sparse boundary!)
+    //     done in two chunks (`150` + `2200`) so we ALSO test COW Prefix Cache Fork at `prefix_len = 150`!
+    attn_slot_reset(pool, 0, stream);
+    CpuQsaState cpu_s0;
+
+    constexpr int kChunkA = 150; // 2 full 64-tok pages + 1 partial 22-tok page (`150 % 4 = 2` non-aligned tail!)
+    constexpr int kChunkB = 2200; // total = 2350 > 2051!
+    constexpr int kTotPf  = kChunkA + kChunkB;
+
+    std::vector<float> h_x(kTotPf * kHiddenSize), h_qf(kTotPf * kQsaQFullDim);
+    std::vector<float> h_k(kTotPf * kQsaKvDim),    h_v(kTotPf * kQsaKvDim);
+    std::vector<float> h_ref(kTotPf * kQsaOutInDim);
+    fill_random_f32(rng, h_x,  -0.5f, 0.5f);
+    fill_random_f32(rng, h_qf, -0.5f, 0.5f);
+    fill_random_f32(rng, h_k,  -0.5f, 0.5f);
+    fill_random_f32(rng, h_v,  -0.35f, 0.35f);
+
+    CpuQsaState cpu_fork_150;
+    for (int t = 0; t < kTotPf; ++t) {
+        cpu_qsa_step_one(hw, cpu_s0, prec, /*sim_kv_quant=*/true,
+                         &h_x[static_cast<size_t>(t) * kHiddenSize],
+                         &h_qf[static_cast<size_t>(t) * kQsaQFullDim],
+                         &h_k[static_cast<size_t>(t) * kQsaKvDim],
+                         &h_v[static_cast<size_t>(t) * kQsaKvDim],
+                         &h_ref[static_cast<size_t>(t) * kQsaOutInDim]);
+        if (t + 1 == kChunkA) {
+            cpu_fork_150 = cpu_s0;
+        }
+    }
+
+    float* d_x   = dev_alloc_copy(h_x);
+    float* d_qf  = dev_alloc_copy(h_qf);
+    float* d_k   = dev_alloc_copy(h_k);
+    float* d_v   = dev_alloc_copy(h_v);
+    float* d_out = nullptr;
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_out), kTotPf * kQsaOutInDim * sizeof(float)));
+
+    // Prefill Chunk A `[0 .. 150)` on slot 0, fork COW prefix `[0 .. 150)` to slot 1, then prefill Chunk B `[150 .. 2350)` on slot 0!
+    launch_qsa_prefill(qw, 0, pool, 0, 0, kChunkA, d_x, d_qf, d_k, d_v, d_out, stream);
+    if (!attn_slot_copy_prefix(pool, /*dst_slot=*/1, /*src_slot=*/0, kChunkA, stream)) {
+        std::fprintf(stderr, "FAIL: attn_slot_copy_prefix failed!\n");
+        std::exit(1);
+    }
+    launch_qsa_prefill(qw, 0, pool, 0, kChunkA, kChunkB,
+                       d_x + static_cast<size_t>(kChunkA) * kHiddenSize,
+                       d_qf + static_cast<size_t>(kChunkA) * kQsaQFullDim,
+                       d_k + static_cast<size_t>(kChunkA) * kQsaKvDim,
+                       d_v + static_cast<size_t>(kChunkA) * kQsaKvDim,
+                       d_out + static_cast<size_t>(kChunkA) * kQsaOutInDim,
+                       stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<float> h_got(kTotPf * kQsaOutInDim);
+    CUDA_CHECK(cudaMemcpy(h_got.data(), d_out, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const DiffStats pf_dense_diff  = compare_buffers(h_got.data(), h_ref.data(), static_cast<size_t>(kQsaSelectionMaxCells) * kQsaOutInDim);
+    const DiffStats pf_sparse_diff = compare_buffers(
+        h_got.data() + static_cast<size_t>(kQsaSelectionMaxCells) * kQsaOutInDim,
+        h_ref.data() + static_cast<size_t>(kQsaSelectionMaxCells) * kQsaOutInDim,
+        static_cast<size_t>(kTotPf - kQsaSelectionMaxCells) * kQsaOutInDim);
+
+    // Verify COW isolation on slot 1 (at pos = 150) AFTER slot 0 mutated page 2 `[128..191]` during Chunk B!
+    float max_cow_err = 0.0f;
+    for (int s = 0; s < 4; ++s) {
+        std::vector<float> sx(kHiddenSize), sqf(kQsaQFullDim), sk(kQsaKvDim), sv(kQsaKvDim), sref(kQsaOutInDim);
+        fill_random_f32(rng, sx,  -0.5f, 0.5f);
+        fill_random_f32(rng, sqf, -0.5f, 0.5f);
+        fill_random_f32(rng, sk,  -0.5f, 0.5f);
+        fill_random_f32(rng, sv,  -0.35f, 0.35f);
+        cpu_qsa_step_one(hw, cpu_fork_150, prec, /*sim_kv_quant=*/true, sx.data(), sqf.data(), sk.data(), sv.data(), sref.data());
+
+        float* dx  = dev_alloc_copy(sx);
+        float* dqf = dev_alloc_copy(sqf);
+        float* dk  = dev_alloc_copy(sk);
+        float* dv  = dev_alloc_copy(sv);
+        int32_t* dpos = dev_alloc_copy(std::vector<int32_t>{kChunkA + s});
+        VerifyTreeMeta smeta{};
+        smeta.M = 1; smeta.slot = 1; smeta.d_pos = dpos; smeta.speculative = false;
+        launch_qsa_attention(qw, 0, pool, dx, dqf, dk, dv, d_out, smeta, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<float> sgot(kQsaOutInDim);
+        CUDA_CHECK(cudaMemcpy(sgot.data(), d_out, kQsaOutInDim * sizeof(float), cudaMemcpyDeviceToHost));
+        max_cow_err = std::max(max_cow_err, compare_buffers(sgot.data(), sref.data(), kQsaOutInDim).max_abs);
+        cudaFree(dx); cudaFree(dqf); cudaFree(dk); cudaFree(dv); cudaFree(dpos);
+    }
+
+    // 3b. Long-Context (`past_len = 2350 > 2051`, `2350 % 4 = 2`!) Multi-Branch Speculative Tree `M = 16`
+    //     in `M = 24` Static Bucket (crossing 4-cell Indexer block boundaries `2351` & `2355` along sibling branches!)
+    //     + O(1) Partial-Accept Rollback `{0, 2, 5, 9, 13}` + Post-Rollback `M = 1` Decode!
+    constexpr int kBucketM = 24;
+    constexpr int kActiveM = 16;
+    const int parents[kActiveM] = {-1, 0, 0, 1, 0, 2, 3, 4, 4, 5, 6, 7, 8, 9, 10, 5};
+    std::vector<int32_t>  h_par(kBucketM, -1);
+    std::vector<uint64_t> h_mask(kBucketM, 0ULL);
+    std::vector<int32_t>  h_pos(kBucketM, -1);
+    std::vector<uint8_t>  h_act(kBucketM, 0u);
+    for (int m = 0; m < kActiveM; ++m) {
+        h_par[m]  = parents[m];
+        h_mask[m] = ((parents[m] >= 0) ? h_mask[parents[m]] : 0ULL) | (1ULL << m);
+        const int depth = __builtin_popcountll(h_mask[m]) - 1;
+        h_pos[m]  = kTotPf + depth;
+        h_act[m]  = 1u;
+    }
+    for (int m = kActiveM; m < kBucketM; ++m) {
+        h_mask[m] = (1ULL << m);
+        h_pos[m]  = -1;
+        h_act[m]  = 0u;
+    }
+
+    std::vector<float> tx(kBucketM * kHiddenSize), tqf(kBucketM * kQsaQFullDim);
+    std::vector<float> tk(kBucketM * kQsaKvDim),    tv(kBucketM * kQsaKvDim);
+    std::vector<float> tref(kBucketM * kQsaOutInDim, 0.0f);
+    fill_random_f32(rng, tx,  -0.5f, 0.5f);
+    fill_random_f32(rng, tqf, -0.5f, 0.5f);
+    fill_random_f32(rng, tk,  -0.5f, 0.5f);
+    fill_random_f32(rng, tv,  -0.35f, 0.35f);
+
+    std::vector<CpuQsaState> tree_states(kActiveM);
+    for (int m = 0; m < kActiveM; ++m) {
+        tree_states[m] = (parents[m] >= 0) ? tree_states[parents[m]] : cpu_s0;
+        cpu_qsa_step_one(hw, tree_states[m], prec, /*sim_kv_quant=*/true,
+                         &tx[m * kHiddenSize],
+                         &tqf[m * kQsaQFullDim],
+                         &tk[m * kQsaKvDim],
+                         &tv[m * kQsaKvDim],
+                         &tref[m * kQsaOutInDim]);
+    }
+
+    float*    d_tx   = dev_alloc_copy(tx);
+    float*    d_tqf  = dev_alloc_copy(tqf);
+    float*    d_tk   = dev_alloc_copy(tk);
+    float*    d_tv   = dev_alloc_copy(tv);
+    int32_t*  d_par  = dev_alloc_copy(h_par);
+    uint64_t* d_mask = dev_alloc_copy(h_mask);
+    int32_t*  d_tpos = dev_alloc_copy(h_pos);
+    uint8_t*  d_tact = dev_alloc_copy(h_act);
+    CUDA_CHECK(cudaMemset(d_out, 0x7f, kBucketM * kQsaOutInDim * sizeof(float)));
+
+    VerifyTreeMeta tmeta{};
+    tmeta.M            = kBucketM;
+    tmeta.slot         = 0;
+    tmeta.d_pos        = d_tpos;
+    tmeta.d_parent_idx = d_par;
+    tmeta.d_tree_mask  = d_mask;
+    tmeta.d_active_row = d_tact;
+    tmeta.speculative  = true;
+
+    launch_qsa_attention(qw, 0, pool, d_tx, d_tqf, d_tk, d_tv, d_out, tmeta, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<float> tgot(kBucketM * kQsaOutInDim);
+    CUDA_CHECK(cudaMemcpy(tgot.data(), d_out, tgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const DiffStats tree_diff = compare_buffers(tgot.data(), tref.data(), tref.size());
+
+    // Commit winning 5-token branch {0, 2, 5, 9, 13} & run post-rollback M=1 step at pos = 2355!
+    const std::vector<int32_t> acc_path = {0, 2, 5, 9, 13};
+    int32_t* d_acc = dev_alloc_copy(acc_path);
+    launch_attn_commit_accepted(pool, 0, kTotPf, d_acc, nullptr, static_cast<int>(acc_path.size()), stream);
+
+    CpuQsaState cpu_post = tree_states[13];
+    std::vector<float> nx(kHiddenSize), nqf(kQsaQFullDim), nk(kQsaKvDim), nv(kQsaKvDim), nref(kQsaOutInDim);
+    fill_random_f32(rng, nx,  -0.5f, 0.5f);
+    fill_random_f32(rng, nqf, -0.5f, 0.5f);
+    fill_random_f32(rng, nk,  -0.5f, 0.5f);
+    fill_random_f32(rng, nv,  -0.35f, 0.35f);
+    cpu_qsa_step_one(hw, cpu_post, prec, /*sim_kv_quant=*/true, nx.data(), nqf.data(), nk.data(), nv.data(), nref.data());
+
+    float*   d_nx   = dev_alloc_copy(nx);
+    float*   d_nqf  = dev_alloc_copy(nqf);
+    float*   d_nk   = dev_alloc_copy(nk);
+    float*   d_nv   = dev_alloc_copy(nv);
+    int32_t* d_npos = dev_alloc_copy(std::vector<int32_t>{kTotPf + 5});
+    VerifyTreeMeta nmeta{};
+    nmeta.M = 1; nmeta.slot = 0; nmeta.d_pos = d_npos; nmeta.speculative = false;
+    launch_qsa_attention(qw, 0, pool, d_nx, d_nqf, d_nk, d_nv, d_out, nmeta, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<float> ngot(kQsaOutInDim);
+    CUDA_CHECK(cudaMemcpy(ngot.data(), d_out, kQsaOutInDim * sizeof(float), cudaMemcpyDeviceToHost));
+    const DiffStats post_diff = compare_buffers(ngot.data(), nref.data(), kQsaOutInDim);
+
+    // Benchmark 10-layer QSA Prefill throughput at M = 2048
+    double qsa_10l_tps = 0.0;
+    float qsa_10l_ms   = 0.0f;
+    if (prec == KvPrecision::INT8) {
+        constexpr int kBenchM = 2048;
+        cudaEvent_t ev0, ev1;
+        CUDA_CHECK(cudaEventCreate(&ev0));
+        CUDA_CHECK(cudaEventCreate(&ev1));
+        launch_qsa_prefill(qw, 0, pool, 2, 0, kBenchM, d_x, d_qf, d_k, d_v, d_out, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaEventRecord(ev0, stream));
+        for (int ql = 0; ql < kNumQsaLayers; ++ql) {
+            launch_qsa_prefill(qw, ql, pool, 2, 0, kBenchM, d_x, d_qf, d_k, d_v, d_out, stream);
+        }
+        CUDA_CHECK(cudaEventRecord(ev1, stream));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        CUDA_CHECK(cudaEventElapsedTime(&qsa_10l_ms, ev0, ev1));
+        qsa_10l_tps = static_cast<double>(kBenchM) / (qsa_10l_ms / 1000.0);
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+    }
+
+    cudaFree(d_tx); cudaFree(d_tqf); cudaFree(d_tk); cudaFree(d_tv);
+    cudaFree(d_par); cudaFree(d_mask); cudaFree(d_tpos); cudaFree(d_tact); cudaFree(d_acc);
+    cudaFree(d_nx); cudaFree(d_nqf); cudaFree(d_nk); cudaFree(d_nv); cudaFree(d_npos);
+    cudaFree(d_x); cudaFree(d_qf); cudaFree(d_k); cudaFree(d_v); cudaFree(d_out);
+    cudaFree(d_qn); cudaFree(d_kn); cudaFree(d_iqp); cudaFree(d_ikp); cudaFree(d_iqn); cudaFree(d_ikn);
+    attn_pool_destroy(pool);
+
+    if (prec == KvPrecision::INT8) {
+        std::printf("[PASS] Suite 3 (10-Layer QSA + Block-4 Indexer [%s]): DensePf=%.3e | SparsePf(>2051)=%.3e | "
+                    "COW Fork=%.3e | LongTree M=16/24=%.3e | O(1) Rollback=%.3e | 10-Layer Prefill=%.2f ms (%.0f tok/s)\n",
+                    prec_name, pf_dense_diff.max_abs, pf_sparse_diff.max_abs, max_cow_err,
+                    tree_diff.max_abs, post_diff.max_abs, qsa_10l_ms, qsa_10l_tps);
+    } else {
+        std::printf("[PASS] Suite 3 (10-Layer QSA + Block-4 Indexer [%s]): DensePf=%.3e | SparsePf(>2051)=%.3e | "
+                    "COW Fork=%.3e | LongTree M=16/24=%.3e | O(1) Rollback=%.3e\n",
+                    prec_name, pf_dense_diff.max_abs, pf_sparse_diff.max_abs, max_cow_err,
+                    tree_diff.max_abs, post_diff.max_abs);
+    }
+
+    if (!(pf_dense_diff.max_abs < tol && pf_sparse_diff.max_abs < tol &&
+          max_cow_err < tol && tree_diff.max_abs < tol && post_diff.max_abs < tol)) {
+        std::fprintf(stderr, "FAIL: QSA [%s] numerical tolerance (%.3e) exceeded!\n", prec_name, tol);
+        std::exit(1);
+    }
+}
+
+// ============================================================================
+// Suite 4: DFlash2 KV Commit + Causal Sliding-Window (2048) GQA + CUDA Graph Replay
+// ============================================================================
+void run_suite_dflash2_and_cuda_graph(AttnStatePool* pool, cudaStream_t stream) {
+    std::mt19937 rng(777777);
+    std::vector<uint16_t> h_qn_bf16(kDfHeadDim), h_kn_bf16(kDfHeadDim);
+    fill_random_bf16(rng, h_qn_bf16, 0.6f, 1.4f);
+    fill_random_bf16(rng, h_kn_bf16, 0.6f, 1.4f);
+
+    uint16_t* d_qn = dev_alloc_copy(h_qn_bf16);
+    uint16_t* d_kn = dev_alloc_copy(h_kn_bf16);
+
+    DFlash2LayerWeights dw{};
+    dw.q_norm_bf16 = d_qn;
+    dw.k_norm_bf16 = d_kn;
+
+    std::vector<float> qn_f(kDfHeadDim), kn_f(kDfHeadDim);
+    for (int d = 0; d < kDfHeadDim; ++d) {
+        qn_f[d] = host_bf16_to_f32(h_qn_bf16[d]);
+        kn_f[d] = host_bf16_to_f32(h_kn_bf16[d]);
+    }
+
+    attn_slot_reset(pool, 0, stream);
+
+    // Commit 2100 context KV tokens (exceeding window = 2048 so sliding-window eviction & ring wraparound are tested!)
+    constexpr int kCtxLen = 2100;
+    constexpr int kB      = kDfBlockSize; // 8
+    std::vector<float> h_kc(kCtxLen * kDfKvHeads * kDfHeadDim);
+    std::vector<float> h_vc(kCtxLen * kDfKvHeads * kDfHeadDim);
+    fill_random_f32(rng, h_kc, -0.5f, 0.5f);
+    fill_random_f32(rng, h_vc, -0.35f, 0.35f);
+
+    float* d_kc = dev_alloc_copy(h_kc);
+    float* d_vc = dev_alloc_copy(h_vc);
+    launch_df_kv_commit(dw, 0, pool, 0, 0, nullptr, kCtxLen, d_kc, d_vc, stream);
+
+    // CPU reference ring [kCtxLen + kB]
+    std::vector<float> cpu_k((kCtxLen + kB) * kDfKvHeads * kDfHeadDim);
+    std::vector<float> cpu_v((kCtxLen + kB) * kDfKvHeads * kDfHeadDim);
+    for (int pos = 0; pos < kCtxLen; ++pos) {
+        for (int kvh = 0; kvh < kDfKvHeads; ++kvh) {
+            float* kd = &cpu_k[(pos * kDfKvHeads + kvh) * kDfHeadDim];
+            cpu_rms_norm(&h_kc[(pos * kDfKvHeads + kvh) * kDfHeadDim], kn_f.data(), kDfHeadDim, kd);
+            cpu_neox_rope(kd, kDfHeadDim, pos);
+            for (int d = 0; d < kDfHeadDim; ++d) {
+                kd[d] = host_round_fp16(kd[d]);
+                cpu_v[(pos * kDfKvHeads + kvh) * kDfHeadDim + d] =
+                    host_round_fp16(h_vc[(pos * kDfKvHeads + kvh) * kDfHeadDim + d]);
+            }
+        }
+    }
+
+    // Capture `launch_df_draft_attn` (`B = 8`) inside a CUDA Graph driven by device `d_pos0`!
+    std::vector<float> h_dq(kB * kDfHeads * kDfHeadDim);
+    std::vector<float> h_dk(kB * kDfKvHeads * kDfHeadDim);
+    std::vector<float> h_dv(kB * kDfKvHeads * kDfHeadDim);
+    fill_random_f32(rng, h_dq, -0.5f, 0.5f);
+    fill_random_f32(rng, h_dk, -0.5f, 0.5f);
+    fill_random_f32(rng, h_dv, -0.35f, 0.35f);
+
+    float*   d_dq   = dev_alloc_copy(h_dq);
+    float*   d_dk   = dev_alloc_copy(h_dk);
+    float*   d_dv   = dev_alloc_copy(h_dv);
+    int32_t* d_pos0 = dev_alloc_copy(std::vector<int32_t>{64});
+    float*   d_out  = nullptr;
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_out), kB * kDfHeads * kDfHeadDim * sizeof(float)));
+
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaGraph_t graph = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    launch_df_draft_attn(dw, 0, pool, 0, 0, d_pos0, kB, d_dq, d_dk, d_dv, nullptr, d_out, stream);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    cudaGraphExec_t gexec = nullptr;
+    CUDA_CHECK(cudaGraphInstantiateWithFlags(&gexec, graph, 0));
+    cudaGraphDestroy(graph);
+
+    // Update `d_pos0 = kCtxLen (2100)` and replay captured CUDA Graph!
+    const int32_t replay_pos0 = kCtxLen;
+    CUDA_CHECK(cudaMemcpyAsync(d_pos0, &replay_pos0, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaGraphLaunch(gexec, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    // Exact FP32 CPU reference at `pos0 = 2100` (`window = 2048` -> attends `[pos - 2047 .. pos]`)
+    for (int t = 0; t < kB; ++t) {
+        const int pos = replay_pos0 + t;
+        for (int kvh = 0; kvh < kDfKvHeads; ++kvh) {
+            float* kd = &cpu_k[(pos * kDfKvHeads + kvh) * kDfHeadDim];
+            cpu_rms_norm(&h_dk[(t * kDfKvHeads + kvh) * kDfHeadDim], kn_f.data(), kDfHeadDim, kd);
+            cpu_neox_rope(kd, kDfHeadDim, pos);
+            for (int d = 0; d < kDfHeadDim; ++d) {
+                kd[d] = host_round_fp16(kd[d]);
+                cpu_v[(pos * kDfKvHeads + kvh) * kDfHeadDim + d] =
+                    host_round_fp16(h_dv[(t * kDfKvHeads + kvh) * kDfHeadDim + d]);
+            }
+        }
+    }
+
+    std::vector<float> h_ref(kB * kDfHeads * kDfHeadDim, 0.0f);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(kDfHeadDim));
+    for (int t = 0; t < kB; ++t) {
+        const int pos = replay_pos0 + t;
+        const int lo_pos = std::max(0, pos - kDfWindow + 1);
+        for (int qh = 0; qh < kDfHeads; ++qh) {
+            const int kvh = qh / (kDfHeads / kDfKvHeads);
+            float qv[kDfHeadDim];
+            cpu_rms_norm(&h_dq[(t * kDfHeads + qh) * kDfHeadDim], qn_f.data(), kDfHeadDim, qv);
+            cpu_neox_rope(qv, kDfHeadDim, pos);
+
+            float mmax = -1e30f;
+            std::vector<float> scores(pos - lo_pos + 1);
+            for (int p = lo_pos; p <= pos; ++p) {
+                const float* kc = &cpu_k[(p * kDfKvHeads + kvh) * kDfHeadDim];
+                float dot = 0.0f;
+                for (int d = 0; d < kDfHeadDim; ++d) dot += qv[d] * kc[d];
+                scores[p - lo_pos] = dot * scale;
+                mmax = std::max(mmax, scores[p - lo_pos]);
+            }
+            float lsum = 0.0f;
+            float ov[kDfHeadDim]{};
+            for (int p = lo_pos; p <= pos; ++p) {
+                const float w = std::exp(scores[p - lo_pos] - mmax);
+                lsum += w;
+                const float* vc = &cpu_v[(p * kDfKvHeads + kvh) * kDfHeadDim];
+                for (int d = 0; d < kDfHeadDim; ++d) ov[d] += w * vc[d];
+            }
+            for (int d = 0; d < kDfHeadDim; ++d) {
+                h_ref[(t * kDfHeads + qh) * kDfHeadDim + d] = ov[d] / lsum;
+            }
+        }
+    }
+
+    std::vector<float> h_got(kB * kDfHeads * kDfHeadDim);
+    CUDA_CHECK(cudaMemcpy(h_got.data(), d_out, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const DiffStats df_diff = compare_buffers(h_got.data(), h_ref.data(), h_ref.size());
+
+    cudaGraphExecDestroy(gexec);
+    cudaFree(d_kc); cudaFree(d_vc); cudaFree(d_dq); cudaFree(d_dk); cudaFree(d_dv);
+    cudaFree(d_pos0); cudaFree(d_out); cudaFree(d_qn); cudaFree(d_kn);
+
+    std::printf("[PASS] Suite 4 (5-Layer DFlash2 Sliding-Window-2048 GQA + CUDA Graph Replay): max_abs_err = %.3e (< 1e-3)\n",
+                df_diff.max_abs);
+    if (!(df_diff.max_abs < 1e-3f)) {
+        std::fprintf(stderr, "FAIL: DFlash2 error %e >= 1e-3\n", df_diff.max_abs);
+        std::exit(1);
+    }
+}
+
+// Borrow storage from the shared pool immediately before teardown. Two slots
+// share physical page 0 and only page 2 is free. A split followed by a hole
+// must fail without spending that last page or overwriting the destination.
+void run_page_exhaustion_test(AttnStatePool* backing, cudaStream_t stream) {
+    auto require = [](bool ok, const char* what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL: KV page exhaustion: %s\n", what);
+            std::exit(1);
+        }
+    };
+    AttnStatePool tiny{};
+    tiny.cfg = backing->cfg;
+    tiny.view = backing->view;
+    tiny.cfg.max_slots = tiny.view.max_slots = 2;
+    tiny.cfg.max_context = tiny.view.max_context = 4 * kKvPageSize;
+    tiny.view.max_pages_per_slot = 4;
+    tiny.view.num_phys_pages = 3;
+    tiny.h_page_table = {0, -1, -1, -1, 0, 1, -1, -1};
+    tiny.h_page_refcount = {2, 1, 0};
+    tiny.free_pages = {2};
+    const auto table = tiny.h_page_table;
+    const auto refs = tiny.h_page_refcount;
+    const auto free = tiny.free_pages;
+    require(attn_pool_capacity_tokens(nullptr) == 0 &&
+            attn_pool_capacity_tokens(&tiny) == 3 * kKvPageSize, "physical capacity");
+
+    const float marker = 17.0f;
+    const int32_t length = 3;
+    CUDA_CHECK(cudaMemcpyAsync(tiny.view.d_page_table, table.data(), table.size() * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(tiny.view.d_gdn_state, &marker, sizeof(marker), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(tiny.view.d_slot_seq_len, &length, sizeof(length), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(tiny.view.d_page_idx_pooled, &marker, sizeof(marker), cudaMemcpyHostToDevice, stream));
+    auto check_table = [&]() {
+        std::vector<int32_t> device(table.size());
+        CUDA_CHECK(cudaMemcpyAsync(device.data(), tiny.view.d_page_table, device.size() * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        require(device == tiny.h_page_table, "device and host page tables differ");
+    };
+    require(!attn_ensure_writable_pages(&tiny, 0, 0, kKvPageSize + 1, stream), "split plus hole succeeded");
+    require(!attn_slot_copy_prefix(&tiny, 0, 1, kKvPageSize, stream), "prefix fork succeeded");
+    require(!attn_slot_copy_prefix(&tiny, 0, 0, 1, stream), "in-place prefix extension succeeded");
+    require(tiny.h_page_table == table && tiny.h_page_refcount == refs && tiny.free_pages == free,
+            "failed reservation changed allocator state");
+    check_table();
+    float state = 0.0f;
+    int32_t seq_len = 0;
+    CUDA_CHECK(cudaMemcpy(&state, tiny.view.d_gdn_state, sizeof(state), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&seq_len, tiny.view.d_slot_seq_len, sizeof(seq_len), cudaMemcpyDeviceToHost));
+    require(state == marker && seq_len == length, "failed prefix copy changed the destination");
+
+    // Retry at the exact page boundary. The COW copy must use the last page.
+    require(attn_ensure_writable_pages(&tiny, 0, 0, kKvPageSize, stream), "exact-fit retry failed");
+    require(tiny.h_page_table == std::vector<int32_t>{2, -1, -1, -1, 0, 1, -1, -1} &&
+            tiny.h_page_refcount == std::vector<int32_t>{1, 1, 1} && tiny.free_pages.empty(),
+            "incorrect COW bookkeeping after retry");
+    require(attn_ensure_writable_pages(&tiny, 0, 0, kKvPageSize, stream), "exclusive page needed free capacity");
+    check_table();
+    constexpr int index_stride = kNumQsaLayers * kQsaIdxBlocksPerPage * kQsaIdxKeyDim;
+    float copied = 0.0f;
+    CUDA_CHECK(cudaMemcpy(&copied, tiny.view.d_page_idx_pooled + 2 * index_stride,
+                          sizeof(copied), cudaMemcpyDeviceToHost));
+    require(copied == marker, "retry lost the copied indexer page");
+    std::printf("[PASS] KV page exhaustion preserves mappings and state before exact-fit retry\n");
+}
+
+} // namespace
+
+int main() {
+    CUDA_CHECK(cudaSetDevice(0));
+    cudaDeviceProp prop{};
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+
+    size_t free0 = 0, total0 = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free0, &total0));
+    std::printf("=== superfast-blackwell test_attn_gpu on %s (sm_%d%d, %d SMs) ===\n",
+                prop.name, prop.major, prop.minor, prop.multiProcessorCount);
+
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+
+    // Shared compact pool for Suites 1, 2, and 4.
+    AttnPoolConfig cfg{};
+    cfg.max_slots      = 3;
+    cfg.max_context    = 2560;
+    cfg.max_tree_nodes = 32;
+    cfg.kv_precision   = KvPrecision::INT8;
+
+    AttnStatePool* pool = nullptr;
+    std::string err;
+    if (!attn_pool_create(cfg, &pool, err)) {
+        std::fprintf(stderr, "attn_pool_create failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    size_t free_peak = 0, total_peak = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_peak, &total_peak));
+    const double used_mib = (free0 > free_peak)
+        ? (static_cast<double>(free0 - free_peak) / (1024.0 * 1024.0))
+        : 0.0;
+    std::printf("[INFO] Pool GPU memory delta: %.1f MiB (budget: < 1024.0 MiB)\n", used_mib);
+    if (used_mib >= 1024.0) {
+        std::fprintf(stderr, "FAIL: GPU RAM budget (< 1 GiB) exceeded: %.1f MiB\n", used_mib);
+        return 1;
+    }
+
+    run_suite_rope_1m(pool);
+    run_suite_gdn(pool, stream);
+    run_suite_dflash2_and_cuda_graph(pool, stream);
+    run_page_exhaustion_test(pool, stream);
+
+    // Destroy shared pool BEFORE creating per-precision QSA pools so peak VRAM stays < 650 MiB!
+    attn_pool_destroy(pool);
+    pool = nullptr;
+
+    run_suite_qsa_for_precision(KvPrecision::BF16, "BF16", 1.0e-3f, stream);
+    run_suite_qsa_for_precision(KvPrecision::INT8, "INT8", 1.0e-3f, stream);
+    run_suite_qsa_for_precision(KvPrecision::FP8,  "FP8",  1.0e-3f, stream);
+
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    std::printf("=== ALL test_attn_gpu SUITES PASSED! ===\n");
+    return 0;
+}

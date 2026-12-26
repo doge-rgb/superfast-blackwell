@@ -1,0 +1,21 @@
+build/
+bin/
+*.o
+*.d
+*.so
+*.a
+*.pyc
+__pycache__/
+.DS_Store
+/bench/roofline_probe
+*.log
+*.tmp
+*.tsv
+*.sass
+/core
+/core.*
+# Keep published reports explicitly under version control.
+/bench/results/*
+
+/build_check/
+/bin_check/

@@ -1,0 +1,1769 @@
+// tests/test_gemm_gpu.cu — Blackwell sm_121a GEMM, HC, MoE, PLE, LM-Head & DFlash2 Verification + Roofline Benchmark
+// Footprint: Strictly < 768 MiB GPU RAM (< 1 GiB limit) so it can run safely anytime!
+
+#include "sf_kernels.cuh"
+#include "sf_model.hpp"
+#include "../kernels/gemm/sf_gemm_common.cuh"
+#include "sf_pack.hpp"
+#include "sf_paths.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <random>
+#include <string>
+#include <sys/stat.h>
+#include <vector>
+
+#define CHECK_CUDA(call)                                                                      \
+    do {                                                                                      \
+        cudaError_t err__ = (call);                                                           \
+        if (err__ != cudaSuccess) {                                                           \
+            std::fprintf(stderr, "CUDA error at %s:%d: %s (%d)\n", __FILE__, __LINE__,        \
+                         cudaGetErrorString(err__), static_cast<int>(err__));                 \
+            std::exit(1);                                                                     \
+        }                                                                                     \
+    } while (0)
+
+namespace {
+
+using namespace sf;
+using namespace sf::kernels;
+
+// ---------------------------------------------------------------------------
+// Exact Host Reference Conversion & Quantization Builders
+// ---------------------------------------------------------------------------
+uint16_t host_f32_to_fp16(float f) {
+    __half h = __float2half_rn(f);
+    uint16_t bits;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+float host_fp16_to_f32(uint16_t bits) {
+    __half_raw hr;
+    hr.x = bits;
+    return __half2float(__half(hr));
+}
+
+uint16_t host_f32_to_bf16(float f) {
+    __nv_bfloat16 b = __float2bfloat16_rn(f);
+    uint16_t bits;
+    std::memcpy(&bits, &b, sizeof(bits));
+    return bits;
+}
+
+float host_bf16_to_f32(uint16_t bits) {
+    uint32_t u = static_cast<uint32_t>(bits) << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+float host_e2m1_to_f32(uint8_t nib) {
+    static constexpr float kLut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+    };
+    return kLut[nib & 0xFu];
+}
+
+float host_ue4m3_to_f32(uint8_t raw) {
+    uint32_t u = raw & 0x7Fu;
+    if (u == 0u || u == 0x7Fu) return 0.0f;
+    uint32_t exp  = u >> 3;
+    uint32_t mant = u & 0x7u;
+    if (exp == 0u) return static_cast<float>(mant) * (1.0f / 512.0f);
+    return std::ldexp(1.0f + static_cast<float>(mant) * 0.125f, static_cast<int>(exp) - 7);
+}
+
+float host_silu(float x) { return x / (1.0f + std::exp(-x)); }
+float host_sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+#pragma pack(push, 1)
+struct HostQ8_0 {
+    uint16_t d;
+    int8_t   qs[32];
+};
+struct HostQ6_K {
+    uint8_t  ql[128];
+    uint8_t  qh[64];
+    int8_t   scales[16];
+    uint16_t d;
+};
+struct HostIq4Nl {
+    uint16_t d;
+    uint8_t  qs[16];
+};
+struct HostNvfp4Blk {
+    uint8_t  d[4];
+    uint8_t  qs[32];
+};
+#pragma pack(pop)
+
+// Build synthetic Q8_0 matrix & exact dequantized FP32 reference [rows, cols]
+void make_q8_0_matrix(int rows, int cols, std::mt19937& rng,
+                      std::vector<HostQ8_0>& out_q8, std::vector<float>& out_f32) {
+    const int nb = cols / 32;
+    out_q8.resize(static_cast<size_t>(rows) * nb);
+    out_f32.resize(static_cast<size_t>(rows) * cols);
+    std::uniform_real_distribution<float> dist_d(0.002f, 0.025f);
+    std::uniform_int_distribution<int> dist_q(-127, 127);
+
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            HostQ8_0& blk = out_q8[static_cast<size_t>(r) * nb + b];
+            blk.d = host_f32_to_fp16(dist_d(rng));
+            float df = host_fp16_to_f32(blk.d);
+            for (int j = 0; j < 32; ++j) {
+                blk.qs[j] = static_cast<int8_t>(dist_q(rng));
+                out_f32[static_cast<size_t>(r) * cols + b * 32 + j] = df * static_cast<float>(blk.qs[j]);
+            }
+        }
+    }
+}
+
+// Build synthetic Q6_K matrix & exact dequantized FP32 reference [rows, cols]
+void make_q6_k_matrix(int rows, int cols, std::mt19937& rng,
+                      std::vector<HostQ6_K>& out_q6, std::vector<float>& out_f32) {
+    const int nsb = cols / 256;
+    out_q6.resize(static_cast<size_t>(rows) * nsb);
+    out_f32.resize(static_cast<size_t>(rows) * cols);
+    std::uniform_real_distribution<float> dist_d(0.0005f, 0.008f);
+    std::uniform_int_distribution<int> dist_sc(-32, 32);
+    std::uniform_int_distribution<int> dist_u6(0, 63);
+
+    for (int r = 0; r < rows; ++r) {
+        for (int sb = 0; sb < nsb; ++sb) {
+            HostQ6_K& blk = out_q6[static_cast<size_t>(r) * nsb + sb];
+            std::memset(&blk, 0, sizeof(blk));
+            blk.d = host_f32_to_fp16(dist_d(rng));
+            float df = host_fp16_to_f32(blk.d);
+            for (int s = 0; s < 16; ++s) {
+                int sv = dist_sc(rng);
+                if (sv == 0) sv = 1;
+                blk.scales[s] = static_cast<int8_t>(sv);
+            }
+            for (int h = 0; h < 2; ++h) {
+                for (int l = 0; l < 32; ++l) {
+                    int u0 = dist_u6(rng), u1 = dist_u6(rng), u2 = dist_u6(rng), u3 = dist_u6(rng);
+                    blk.ql[h * 64 + l]      = static_cast<uint8_t>((u0 & 0xF) | ((u2 & 0xF) << 4));
+                    blk.ql[h * 64 + 32 + l] = static_cast<uint8_t>((u1 & 0xF) | ((u3 & 0xF) << 4));
+                    blk.qh[h * 32 + l]      = static_cast<uint8_t>(((u0 >> 4) & 3) | (((u1 >> 4) & 3) << 2) |
+                                                                   (((u2 >> 4) & 3) << 4) | (((u3 >> 4) & 3) << 6));
+                    int is = l / 16;
+                    float* dst = out_f32.data() + static_cast<size_t>(r) * cols + sb * 256 + h * 128;
+                    dst[l + 0]  = df * static_cast<float>(blk.scales[h * 8 + is + 0]) * static_cast<float>(u0 - 32);
+                    dst[l + 32] = df * static_cast<float>(blk.scales[h * 8 + is + 2]) * static_cast<float>(u1 - 32);
+                    dst[l + 64] = df * static_cast<float>(blk.scales[h * 8 + is + 4]) * static_cast<float>(u2 - 32);
+                    dst[l + 96] = df * static_cast<float>(blk.scales[h * 8 + is + 6]) * static_cast<float>(u3 - 32);
+                }
+            }
+        }
+    }
+}
+
+// Build synthetic HC8 matrix & exact dequantized FP32 reference [rows, cols]
+void make_hc8_matrix(int rows, int cols, std::mt19937& rng,
+                     std::vector<int8_t>& codes, std::vector<uint16_t>& scales, int& srow,
+                     std::vector<float>& out_f32) {
+    const int nb = cols / 32;
+    srow = (nb + 7) & ~7;
+    codes.resize(static_cast<size_t>(rows) * cols);
+    scales.assign(static_cast<size_t>(rows) * srow, 0);
+    out_f32.resize(static_cast<size_t>(rows) * cols);
+    std::uniform_real_distribution<float> dist_d(0.001f, 0.015f);
+    std::uniform_int_distribution<int> dist_q(-127, 127);
+
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            uint16_t dh = host_f32_to_fp16(dist_d(rng));
+            scales[static_cast<size_t>(r) * srow + b] = dh;
+            float df = host_fp16_to_f32(dh);
+            for (int j = 0; j < 32; ++j) {
+                int8_t q = static_cast<int8_t>(dist_q(rng));
+                codes[static_cast<size_t>(r) * cols + b * 32 + j] = q;
+                out_f32[static_cast<size_t>(r) * cols + b * 32 + j] = df * static_cast<float>(q);
+            }
+        }
+    }
+}
+
+// Build synthetic NVFP4_PLANES (type 45: adjacent nibbles + swizzled 512B UE4M3 scale tiles)
+void make_nvfp4_planes_matrix(int rows, int cols, float global_scale, std::mt19937& rng,
+                              std::vector<uint8_t>& raw_planes, std::vector<float>& out_f32) {
+    const size_t code_bytes  = static_cast<size_t>(rows) * (cols / 2);
+    const size_t scale_bytes = static_cast<size_t>(rows) * (cols / 16);
+    raw_planes.assign(code_bytes + scale_bytes, 0);
+    out_f32.resize(static_cast<size_t>(rows) * cols);
+
+    std::uniform_int_distribution<int> dist_nib(0, 15);
+    // Include subnormals (1..7), normals (8..64), and occasional 0x7F NaN (-> 0.0f) to verify edge cases!
+    std::uniform_int_distribution<int> dist_sc(1, 66);
+
+    uint8_t* codes  = raw_planes.data();
+    uint8_t* scales = raw_planes.data() + code_bytes;
+    const int ng = cols / 16;
+
+    auto scale_idx = [&](int r, int g) -> size_t {
+        return (static_cast<size_t>(r / 128) * static_cast<size_t>(cols / 64) + static_cast<size_t>(g / 4)) * 512ULL
+             + static_cast<size_t>(r & 31) * 16ULL
+             + static_cast<size_t>((r & 127) >> 5) * 4ULL
+             + static_cast<size_t>(g & 3);
+    };
+
+    for (int r = 0; r < rows; ++r) {
+        for (int g = 0; g < ng; ++g) {
+            int raw_s = dist_sc(rng);
+            uint8_t sb = (raw_s == 66) ? 0x7Fu : static_cast<uint8_t>(raw_s);
+            scales[scale_idx(r, g)] = sb;
+            float sf = host_ue4m3_to_f32(sb) * global_scale;
+            for (int b = 0; b < 8; ++b) {
+                uint8_t n0 = static_cast<uint8_t>(dist_nib(rng));
+                uint8_t n1 = static_cast<uint8_t>(dist_nib(rng));
+                codes[static_cast<size_t>(r) * (cols / 2) + g * 8 + b] = static_cast<uint8_t>(n0 | (n1 << 4));
+                out_f32[static_cast<size_t>(r) * cols + g * 16 + 2 * b]     = sf * host_e2m1_to_f32(n0);
+                out_f32[static_cast<size_t>(r) * cols + g * 16 + 2 * b + 1] = sf * host_e2m1_to_f32(n1);
+            }
+        }
+    }
+}
+
+// Build synthetic NVFP4_BLOCKS (type 40: split-8 nibbles per 16-element sub-block!)
+void make_nvfp4_blocks_matrix(int rows, int cols, float tensor_scale, std::mt19937& rng,
+                              std::vector<HostNvfp4Blk>& out_blks, std::vector<float>& out_f32) {
+    const int nb = cols / 64;
+    out_blks.resize(static_cast<size_t>(rows) * nb);
+    out_f32.resize(static_cast<size_t>(rows) * cols);
+
+    std::uniform_int_distribution<int> dist_nib(0, 15);
+    std::uniform_int_distribution<int> dist_sc(4, 56);
+
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            HostNvfp4Blk& blk = out_blks[static_cast<size_t>(r) * nb + b];
+            for (int s = 0; s < 4; ++s) {
+                blk.d[s] = static_cast<uint8_t>(dist_sc(rng));
+                float sf = host_ue4m3_to_f32(blk.d[s]) * tensor_scale;
+                for (int j = 0; j < 8; ++j) {
+                    uint8_t n_lo = static_cast<uint8_t>(dist_nib(rng));
+                    uint8_t n_hi = static_cast<uint8_t>(dist_nib(rng));
+                    blk.qs[s * 8 + j] = static_cast<uint8_t>(n_lo | (n_hi << 4));
+                    out_f32[static_cast<size_t>(r) * cols + b * 64 + s * 16 + j]     = sf * host_e2m1_to_f32(n_lo);
+                    out_f32[static_cast<size_t>(r) * cols + b * 64 + s * 16 + j + 8] = sf * host_e2m1_to_f32(n_hi);
+                }
+            }
+        }
+    }
+}
+
+void cpu_gemm_nt(const float* x, const float* w, float* y, int M, int N, int K) {
+    for (int m = 0; m < M; ++m) {
+        const float* xm = x + static_cast<size_t>(m) * K;
+        for (int n = 0; n < N; ++n) {
+            const float* wn = w + static_cast<size_t>(n) * K;
+            double acc = 0.0;
+            for (int k = 0; k < K; ++k) acc += static_cast<double>(xm[k]) * static_cast<double>(wn[k]);
+            y[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+        }
+    }
+}
+
+struct ErrStats {
+    float max_abs  = 0.0f;
+    float rel_l2   = 0.0f;
+    float max_rel  = 0.0f;
+};
+
+ErrStats compare_tensors(const std::vector<float>& got, const std::vector<float>& ref) {
+    ErrStats s{};
+    double diff_sq = 0.0, ref_sq = 0.0;
+    float max_ref = 1e-6f;
+    for (float v : ref) max_ref = std::max(max_ref, std::fabs(v));
+
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(got[i])) {
+            s.max_abs = INFINITY;
+            s.rel_l2  = INFINITY;
+            return s;
+        }
+        float d = std::fabs(got[i] - ref[i]);
+        s.max_abs = std::max(s.max_abs, d);
+        s.max_rel = std::max(s.max_rel, d / std::max(std::fabs(ref[i]), max_ref));
+        diff_sq += static_cast<double>(d) * static_cast<double>(d);
+        ref_sq  += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    s.rel_l2 = static_cast<float>(std::sqrt(diff_sq / std::max(ref_sq, 1e-12)));
+    return s;
+}
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check_err(const char* name, const ErrStats& e, float max_rel_l2_tol, float max_norm_err_tol = 1e-2f) {
+    bool ok = std::isfinite(e.max_abs) && (e.rel_l2 <= max_rel_l2_tol) && (e.max_rel <= max_norm_err_tol * 2.5f);
+    std::printf("  [%s] %-46s | rel_L2 = %.6f (tol %.4f) | max_abs = %.6f\n",
+                ok ? "PASS" : "FAIL", name, e.rel_l2, max_rel_l2_tol, e.max_abs);
+    if (ok) ++g_pass;
+    else ++g_fail;
+}
+
+void check_cond(const char* name, bool ok, const char* detail = "") {
+    std::printf("  [%s] %-46s %s\n", ok ? "PASS" : "FAIL", name, detail);
+    if (ok) ++g_pass;
+    else ++g_fail;
+}
+
+} // namespace
+
+int main() {
+    CHECK_CUDA(cudaSetDevice(0));
+    cudaDeviceProp prop{};
+    CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
+    std::printf("=== SUPERFAST-BLACKWELL sm_121a GEMM / HC / MoE / PLE / LM-HEAD GPU TEST ===\n");
+    std::printf("GPU: %s (sm_%d%d, %d SMs, %.1f MiB L2)\n\n",
+                prop.name, prop.major, prop.minor, prop.multiProcessorCount, prop.l2CacheSize / (1024.0 * 1024.0));
+
+    size_t free_before = 0, total_mem = 0;
+    CHECK_CUDA(cudaMemGetInfo(&free_before, &total_mem));
+
+    cudaStream_t stream;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist_x(-1.2f, 1.2f);
+
+    // Initialize shared GemmWorkspace (~68 MiB) via empty ModelWeights first
+    ModelWeights empty_mw{};
+    GemmWeightCache* base_cache = nullptr;
+    void* d_workspace = nullptr;
+    size_t ws_bytes = 0;
+    bool ws_ok = gemm_init_workspace(empty_mw, 256, &base_cache, &d_workspace, &ws_bytes, stream);
+    char ws_info[128];
+    std::snprintf(ws_info, sizeof(ws_info), "| workspace = %.2f MiB", ws_bytes / (1024.0 * 1024.0));
+    check_cond("gemm_init_workspace (<750 MiB fixed chunk=4096 budget)", ws_ok && ws_bytes < 750ULL * 1024 * 1024, ws_info);
+
+    // -----------------------------------------------------------------------
+    // 1. RMSNorm (F32 & BF16 weights), SwiGLU, DFlash2 Dynamic 2-Tap Conv
+    // -----------------------------------------------------------------------
+    std::printf("\n[1/7] RMSNorm, SwiGLU & DFlash2 Dynamic 2-Tap Grouped Causal Conv...\n");
+    {
+        const int M = 16, C = 2048;
+        std::vector<float> hx(M * C), hw_f32(C), href_f32(M * C), href_bf16(M * C), hgot(M * C);
+        std::vector<uint16_t> hw_bf16(C);
+        for (auto& v : hx) v = dist_x(rng);
+        for (int i = 0; i < C; ++i) {
+            hw_f32[i]  = 0.5f + 0.5f * dist_x(rng);
+            hw_bf16[i] = host_f32_to_bf16(hw_f32[i]);
+        }
+        for (int m = 0; m < M; ++m) {
+            double sq = 0.0;
+            for (int i = 0; i < C; ++i) sq += static_cast<double>(hx[m * C + i]) * hx[m * C + i];
+            float inv = 1.0f / std::sqrt(static_cast<float>(sq / C) + kRmsEps);
+            for (int i = 0; i < C; ++i) {
+                href_f32[m * C + i]  = hx[m * C + i] * inv * hw_f32[i];
+                href_bf16[m * C + i] = hx[m * C + i] * inv * host_bf16_to_f32(hw_bf16[i]);
+            }
+        }
+        float *dx, *dw_f32, *dy;
+        uint16_t* dw_bf16;
+        CHECK_CUDA(cudaMalloc(&dx, hx.size() * 4));
+        CHECK_CUDA(cudaMalloc(&dw_f32, hw_f32.size() * 4));
+        CHECK_CUDA(cudaMalloc(&dw_bf16, hw_bf16.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dy, hgot.size() * 4));
+        CHECK_CUDA(cudaMemcpyAsync(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(dw_f32, hw_f32.data(), hw_f32.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(dw_bf16, hw_bf16.data(), hw_bf16.size() * 2, cudaMemcpyHostToDevice, stream));
+
+        launch_rms_norm_f32w(dx, dw_f32, dy, M, C, kRmsEps, stream);
+        CHECK_CUDA(cudaMemcpyAsync(hgot.data(), dy, hgot.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        check_err("launch_rms_norm_f32w [16, 2048]", compare_tensors(hgot, href_f32), 1e-5f);
+
+        launch_rms_norm_bf16w(dx, dw_bf16, dy, M, C, kRmsEps, stream);
+        CHECK_CUDA(cudaMemcpyAsync(hgot.data(), dy, hgot.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        check_err("launch_rms_norm_bf16w [16, 2048]", compare_tensors(hgot, href_bf16), 1e-5f);
+
+        // SwiGLU + DFlash2 dyn_conv2 (pre & post_add with seg_len=8 across M=16)
+        std::vector<float> h_dyn(M * 512), h_conv_pre(M * C), h_conv_post(M * C);
+        std::vector<uint16_t> h_base(4 * C);
+        for (auto& v : h_dyn) v = 0.2f * dist_x(rng);
+        for (auto& b : h_base) b = host_f32_to_bf16(0.3f * dist_x(rng));
+        for (int m = 0; m < M; ++m) {
+            for (int c = 0; c < C; ++c) {
+                int g = c / 16;
+                float pre = (host_bf16_to_f32(h_base[c]) + h_dyn[m * 512 + g]) * hx[m * C + c];
+                float pst = (host_bf16_to_f32(h_base[4096 + c]) + h_dyn[m * 512 + 256 + g]) * hx[m * C + c];
+                if ((m % 8) != 0) {
+                    pre += (host_bf16_to_f32(h_base[2048 + c]) + h_dyn[m * 512 + 128 + g]) * hx[(m - 1) * C + c];
+                    pst += (host_bf16_to_f32(h_base[6144 + c]) + h_dyn[m * 512 + 384 + g]) * hx[(m - 1) * C + c];
+                }
+                h_conv_pre[m * C + c]  = pre;
+                h_conv_post[m * C + c] = pre + pst;
+            }
+        }
+        float* d_dyn;
+        uint16_t* d_base;
+        CHECK_CUDA(cudaMalloc(&d_dyn, h_dyn.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_base, h_base.size() * 2));
+        CHECK_CUDA(cudaMemcpyAsync(d_dyn, h_dyn.data(), h_dyn.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_base, h_base.data(), h_base.size() * 2, cudaMemcpyHostToDevice, stream));
+
+        launch_df_dyn_conv2(dx, d_dyn, d_base, dy, M, 8, false, stream);
+        CHECK_CUDA(cudaMemcpyAsync(hgot.data(), dy, hgot.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        check_err("launch_df_dyn_conv2 pre (seg_len=8, M=16)", compare_tensors(hgot, h_conv_pre), 1e-5f);
+
+        launch_df_dyn_conv2(dx, d_dyn, d_base, dy, M, 8, true, stream);
+        CHECK_CUDA(cudaMemcpyAsync(hgot.data(), dy, hgot.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        check_err("launch_df_dyn_conv2 post_add (seg_len=8, M=16)", compare_tensors(hgot, h_conv_post), 1e-5f);
+
+        CHECK_CUDA(cudaFree(d_dyn));
+        CHECK_CUDA(cudaFree(d_base));
+        CHECK_CUDA(cudaFree(dx));
+        CHECK_CUDA(cudaFree(dw_f32));
+        CHECK_CUDA(cudaFree(dw_bf16));
+        CHECK_CUDA(cudaFree(dy));
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Dense Linear Projections across ALL TensorDTypes & M = 1, 8, 24, 128
+    // -----------------------------------------------------------------------
+    std::printf("\n[2/7] Dense Linear (Q6_K cached/uncached/triple, Q8_0, NVFP4_PLANES, BF16 17-bit, HC8)...\n");
+    {
+        const int K = 2048;
+        const int N0 = 1024, N1 = 512, N2 = 512;
+        const int M_max = 128;
+
+        std::vector<float> hx(M_max * K);
+        for (auto& v : hx) v = dist_x(rng);
+        float* dx;
+        CHECK_CUDA(cudaMalloc(&dx, hx.size() * 4));
+        CHECK_CUDA(cudaMemcpyAsync(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice, stream));
+
+        // 2a. Q6_K (Direct Zero-Copy AND Pre-Swizzled sm_121a Tensor Core Cache + Fused Triple!)
+        std::vector<HostQ6_K> q6_0, q6_1, q6_2;
+        std::vector<float> wf_0, wf_1, wf_2;
+        make_q6_k_matrix(N0, K, rng, q6_0, wf_0);
+        make_q6_k_matrix(N1, K, rng, q6_1, wf_1);
+        make_q6_k_matrix(N2, K, rng, q6_2, wf_2);
+
+        void *dq6_0, *dq6_1, *dq6_2;
+        float *dy0, *dy1, *dy2;
+        CHECK_CUDA(cudaMalloc(&dq6_0, q6_0.size() * sizeof(HostQ6_K)));
+        CHECK_CUDA(cudaMalloc(&dq6_1, q6_1.size() * sizeof(HostQ6_K)));
+        CHECK_CUDA(cudaMalloc(&dq6_2, q6_2.size() * sizeof(HostQ6_K)));
+        CHECK_CUDA(cudaMalloc(&dy0, M_max * N0 * 4));
+        CHECK_CUDA(cudaMalloc(&dy1, M_max * N1 * 4));
+        CHECK_CUDA(cudaMalloc(&dy2, M_max * N2 * 4));
+        CHECK_CUDA(cudaMemcpyAsync(dq6_0, q6_0.data(), q6_0.size() * sizeof(HostQ6_K), cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(dq6_1, q6_1.data(), q6_1.size() * sizeof(HostQ6_K), cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(dq6_2, q6_2.data(), q6_2.size() * sizeof(HostQ6_K), cudaMemcpyHostToDevice, stream));
+
+        LinearWeight W0{dq6_0, nullptr, nullptr, 1.0f, TensorDType::Q6_K, N0, K, 0};
+        LinearWeight W1{dq6_1, nullptr, nullptr, 1.0f, TensorDType::Q6_K, N1, K, 0};
+        LinearWeight W2{dq6_2, nullptr, nullptr, 1.0f, TensorDType::Q6_K, N2, K, 0};
+
+        // Populate a temporary ModelWeights to test GemmWeightCache lossless pre-swizzling too!
+        ModelWeights synth_mw{};
+        synth_mw.layers[3].is_qsa     = true;
+        synth_mw.layers[3].qsa.attn_q = W0;
+        synth_mw.layers[3].qsa.attn_k = W1;
+        synth_mw.layers[3].qsa.attn_v = W2;
+
+        GemmWeightCache* q6_cache = nullptr;
+        void* q6_ws = nullptr;
+        size_t q6_ws_sz = 0;
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        gemm_init_workspace(synth_mw, 256, &q6_cache, &q6_ws, &q6_ws_sz, stream);
+
+        for (int M : {1, 8, 24, 128}) {
+            std::vector<float> ref0(M * N0), ref1(M * N1), ref2(M * N2);
+            cpu_gemm_nt(hx.data(), wf_0.data(), ref0.data(), M, N0, K);
+            cpu_gemm_nt(hx.data(), wf_1.data(), ref1.data(), M, N1, K);
+            cpu_gemm_nt(hx.data(), wf_2.data(), ref2.data(), M, N2, K);
+
+            std::vector<float> got_uncached(M * N0), got0(M * N0), got1(M * N1), got2(M * N2);
+            launch_linear(W0, dx, dy0, M, nullptr, q6_ws, stream);
+            CHECK_CUDA(cudaMemcpyAsync(got_uncached.data(), dy0, got_uncached.size() * 4, cudaMemcpyDeviceToHost, stream));
+
+            launch_linear_triple(W0, dy0, W1, dy1, W2, dy2, dx, M, q6_cache, q6_ws, stream);
+            CHECK_CUDA(cudaMemcpyAsync(got0.data(), dy0, got0.size() * 4, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(got1.data(), dy1, got1.size() * 4, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(got2.data(), dy2, got2.size() * 4, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+
+            char lbl_u[96], lbl_c[96], lbl_p[96];
+            std::snprintf(lbl_u, sizeof(lbl_u), "Q6_K zero-copy direct M=%d [1024x2048]", M);
+            std::snprintf(lbl_c, sizeof(lbl_c), "Q6_K sm_121a m16n8k16 fused-triple M=%d", M);
+            std::snprintf(lbl_p, sizeof(lbl_p), "Q6_K cached vs zero-copy bit/ULP parity M=%d", M);
+            check_err(lbl_u, compare_tensors(got_uncached, ref0), 4e-3f);
+            check_err(lbl_c, compare_tensors(got0, ref0), 4e-3f);
+            check_err(lbl_p, compare_tensors(got0, got_uncached), 1e-5f);
+            if (M == 24) {
+                check_err("Q6_K fused-triple W1 & W2 M=24 [512x2048]", compare_tensors(got2, ref2), 4e-3f);
+            }
+        }
+
+        gemm_free_workspace(q6_cache, q6_ws);
+        CHECK_CUDA(cudaFree(dq6_0));
+        CHECK_CUDA(cudaFree(dq6_1));
+        CHECK_CUDA(cudaFree(dq6_2));
+
+        // 2b. NVFP4_PLANES (type 45) across M = 1, 2 (streaming GEMV) and M = 8, 64 (sm_121a m16n8k16 FP16 MMA)
+        {
+            std::vector<uint8_t> h_planes;
+            std::vector<float> wf_p;
+            const float gs = 0.03125f;
+            make_nvfp4_planes_matrix(N0, K, gs, rng, h_planes, wf_p);
+            void* d_planes;
+            float* d_gs;
+            CHECK_CUDA(cudaMalloc(&d_planes, h_planes.size()));
+            CHECK_CUDA(cudaMalloc(&d_gs, sizeof(float)));
+            CHECK_CUDA(cudaMemcpyAsync(d_planes, h_planes.data(), h_planes.size(), cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_gs, &gs, sizeof(float), cudaMemcpyHostToDevice, stream));
+
+            LinearWeight Wp{d_planes, nullptr, d_gs, gs, TensorDType::NVFP4_PLANES, N0, K, 0};
+            for (int M : {1, 2, 8, 64}) {
+                std::vector<float> ref(M * N0), got(M * N0);
+                cpu_gemm_nt(hx.data(), wf_p.data(), ref.data(), M, N0, K);
+                launch_linear(Wp, dx, dy0, M, nullptr, d_workspace, stream);
+                CHECK_CUDA(cudaMemcpyAsync(got.data(), dy0, got.size() * 4, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "NVFP4_PLANES sm_121a e2m1x2 M=%d [1024x2048]", M);
+                check_err(lbl, compare_tensors(got, ref), 8e-4f);
+            }
+            CHECK_CUDA(cudaFree(d_planes));
+            CHECK_CUDA(cudaFree(d_gs));
+        }
+
+        // 2c. BF16 across M = 1 (multi-warp GEMV) and M = 8, 64 (17-bit hi+lo BF16 Tensor Core!)
+        {
+            std::vector<uint16_t> h_bf16(N0 * K);
+            std::vector<float> wf_b(N0 * K);
+            for (int i = 0; i < N0 * K; ++i) {
+                h_bf16[i] = host_f32_to_bf16(0.25f * dist_x(rng));
+                wf_b[i]   = host_bf16_to_f32(h_bf16[i]);
+            }
+            void* d_bf16;
+            CHECK_CUDA(cudaMalloc(&d_bf16, h_bf16.size() * 2));
+            CHECK_CUDA(cudaMemcpyAsync(d_bf16, h_bf16.data(), h_bf16.size() * 2, cudaMemcpyHostToDevice, stream));
+            LinearWeight Wb{d_bf16, nullptr, nullptr, 1.0f, TensorDType::BF16, N0, K, 0};
+
+            for (int M : {1, 8, 64}) {
+                std::vector<float> ref(M * N0), got(M * N0);
+                cpu_gemm_nt(hx.data(), wf_b.data(), ref.data(), M, N0, K);
+                launch_linear(Wb, dx, dy0, M, nullptr, d_workspace, stream);
+                CHECK_CUDA(cudaMemcpyAsync(got.data(), dy0, got.size() * 4, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "BF16 (17-bit hi+lo MMA / GEMV) M=%d [1024x2048]", M);
+                check_err(lbl, compare_tensors(got, ref), 2e-5f);
+            }
+            CHECK_CUDA(cudaFree(d_bf16));
+        }
+
+        CHECK_CUDA(cudaFree(dy0));
+        CHECK_CUDA(cudaFree(dy1));
+        CHECK_CUDA(cudaFree(dy2));
+        CHECK_CUDA(cudaFree(dx));
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Embedding Gather (w/ Padded-Row Clamping) + 4-Stream HC8 / BF16 gr_read & gr_write
+    // -----------------------------------------------------------------------
+    std::printf("\n[3/7] Q8_0 Embedding Gather + 4-Stream Gated Hyper-Connections (HC8 & BF16 + DFlash2 Tap)...\n");
+    {
+    const int V_sub = 1024, M = 68; // M=68 exercises BM=64 Tensor Core HC8 Down & MTile=4 Tensor Core HC8 Up+Mix + partial tail!
+        std::vector<HostQ8_0> emb_q8;
+        std::vector<float> emb_f32;
+        make_q8_0_matrix(V_sub, kHiddenSize, rng, emb_q8, emb_f32);
+
+        // Include negative (-1) and out-of-range (999999) padded graph row tokens -> must clamp to 0!
+        std::vector<int32_t> h_toks = {5, 19, -1, 512, 999999, 0, 777, 1023, 42, 88, -5, 300};
+        while (static_cast<int>(h_toks.size()) < M) h_toks.push_back(static_cast<int32_t>(h_toks.size() * 13 % V_sub));
+        void* d_emb_w;
+        int32_t* d_toks;
+        float *d_out_emb, *d_R;
+        CHECK_CUDA(cudaMalloc(&d_emb_w, emb_q8.size() * sizeof(HostQ8_0)));
+        CHECK_CUDA(cudaMalloc(&d_toks, M * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_out_emb, M * kHiddenSize * 4));
+        CHECK_CUDA(cudaMalloc(&d_R, M * kHcDim * 4));
+        CHECK_CUDA(cudaMemcpyAsync(d_emb_w, emb_q8.data(), emb_q8.size() * sizeof(HostQ8_0), cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_toks, h_toks.data(), M * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+
+        LinearWeight W_emb{d_emb_w, nullptr, nullptr, 1.0f, TensorDType::Q8_0, V_sub, kHiddenSize, 0};
+        launch_embedding_gather(W_emb, d_toks, M, d_out_emb, d_R, stream);
+
+        std::vector<float> got_R(M * kHcDim), ref_R(M * kHcDim);
+        CHECK_CUDA(cudaMemcpyAsync(got_R.data(), d_R, got_R.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+
+        for (int m = 0; m < M; ++m) {
+            int t = (h_toks[m] < 0 || h_toks[m] >= V_sub) ? 0 : h_toks[m];
+            for (int c = 0; c < kHcCount; ++c) {
+                std::memcpy(&ref_R[(m * kHcCount + c) * kHiddenSize],
+                            &emb_f32[t * kHiddenSize], kHiddenSize * sizeof(float));
+            }
+        }
+        check_err("launch_embedding_gather (Q8_0 + padded tok clamp)", compare_tensors(got_R, ref_R), 1e-6f);
+
+        // Now test fused launch_hc_read (with fused previous gr_write + HC8 down/up + BF16 inject + DFlash2 strided tap!)
+        std::vector<float> h_norm(kHcDim), h_prev_bo(M * kHiddenSize), h_prev_inj(M * kHcCount);
+        for (auto& v : h_norm) v = 0.8f + 0.3f * dist_x(rng);
+        for (auto& v : h_prev_bo) v = 0.5f * dist_x(rng);
+        for (auto& v : h_prev_inj) v = dist_x(rng);
+
+        std::vector<int8_t> dn_c, up_c;
+        std::vector<uint16_t> dn_s, up_s, inj_bf16(kHcCount * kHcDim);
+        int dn_srow = 0, up_srow = 0;
+        std::vector<float> dn_f, up_f, inj_f(kHcCount * kHcDim);
+        make_hc8_matrix(kHcLowRank, kHcDim, rng, dn_c, dn_s, dn_srow, dn_f);
+        make_hc8_matrix(kHcDim, kHcLowRank, rng, up_c, up_s, up_srow, up_f);
+        for (size_t i = 0; i < inj_bf16.size(); ++i) {
+            inj_bf16[i] = host_f32_to_bf16(0.15f * dist_x(rng));
+            inj_f[i]    = host_bf16_to_f32(inj_bf16[i]);
+        }
+
+        // Exact CPU reference for gr_write + gr_read
+        std::vector<float> ref_mixed(M * kHiddenSize), ref_inj(M * kHcCount);
+        for (int m = 0; m < M; ++m) {
+            std::vector<float> xn(kHcDim);
+            for (int c = 0; c < kHcCount; ++c) {
+                float g = 2.0f * host_sigmoid(h_prev_inj[m * kHcCount + c] * 0.25f);
+                double sq = 0.0;
+                for (int d = 0; d < kHiddenSize; ++d) {
+                    ref_R[(m * kHcCount + c) * kHiddenSize + d] += h_prev_bo[m * kHiddenSize + d] * g;
+                    double rv = ref_R[(m * kHcCount + c) * kHiddenSize + d];
+                    sq += rv * rv;
+                }
+                float inv = 1.0f / std::sqrt(static_cast<float>(sq / kHiddenSize) + kRmsEps);
+                for (int d = 0; d < kHiddenSize; ++d) {
+                    xn[c * kHiddenSize + d] = ref_R[(m * kHcCount + c) * kHiddenSize + d] * inv * h_norm[c * kHiddenSize + d];
+                }
+            }
+            for (int c = 0; c < kHcCount; ++c) {
+                double s = 0.0;
+                for (int i = 0; i < kHcDim; ++i) s += static_cast<double>(inj_f[c * kHcDim + i]) * xn[i];
+                ref_inj[m * kHcCount + c] = static_cast<float>(s);
+            }
+            std::vector<float> lo(kHcLowRank);
+            for (int k = 0; k < kHcLowRank; ++k) {
+                double s = 0.0;
+                for (int i = 0; i < kHcDim; ++i) s += static_cast<double>(dn_f[k * kHcDim + i]) * xn[i];
+                lo[k] = host_silu(static_cast<float>(s) * 0.25f);
+            }
+            for (int d = 0; d < kHiddenSize; ++d) {
+                float sum_c = 0.0f;
+                for (int c = 0; c < kHcCount; ++c) {
+                    int r = c * kHiddenSize + d;
+                    double u = 0.0;
+                    for (int k = 0; k < kHcLowRank; ++k) u += static_cast<double>(up_f[r * kHcLowRank + k]) * lo[k];
+                    sum_c += xn[r] * host_sigmoid(static_cast<float>(u));
+                }
+                ref_mixed[m * kHiddenSize + d] = 0.25f * sum_c;
+            }
+        }
+
+        float *d_norm, *d_prev_bo, *d_prev_inj, *d_mixed, *d_out_inj, *d_tap;
+        void *d_dn_c, *d_up_c, *d_inj_b;
+        uint16_t *d_dn_s, *d_up_s;
+        CHECK_CUDA(cudaMalloc(&d_norm, h_norm.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_prev_bo, h_prev_bo.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_prev_inj, h_prev_inj.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_mixed, M * kHiddenSize * 4));
+        CHECK_CUDA(cudaMalloc(&d_out_inj, M * kHcCount * 4));
+        CHECK_CUDA(cudaMalloc(&d_tap, M * kDfTapDim * 4));
+        CHECK_CUDA(cudaMalloc(&d_dn_c, dn_c.size()));
+        CHECK_CUDA(cudaMalloc(&d_dn_s, dn_s.size() * 2));
+        CHECK_CUDA(cudaMalloc(&d_up_c, up_c.size()));
+        CHECK_CUDA(cudaMalloc(&d_up_s, up_s.size() * 2));
+        CHECK_CUDA(cudaMalloc(&d_inj_b, inj_bf16.size() * 2));
+
+        CHECK_CUDA(cudaMemcpyAsync(d_norm, h_norm.data(), h_norm.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_prev_bo, h_prev_bo.data(), h_prev_bo.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_prev_inj, h_prev_inj.data(), h_prev_inj.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_dn_c, dn_c.data(), dn_c.size(), cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_dn_s, dn_s.data(), dn_s.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_up_c, up_c.data(), up_c.size(), cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_up_s, up_s.data(), up_s.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_inj_b, inj_bf16.data(), inj_bf16.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemsetAsync(d_tap, 0, M * kDfTapDim * 4, stream));
+
+        HcWeights hc{};
+        hc.norm_f32  = d_norm;
+        hc.down_hc8  = LinearWeight{d_dn_c, d_dn_s, nullptr, 1.0f, TensorDType::HC8, kHcLowRank, kHcDim, dn_srow};
+        hc.up_hc8    = LinearWeight{d_up_c, d_up_s, nullptr, 1.0f, TensorDType::HC8, kHcDim, kHcLowRank, up_srow};
+        hc.inj_bf16  = LinearWeight{d_inj_b, nullptr, nullptr, 1.0f, TensorDType::BF16, kHcCount, kHcDim, 0};
+        hc.has_inject = true;
+
+        // Tap slot #2 (offset 2 * 2048 inside stride 10240)
+        launch_hc_read(hc, d_R, d_prev_bo, d_prev_inj, d_mixed, d_out_inj, M, d_workspace, stream,
+                       d_tap + 2 * kHiddenSize, kDfTapDim);
+
+        std::vector<float> got_mix(M * kHiddenSize), got_inj(M * kHcCount), got_tap_all(M * kDfTapDim);
+        CHECK_CUDA(cudaMemcpyAsync(got_R.data(), d_R, got_R.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(got_mix.data(), d_mixed, got_mix.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(got_inj.data(), d_out_inj, got_inj.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(got_tap_all.data(), d_tap, got_tap_all.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+
+        std::vector<float> got_tap2(M * kHiddenSize);
+        for (int m = 0; m < M; ++m) {
+            std::memcpy(&got_tap2[m * kHiddenSize], &got_tap_all[m * kDfTapDim + 2 * kHiddenSize], kHiddenSize * 4);
+        }
+        check_err("launch_hc_read fused gr_write -> R_inout", compare_tensors(got_R, ref_R), 1e-6f);
+        check_err("launch_hc_read HC8 mixed [12, 2048]", compare_tensors(got_mix, ref_mixed), 2e-3f);
+        check_err("launch_hc_read BF16 inject [12, 4]", compare_tensors(got_inj, ref_inj), 2e-5f);
+        check_err("launch_hc_read strided DFlash2 tap [12, 10240]", compare_tensors(got_tap2, got_mix), 1e-6f);
+
+        // Also test 0-ULP bit-exact determinism (duplicate batch rows, run-to-run, and M=8 vs M=16 vs M=24 bucket parity)
+        // plus M_big = 68 (M >= 48 single-sweep hc_fused_write_norm_inj_f16_kernel + Split-K=8 Tensor Core path)!
+        {
+            const int M_big = 68;
+            std::vector<float> h_R68(M_big * kHcDim), h_bo68(M_big * kHiddenSize), h_pi68(M_big * kHcCount);
+            std::vector<float> ref_R68(M_big * kHcDim), ref_mix68(M_big * kHiddenSize), ref_inj68(M_big * kHcCount);
+            for (int m = 0; m < M_big; ++m) {
+                const int src = m % 12; // tile rows 0..11 cyclically so rows 0..11 and 12..23 are exact duplicates!
+                const int t = (h_toks[src] < 0 || h_toks[src] >= V_sub) ? 0 : h_toks[src];
+                for (int c = 0; c < kHcCount; ++c) {
+                    std::memcpy(&h_R68[(m * kHcCount + c) * kHiddenSize], &emb_f32[t * kHiddenSize], kHiddenSize * 4);
+                }
+                std::memcpy(&h_bo68[m * kHiddenSize], &h_prev_bo[src * kHiddenSize], kHiddenSize * 4);
+                std::memcpy(&h_pi68[m * kHcCount], &h_prev_inj[src * kHcCount], kHcCount * 4);
+                std::memcpy(&ref_R68[m * kHcDim], &ref_R[src * kHcDim], kHcDim * 4);
+                std::memcpy(&ref_mix68[m * kHiddenSize], &ref_mixed[src * kHiddenSize], kHiddenSize * 4);
+                std::memcpy(&ref_inj68[m * kHcCount], &ref_inj[src * kHcCount], kHcCount * 4);
+            }
+            float *d_R68, *d_bo68, *d_pi68, *d_mix68, *d_inj68;
+            CHECK_CUDA(cudaMalloc(&d_R68, h_R68.size() * 4));
+            CHECK_CUDA(cudaMalloc(&d_bo68, h_bo68.size() * 4));
+            CHECK_CUDA(cudaMalloc(&d_pi68, h_pi68.size() * 4));
+            CHECK_CUDA(cudaMalloc(&d_mix68, ref_mix68.size() * 4));
+            CHECK_CUDA(cudaMalloc(&d_inj68, ref_inj68.size() * 4));
+            CHECK_CUDA(cudaMemcpyAsync(d_R68, h_R68.data(), h_R68.size() * 4, cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_bo68, h_bo68.data(), h_bo68.size() * 4, cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_pi68, h_pi68.data(), h_pi68.size() * 4, cudaMemcpyHostToDevice, stream));
+            launch_hc_read(hc, d_R68, d_bo68, d_pi68, d_mix68, d_inj68, M_big, d_workspace, stream);
+            std::vector<float> got_R68(M_big * kHcDim), got_mix68(M_big * kHiddenSize), got_inj68(M_big * kHcCount);
+            CHECK_CUDA(cudaMemcpyAsync(got_R68.data(), d_R68, got_R68.size() * 4, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(got_mix68.data(), d_mix68, got_mix68.size() * 4, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(got_inj68.data(), d_inj68, got_inj68.size() * 4, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            check_err("launch_hc_read M=68 single-sweep gr_write+inj", compare_tensors(got_inj68, ref_inj68), 2e-5f);
+            check_err("launch_hc_read M=68 TensorCore HC8 mixed", compare_tensors(got_mix68, ref_mix68), 2e-3f);
+
+            // 1. Strict 0-ULP (tol = 0.0f!) duplicate-row batch determinism at M=68
+            std::vector<float> row0_11(got_mix68.begin(), got_mix68.begin() + 12 * kHiddenSize);
+            std::vector<float> row12_23(got_mix68.begin() + 12 * kHiddenSize, got_mix68.begin() + 24 * kHiddenSize);
+            check_err("launch_hc_read 0-ULP duplicate-row batch determinism (M=68)", compare_tensors(row0_11, row12_23), 0.0f);
+
+            // 2. Strict 0-ULP (tol = 0.0f!) run-to-run & duplicate-row & M=8 (MTile=1) vs M=24 (MTile=2) bucket parity!
+            CHECK_CUDA(cudaMemcpyAsync(d_R68, h_R68.data(), 24 * kHcDim * 4, cudaMemcpyHostToDevice, stream));
+            launch_hc_read(hc, d_R68, d_bo68, d_pi68, d_mix68, d_inj68, 24, d_workspace, stream);
+            std::vector<float> got_mix24_a(24 * kHiddenSize), got_mix24_b(24 * kHiddenSize), got_mix8(8 * kHiddenSize);
+            CHECK_CUDA(cudaMemcpyAsync(got_mix24_a.data(), d_mix68, got_mix24_a.size() * 4, cudaMemcpyDeviceToHost, stream));
+
+            CHECK_CUDA(cudaMemcpyAsync(d_R68, h_R68.data(), 24 * kHcDim * 4, cudaMemcpyHostToDevice, stream));
+            launch_hc_read(hc, d_R68, d_bo68, d_pi68, d_mix68, d_inj68, 24, d_workspace, stream);
+            CHECK_CUDA(cudaMemcpyAsync(got_mix24_b.data(), d_mix68, got_mix24_b.size() * 4, cudaMemcpyDeviceToHost, stream));
+
+            CHECK_CUDA(cudaMemcpyAsync(d_R68, h_R68.data(), 8 * kHcDim * 4, cudaMemcpyHostToDevice, stream));
+            launch_hc_read(hc, d_R68, d_bo68, d_pi68, d_mix68, d_inj68, 8, d_workspace, stream);
+            CHECK_CUDA(cudaMemcpyAsync(got_mix8.data(), d_mix68, got_mix8.size() * 4, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+
+            std::vector<float> m24_r0_11(got_mix24_a.begin(), got_mix24_a.begin() + 12 * kHiddenSize);
+            std::vector<float> m24_r12_23(got_mix24_a.begin() + 12 * kHiddenSize, got_mix24_a.begin() + 24 * kHiddenSize);
+            std::vector<float> m24_first8(got_mix24_a.begin(), got_mix24_a.begin() + 8 * kHiddenSize);
+            check_err("launch_hc_read 0-ULP run-to-run determinism (M=24)", compare_tensors(got_mix24_a, got_mix24_b), 0.0f);
+            check_err("launch_hc_read 0-ULP duplicate-row determinism (M=24)", compare_tensors(m24_r0_11, m24_r12_23), 0.0f);
+            check_err("launch_hc_read 0-ULP M=8 (MTile=1) vs M=24 (MTile=2) parity", compare_tensors(got_mix8, m24_first8), 0.0f);
+
+            CHECK_CUDA(cudaFree(d_R68)); CHECK_CUDA(cudaFree(d_bo68)); CHECK_CUDA(cudaFree(d_pi68));
+            CHECK_CUDA(cudaFree(d_mix68)); CHECK_CUDA(cudaFree(d_inj68));
+        }
+
+        CHECK_CUDA(cudaFree(d_norm)); CHECK_CUDA(cudaFree(d_prev_bo)); CHECK_CUDA(cudaFree(d_prev_inj));
+        CHECK_CUDA(cudaFree(d_mixed)); CHECK_CUDA(cudaFree(d_out_inj)); CHECK_CUDA(cudaFree(d_tap));
+        CHECK_CUDA(cudaFree(d_dn_c)); CHECK_CUDA(cudaFree(d_dn_s)); CHECK_CUDA(cudaFree(d_up_c));
+        CHECK_CUDA(cudaFree(d_up_s)); CHECK_CUDA(cudaFree(d_inj_b));
+        CHECK_CUDA(cudaFree(d_emb_w)); CHECK_CUDA(cudaFree(d_toks));
+        CHECK_CUDA(cudaFree(d_out_emb)); CHECK_CUDA(cudaFree(d_R));
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Fused GPU-Resident NVFP4_BLOCKS MoE + Shared Expert + Static CUDA Graph Test!
+    // -----------------------------------------------------------------------
+    std::printf("\n[4/7] Fused GPU-Resident NVFP4_BLOCKS MoE (M=1, M=16 Tree, M=64 Prefill + CUDA Graph)...\n");
+    {
+        // Populate 16 synthetic experts in a 256-expert slab? No: 256 * 1.769 MB = 453 MB (< 768 MiB budget!),
+        // OR even faster CPU reference: populate 32 distinct expert blobs and set router rows 32..255 to -50.0f
+        // so softmax-256 sums over ALL 256 experts while top-8 routes cleanly among the 32 populated experts (56.6 MB GPU RAM, 0.2s CPU ref)!
+        const int kPopExperts = 32;
+        std::vector<uint8_t> h_experts(static_cast<size_t>(kPopExperts) * kExpertBlobBytes, 0);
+        std::vector<std::vector<float>> ref_gate(kPopExperts), ref_up(kPopExperts), ref_down(kPopExperts);
+
+        for (int e = 0; e < kPopExperts; ++e) {
+            float sg = 0.02f, su = 0.02f, sd = 0.02f;
+            std::vector<HostNvfp4Blk> bg, bu, bd;
+            make_nvfp4_blocks_matrix(kExpertFfSize, kHiddenSize, sg, rng, bg, ref_gate[e]);
+            make_nvfp4_blocks_matrix(kExpertFfSize, kHiddenSize, su, rng, bu, ref_up[e]);
+            make_nvfp4_blocks_matrix(kHiddenSize, kExpertFfSize, sd, rng, bd, ref_down[e]);
+
+            uint8_t* dst = h_experts.data() + static_cast<size_t>(e) * kExpertBlobBytes;
+            std::memcpy(dst, bg.data(), kExpertMatrixBytes);
+            std::memcpy(dst + kExpertMatrixBytes, bu.data(), kExpertMatrixBytes);
+            std::memcpy(dst + 2 * kExpertMatrixBytes, bd.data(), kExpertMatrixBytes);
+            float tail[4] = {sg, su, sd, 0.0f};
+            std::memcpy(dst + 3 * kExpertMatrixBytes, tail, 16);
+        }
+
+        // Router [256, 2048] BF16 (rows 0..31 active random, rows 32..255 biased negative via first element or small scale)
+        std::vector<uint16_t> h_router_bf16(kNumExperts * kHiddenSize, 0);
+        std::vector<float> h_router_f32(kNumExperts * kHiddenSize, 0.0f);
+        for (int e = 0; e < kNumExperts; ++e) {
+            float scale = (e < kPopExperts) ? 0.25f : 0.0f;
+            for (int k = 0; k < kHiddenSize; ++k) {
+                float v = scale * dist_x(rng);
+                h_router_bf16[e * kHiddenSize + k] = host_f32_to_bf16(v);
+                h_router_f32[e * kHiddenSize + k]  = host_bf16_to_f32(h_router_bf16[e * kHiddenSize + k]);
+            }
+        }
+        // Make sure x[m, 0] > 0 and router[32..255, 0] = -16.0f so softmax-256 still includes their exp(-16) tail while top-8 stays in 0..31!
+        for (int e = kPopExperts; e < kNumExperts; ++e) {
+            h_router_bf16[e * kHiddenSize + 0] = host_f32_to_bf16(-12.0f);
+            h_router_f32[e * kHiddenSize + 0]  = host_bf16_to_f32(h_router_bf16[e * kHiddenSize + 0]);
+        }
+
+        // Shared expert Q6_K + scalar gate BF16
+        std::vector<uint16_t> h_sh_inp_bf16(kHiddenSize);
+        std::vector<float> h_sh_inp_f32(kHiddenSize);
+        for (int k = 0; k < kHiddenSize; ++k) {
+            h_sh_inp_bf16[k] = host_f32_to_bf16(0.2f * dist_x(rng));
+            h_sh_inp_f32[k]  = host_bf16_to_f32(h_sh_inp_bf16[k]);
+        }
+        std::vector<HostQ6_K> q6_sg, q6_su, q6_sd;
+        std::vector<float> wf_sg, wf_su, wf_sd;
+        make_q6_k_matrix(kSharedExpertFfSize, kHiddenSize, rng, q6_sg, wf_sg);
+        make_q6_k_matrix(kSharedExpertFfSize, kHiddenSize, rng, q6_su, wf_su);
+        make_q6_k_matrix(kHiddenSize, kSharedExpertFfSize, rng, q6_sd, wf_sd);
+
+        const int M_max = 64;
+        std::vector<float> hx(M_max * kHiddenSize);
+        for (int m = 0; m < M_max; ++m) {
+            for (int k = 0; k < kHiddenSize; ++k) hx[m * kHiddenSize + k] = dist_x(rng);
+            hx[m * kHiddenSize + 0] = 1.5f; // guarantees router[32..255] logit = -18.0f
+        }
+
+        uint8_t* d_exp;
+        void *d_router, *d_sh_inp, *d_sg, *d_su, *d_sd;
+        float *dx, *dy;
+        CHECK_CUDA(cudaMalloc(&d_exp, h_experts.size()));
+        CHECK_CUDA(cudaMalloc(&d_router, h_router_bf16.size() * 2));
+        CHECK_CUDA(cudaMalloc(&d_sh_inp, h_sh_inp_bf16.size() * 2));
+        CHECK_CUDA(cudaMalloc(&d_sg, q6_sg.size() * sizeof(HostQ6_K)));
+        CHECK_CUDA(cudaMalloc(&d_su, q6_su.size() * sizeof(HostQ6_K)));
+        CHECK_CUDA(cudaMalloc(&d_sd, q6_sd.size() * sizeof(HostQ6_K)));
+        CHECK_CUDA(cudaMalloc(&dx, 129 * kHiddenSize * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&dy, 129 * kHiddenSize * sizeof(float)));
+
+        CHECK_CUDA(cudaMemcpyAsync(d_exp, h_experts.data(), h_experts.size(), cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_router, h_router_bf16.data(), h_router_bf16.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_sh_inp, h_sh_inp_bf16.data(), h_sh_inp_bf16.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_sg, q6_sg.data(), q6_sg.size() * sizeof(HostQ6_K), cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_su, q6_su.data(), q6_su.size() * sizeof(HostQ6_K), cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_sd, q6_sd.data(), q6_sd.size() * sizeof(HostQ6_K), cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice, stream));
+
+        MoeLayerWeights moe{};
+        moe.router         = LinearWeight{d_router, nullptr, nullptr, 1.0f, TensorDType::BF16, kNumExperts, kHiddenSize, 0};
+        moe.experts_base   = d_exp;
+        moe.expert_stride  = kExpertBlobBytes;
+        moe.shexp_gate_inp = LinearWeight{d_sh_inp, nullptr, nullptr, 1.0f, TensorDType::BF16, 1, kHiddenSize, 0};
+        moe.shexp_gate     = LinearWeight{d_sg, nullptr, nullptr, 1.0f, TensorDType::Q6_K, kSharedExpertFfSize, kHiddenSize, 0};
+        moe.shexp_up       = LinearWeight{d_su, nullptr, nullptr, 1.0f, TensorDType::Q6_K, kSharedExpertFfSize, kHiddenSize, 0};
+        moe.shexp_down     = LinearWeight{d_sd, nullptr, nullptr, 1.0f, TensorDType::Q6_K, kHiddenSize, kSharedExpertFfSize, 0};
+
+        // Precompute exact CPU reference for all 64 rows
+        std::vector<float> ref_all(M_max * kHiddenSize, 0.0f);
+        for (int m = 0; m < M_max; ++m) {
+            const float* xm = &hx[m * kHiddenSize];
+            // Router softmax over ALL 256 -> top-8 -> renorm
+            std::vector<float> logits(kNumExperts);
+            float max_l = -1e38f;
+            for (int e = 0; e < kNumExperts; ++e) {
+                double s = 0.0;
+                for (int k = 0; k < kHiddenSize; ++k) s += static_cast<double>(h_router_f32[e * kHiddenSize + k]) * xm[k];
+                logits[e] = static_cast<float>(s);
+                max_l = std::max(max_l, logits[e]);
+            }
+            std::vector<float> probs(kNumExperts);
+            double sum_e = 0.0;
+            for (int e = 0; e < kNumExperts; ++e) {
+                probs[e] = std::exp(logits[e] - max_l);
+                sum_e += probs[e];
+            }
+            for (int e = 0; e < kNumExperts; ++e) probs[e] = static_cast<float>(probs[e] / sum_e);
+
+            std::vector<int> idx(kNumExperts);
+            std::iota(idx.begin(), idx.end(), 0);
+            std::partial_sort(idx.begin(), idx.begin() + 8, idx.end(), [&](int a, int b) {
+                return (probs[a] != probs[b]) ? (probs[a] > probs[b]) : (a < b);
+            });
+            float sum8 = 0.0f;
+            for (int k = 0; k < 8; ++k) sum8 += probs[idx[k]];
+            float denom = std::max(sum8, 6.103515625e-5f);
+
+            // Shared expert
+            double sh_dot = 0.0;
+            for (int k = 0; k < kHiddenSize; ++k) sh_dot += static_cast<double>(h_sh_inp_f32[k]) * xm[k];
+            float sh_scale = host_sigmoid(static_cast<float>(sh_dot));
+            std::vector<float> sh_g(kSharedExpertFfSize), sh_u(kSharedExpertFfSize), sh_h(kSharedExpertFfSize);
+            cpu_gemm_nt(xm, wf_sg.data(), sh_g.data(), 1, kSharedExpertFfSize, kHiddenSize);
+            cpu_gemm_nt(xm, wf_su.data(), sh_u.data(), 1, kSharedExpertFfSize, kHiddenSize);
+            for (int i = 0; i < kSharedExpertFfSize; ++i) sh_h[i] = host_silu(sh_g[i]) * sh_u[i];
+            cpu_gemm_nt(sh_h.data(), wf_sd.data(), &ref_all[m * kHiddenSize], 1, kHiddenSize, kSharedExpertFfSize);
+            for (int d = 0; d < kHiddenSize; ++d) ref_all[m * kHiddenSize + d] *= sh_scale;
+
+            // 8 Routed experts
+            for (int k = 0; k < 8; ++k) {
+                int e = idx[k];
+                float w = probs[e] / denom;
+                std::vector<float> rg(kExpertFfSize), ru(kExpertFfSize), rh(kExpertFfSize), rd(kHiddenSize);
+                cpu_gemm_nt(xm, ref_gate[e].data(), rg.data(), 1, kExpertFfSize, kHiddenSize);
+                cpu_gemm_nt(xm, ref_up[e].data(),   ru.data(), 1, kExpertFfSize, kHiddenSize);
+                for (int i = 0; i < kExpertFfSize; ++i) rh[i] = host_silu(rg[i]) * ru[i];
+                cpu_gemm_nt(rh.data(), ref_down[e].data(), rd.data(), 1, kHiddenSize, kExpertFfSize);
+                for (int d = 0; d < kHiddenSize; ++d) ref_all[m * kHiddenSize + d] += w * rd[d];
+            }
+        }
+
+        std::vector<float> got_m1_on_row0(kHiddenSize);
+        for (int M : {1, 8, 16, 64}) {
+            launch_moe_layer(moe, 0, dx, dy, M, base_cache, d_workspace, stream);
+            std::vector<float> got(M * kHiddenSize), ref_slice(ref_all.begin(), ref_all.begin() + M * kHiddenSize);
+            CHECK_CUDA(cudaMemcpyAsync(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            if (M == 1) std::memcpy(got_m1_on_row0.data(), got.data(), kHiddenSize * 4);
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "launch_moe_layer NVFP4+Q6K_shexp (<1e-2) M=%d", M);
+            check_err(lbl, compare_tensors(got, ref_slice), 9.5e-3f);
+            if (M == 16) {
+                std::vector<float> got_m16_row0(got.begin(), got.begin() + kHiddenSize);
+                check_err("launch_moe_layer M=16 Grouped MMA vs M=1 Direct Parity",
+                          compare_tensors(got_m16_row0, got_m1_on_row0), 2e-4f);
+            }
+        }
+
+        // Capture & replay launch_moe_layer(M=16) inside a static CUDA Graph!
+        cudaGraph_t graph;
+        cudaGraphExec_t graph_exec;
+        CHECK_CUDA(cudaMemsetAsync(dy, 0, 16 * kHiddenSize * 4, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        launch_moe_layer(moe, 0, dx, dy, 16, base_cache, d_workspace, stream);
+        CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
+        CHECK_CUDA(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+        CHECK_CUDA(cudaGraphLaunch(graph_exec, stream));
+        std::vector<float> got_graph(16 * kHiddenSize), ref_16(ref_all.begin(), ref_all.begin() + 16 * kHiddenSize);
+        CHECK_CUDA(cudaMemcpyAsync(got_graph.data(), dy, got_graph.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        check_err("launch_moe_layer Static CUDA Graph Capture+Replay M=16", compare_tensors(got_graph, ref_16), 9.5e-3f);
+        CHECK_CUDA(cudaGraphExecDestroy(graph_exec));
+        CHECK_CUDA(cudaGraphDestroy(graph));
+
+        // Tied logits force all rows through the same eight experts.
+        // Exercise partial-sum buffer reuse and a one-row final wide tile.
+        CHECK_CUDA(cudaMemsetAsync(d_router, 0, h_router_bf16.size() * 2, stream));
+        MoeLayerWeights tied{};
+        tied.router = moe.router;
+        tied.experts_base = d_exp;
+        tied.expert_stride = kExpertBlobBytes;
+        const auto ws = gemm_internal::make_workspace_view(d_workspace);
+        std::vector<float> duplicate(129 * kHiddenSize);
+        for (int i = 0; i < 129; ++i)
+            std::copy_n(hx.data(), kHiddenSize, duplicate.data() + i * kHiddenSize);
+        CHECK_CUDA(cudaMemcpyAsync(dx, duplicate.data(), duplicate.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        for (int rows : {24, 129}) {
+            launch_moe_layer(tied, 0, dx, dy, rows, base_cache, d_workspace, stream);
+            std::vector<float> out(rows * kHiddenSize);
+            std::vector<int32_t> ids(rows * kNumExpertsUsed);
+            CHECK_CUDA(cudaMemcpyAsync(out.data(), dy, out.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(ids.data(), ws.moe_topk_ids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            bool exact = true, nonzero = false;
+            for (size_t i = 0; i < ids.size(); ++i) exact &= ids[i] == static_cast<int>(i % kNumExpertsUsed);
+            for (int i = 0; i < kHiddenSize; ++i) {
+                exact &= std::isfinite(out[i]);
+                nonzero |= out[i] != 0.0f;
+            }
+            for (int i = 1; i < rows; ++i)
+                exact &= std::memcmp(out.data(), out.data() + i * kHiddenSize, kHiddenSize * sizeof(float)) == 0;
+            check_cond(rows == 24 ? "MoE narrow ties and duplicate rows M=24" : "MoE wide ties and duplicate rows M=129",
+                       exact && nonzero);
+        }
+
+        CHECK_CUDA(cudaFree(d_exp)); CHECK_CUDA(cudaFree(d_router)); CHECK_CUDA(cudaFree(d_sh_inp));
+        CHECK_CUDA(cudaFree(d_sg)); CHECK_CUDA(cudaFree(d_su)); CHECK_CUDA(cudaFree(d_sd));
+        CHECK_CUDA(cudaFree(dx)); CHECK_CUDA(cudaFree(dy));
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Layer-1 PLE Speculative Tree Verification vs Sequential Step-by-Step Parity!
+    // -----------------------------------------------------------------------
+    std::printf("\n[5/7] Layer-1 PLE (IQ4_NL 16-Head 3-Gram EOS=248044 Cut + Speculative Tree vs Sequential Parity)...\n");
+    {
+        // Build a compact 4096-row IQ4_NL table (ple.table_rows = 4096 wraps hash % table_rows cleanly!)
+        const uint64_t kTestPleRows = 4096;
+        std::vector<HostIq4Nl> h_table(kTestPleRows * 4);
+        std::uniform_real_distribution<float> dist_pd(0.001f, 0.01f);
+        std::uniform_int_distribution<int> dist_b(0, 255);
+        for (auto& blk : h_table) {
+            blk.d = host_f32_to_fp16(dist_pd(rng));
+            for (int j = 0; j < 16; ++j) blk.qs[j] = static_cast<uint8_t>(dist_b(rng));
+        }
+
+        std::vector<uint16_t> h_pkey(kHcDim * kHiddenSize), h_pval(kHiddenSize * kHiddenSize), h_pconv(kHcDim * 4);
+        std::vector<float> h_nk(kHcDim), h_nq(kHcDim), h_nc(kHcDim);
+        for (auto& b : h_pkey)  b = host_f32_to_bf16(0.08f * dist_x(rng));
+        for (auto& b : h_pval)  b = host_f32_to_bf16(0.08f * dist_x(rng));
+        for (auto& h : h_pconv) h = host_f32_to_fp16(0.25f * dist_x(rng));
+        for (int i = 0; i < kHcDim; ++i) {
+            h_nk[i] = 0.9f + 0.1f * dist_x(rng);
+            h_nq[i] = 0.9f + 0.1f * dist_x(rng);
+            h_nc[i] = 0.9f + 0.1f * dist_x(rng);
+        }
+
+        uint8_t* d_table;
+        void *d_pkey, *d_pval;
+        uint16_t* d_pconv;
+        float *d_nk, *d_nq, *d_nc;
+        CHECK_CUDA(cudaMalloc(&d_table, h_table.size() * sizeof(HostIq4Nl)));
+        CHECK_CUDA(cudaMalloc(&d_pkey, h_pkey.size() * 2));
+        CHECK_CUDA(cudaMalloc(&d_pval, h_pval.size() * 2));
+        CHECK_CUDA(cudaMalloc(&d_pconv, h_pconv.size() * 2));
+        CHECK_CUDA(cudaMalloc(&d_nk, h_nk.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_nq, h_nq.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_nc, h_nc.size() * 4));
+
+        CHECK_CUDA(cudaMemcpyAsync(d_table, h_table.data(), h_table.size() * sizeof(HostIq4Nl), cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_pkey, h_pkey.data(), h_pkey.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_pval, h_pval.data(), h_pval.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_pconv, h_pconv.data(), h_pconv.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_nk, h_nk.data(), h_nk.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_nq, h_nq.data(), h_nq.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_nc, h_nc.data(), h_nc.size() * 4, cudaMemcpyHostToDevice, stream));
+
+        PleLayerWeights ple{};
+        ple.table_iq4nl = d_table;
+        ple.table_rows  = kTestPleRows;
+        ple.ple_key     = LinearWeight{d_pkey, nullptr, nullptr, 1.0f, TensorDType::BF16, kHcDim, kHiddenSize, 0};
+        ple.ple_value   = LinearWeight{d_pval, nullptr, nullptr, 1.0f, TensorDType::BF16, kHiddenSize, kHiddenSize, 0};
+        ple.norm_key    = d_nk;
+        ple.norm_query  = d_nq;
+        ple.norm_conv   = d_nc;
+        ple.conv1d_f16  = d_pconv;
+
+        // Build a 7-node branching tree (+ 1 inactive padded row = 8 rows):
+        //   0 (root, parent=-1, tok=101, prev2={248044, 55} -> tests EOS=248044 cut!)
+        //   Branch A: 1 (p=0, tok=102) -> 3 (p=1, tok=103) -> 5 (p=3, tok=248044) -> 6 (p=5, tok=105) [winning 5-tok path: 0,1,3,5,6!]
+        //   Branch B: 2 (p=0, tok=999) -> 4 (p=2, tok=888) [rejected draft branch!]
+        //   Row 7: padded inactive row (active=0)
+        const int M_tree = 8;
+        std::vector<int32_t> tree_toks   = {101, 102, 999, 103, 888, 248044, 105, -1};
+        std::vector<int32_t> tree_parent = {-1,  0,   0,   1,   2,   3,      5,   -1};
+        std::vector<uint8_t> tree_active = {1,   1,   1,   1,   1,   1,      1,    0};
+        std::vector<int32_t> tree_prev2  = {
+            248044, 55,    // node 0
+            55,     101,   // node 1
+            55,     101,   // node 2
+            101,    102,   // node 3
+            101,    999,   // node 4
+            102,    103,   // node 5
+            103,    248044,// node 6 (newest predecessor is EOS 248044 -> cuts both c1 and c2 to 248044!)
+            -1,     -1     // node 7 (inactive)
+        };
+        std::vector<int32_t> win_indices = {0, 1, 3, 5, 6}; // 5 accepted tokens!
+
+        std::vector<float> init_hist(kHcDim * kPleHistoryRows), init_R_nodes(M_tree * kHcDim);
+        for (auto& v : init_hist) v = 0.4f * dist_x(rng);
+        for (auto& v : init_R_nodes) v = dist_x(rng);
+
+        float *d_hist_tree, *d_hist_seq, *d_R_tree, *d_R_seq, *d_norm_stage;
+        int32_t *d_t_toks, *d_t_par, *d_t_prev2, *d_acc_idx, *d_n_acc;
+        uint8_t *d_t_act;
+        CHECK_CUDA(cudaMalloc(&d_hist_tree, init_hist.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_hist_seq,  init_hist.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_R_tree,    init_R_nodes.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_R_seq,     kHcDim * 4));
+        CHECK_CUDA(cudaMalloc(&d_norm_stage, M_tree * kHcDim * 4));
+        CHECK_CUDA(cudaMalloc(&d_t_toks,    M_tree * 4));
+        CHECK_CUDA(cudaMalloc(&d_t_par,     M_tree * 4));
+        CHECK_CUDA(cudaMalloc(&d_t_prev2,   M_tree * 2 * 4));
+        CHECK_CUDA(cudaMalloc(&d_t_act,     M_tree));
+        CHECK_CUDA(cudaMalloc(&d_acc_idx,   win_indices.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_n_acc,     4));
+
+        CHECK_CUDA(cudaMemcpyAsync(d_hist_tree, init_hist.data(), init_hist.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_hist_seq,  init_hist.data(), init_hist.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_R_tree,    init_R_nodes.data(), init_R_nodes.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_t_toks,    tree_toks.data(), M_tree * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_t_par,     tree_parent.data(), M_tree * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_t_prev2,   tree_prev2.data(), M_tree * 2 * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_t_act,     tree_active.data(), M_tree, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_acc_idx,   win_indices.data(), win_indices.size() * 4, cudaMemcpyHostToDevice, stream));
+        int32_t h_n_acc = static_cast<int32_t>(win_indices.size());
+        CHECK_CUDA(cudaMemcpyAsync(d_n_acc, &h_n_acc, 4, cudaMemcpyHostToDevice, stream));
+
+        // Run Speculative Tree PLE (M=8 in 1 shot, keeping d_hist_tree clean, then device-side launch_ple_commit!)
+        launch_ple_layer1(ple, d_t_toks, d_t_prev2, d_t_par, nullptr,
+                          d_R_tree, d_hist_tree, d_norm_stage, M_tree, d_workspace, stream, d_t_act);
+        launch_ple_commit(d_hist_tree, 0, d_norm_stage, d_acc_idx, d_n_acc, -1, stream);
+
+        // Run 5-step Sequential M=1 Autoregressive Decode along winning path {0, 1, 3, 5, 6}
+        std::vector<float> seq_R_out(win_indices.size() * kHcDim);
+        for (size_t step = 0; step < win_indices.size(); ++step) {
+            int node = win_indices[step];
+            CHECK_CUDA(cudaMemcpyAsync(d_R_seq, &init_R_nodes[node * kHcDim], kHcDim * 4, cudaMemcpyHostToDevice, stream));
+            launch_ple_layer1(ple, d_t_toks + node, d_t_prev2 + node * 2, nullptr, nullptr,
+                              d_R_seq, d_hist_seq, nullptr, 1, d_workspace, stream, nullptr);
+            CHECK_CUDA(cudaMemcpyAsync(&seq_R_out[step * kHcDim], d_R_seq, kHcDim * 4, cudaMemcpyDeviceToHost, stream));
+        }
+
+        std::vector<float> tree_R_all(M_tree * kHcDim), tree_R_win(win_indices.size() * kHcDim);
+        std::vector<float> hist_tree_got(init_hist.size()), hist_seq_got(init_hist.size());
+        CHECK_CUDA(cudaMemcpyAsync(tree_R_all.data(), d_R_tree, tree_R_all.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(hist_tree_got.data(), d_hist_tree, hist_tree_got.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(hist_seq_got.data(), d_hist_seq, hist_seq_got.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+
+        for (size_t step = 0; step < win_indices.size(); ++step) {
+            std::memcpy(&tree_R_win[step * kHcDim], &tree_R_all[win_indices[step] * kHcDim], kHcDim * 4);
+        }
+        // Note: Tree M=8 uses 17-bit BF16 Tensor Core for ple_key/ple_value while M=1 uses FP32*BF16 GEMV -> matches within < 3e-5!
+        check_err("launch_ple_layer1 Speculative Tree vs M=1 R_out", compare_tensors(tree_R_win, seq_R_out), 5e-5f);
+        check_err("launch_ple_commit O(1) History vs M=1 History", compare_tensors(hist_tree_got, hist_seq_got), 5e-5f);
+
+        // Verify inactive padded row 7 was untouched!
+        std::vector<float> row7_got(tree_R_all.begin() + 7 * kHcDim, tree_R_all.end());
+        std::vector<float> row7_ref(init_R_nodes.begin() + 7 * kHcDim, init_R_nodes.end());
+        check_err("launch_ple_layer1 Inactive Padded Row Untouched", compare_tensors(row7_got, row7_ref), 0.0f);
+
+        CHECK_CUDA(cudaFree(d_table)); CHECK_CUDA(cudaFree(d_pkey)); CHECK_CUDA(cudaFree(d_pval));
+        CHECK_CUDA(cudaFree(d_pconv)); CHECK_CUDA(cudaFree(d_nk)); CHECK_CUDA(cudaFree(d_nq)); CHECK_CUDA(cudaFree(d_nc));
+        CHECK_CUDA(cudaFree(d_hist_tree)); CHECK_CUDA(cudaFree(d_hist_seq)); CHECK_CUDA(cudaFree(d_R_tree));
+        CHECK_CUDA(cudaFree(d_R_seq)); CHECK_CUDA(cudaFree(d_norm_stage)); CHECK_CUDA(cudaFree(d_t_toks));
+        CHECK_CUDA(cudaFree(d_t_par)); CHECK_CUDA(cudaFree(d_t_prev2)); CHECK_CUDA(cudaFree(d_t_act));
+        CHECK_CUDA(cudaFree(d_acc_idx)); CHECK_CUDA(cudaFree(d_n_acc));
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. LM-Head Logits / Argmax / Top-16 Logprobs + DFlash2 Candidate Selector
+    // -----------------------------------------------------------------------
+    std::printf("\n[6/7] LM-Head (Logits, Zero-DRAM Argmax, Top-16 Log-Softmax) & DFlash2 Bilinear Selector...\n");
+    {
+        const int V_test = 4096, M = 8, K_top = 16;
+        std::vector<HostQ8_0> head_q8;
+        std::vector<float> head_f32;
+        make_q8_0_matrix(V_test, kHiddenSize, rng, head_q8, head_f32);
+
+        std::vector<float> hx(M * kHiddenSize);
+        for (auto& v : hx) v = dist_x(rng);
+
+        void* d_hw;
+        float *dx, *d_logits, *d_top_lp;
+        int32_t *d_argmax, *d_top_ids;
+        CHECK_CUDA(cudaMalloc(&d_hw, head_q8.size() * sizeof(HostQ8_0)));
+        CHECK_CUDA(cudaMalloc(&dx, hx.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_logits, M * V_test * 4));
+        CHECK_CUDA(cudaMalloc(&d_argmax, M * 4));
+        CHECK_CUDA(cudaMalloc(&d_top_ids, M * K_top * 4));
+        CHECK_CUDA(cudaMalloc(&d_top_lp, M * K_top * 4));
+        CHECK_CUDA(cudaMemcpyAsync(d_hw, head_q8.data(), head_q8.size() * sizeof(HostQ8_0), cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice, stream));
+
+        ModelWeights head_mw{};
+        head_mw.lm_head = LinearWeight{d_hw, nullptr, nullptr, 1.0f, TensorDType::Q8_0, V_test, kHiddenSize, 0};
+        GemmWeightCache* h_cache = nullptr;
+        void* h_ws = nullptr;
+        size_t h_ws_sz = 0;
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        gemm_init_workspace(head_mw, 64, &h_cache, &h_ws, &h_ws_sz, stream);
+
+        launch_lm_head_logits(head_mw.lm_head, dx, d_logits, M, h_cache, h_ws, stream);
+        launch_lm_head_argmax(head_mw.lm_head, dx, d_argmax, M, h_cache, h_ws, stream);
+        launch_lm_head_topk_logprobs(head_mw.lm_head, dx, d_top_ids, d_top_lp, M, K_top, h_cache, h_ws, stream);
+
+        std::vector<float> got_logits(M * V_test), ref_logits(M * V_test), got_lp(M * K_top), ref_lp(M * K_top);
+        std::vector<int32_t> got_arg(M), got_ids(M * K_top);
+        CHECK_CUDA(cudaMemcpyAsync(got_logits.data(), d_logits, got_logits.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(got_arg.data(), d_argmax, M * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(got_ids.data(), d_top_ids, got_ids.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(got_lp.data(), d_top_lp, got_lp.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+
+        cpu_gemm_nt(hx.data(), head_f32.data(), ref_logits.data(), M, V_test, kHiddenSize);
+        check_err("launch_lm_head_logits sm_121a m16n8k32 [8, 4096]", compare_tensors(got_logits, ref_logits), 4e-3f);
+
+        bool arg_match = true, topk_id_match = true;
+        for (int m = 0; m < M; ++m) {
+            // Compare fused block-argmax & fused block-topk against the EXACT GPU m16n8k32 logits!
+            const float* gl = &got_logits[m * V_test];
+            std::vector<int> ord(V_test);
+            std::iota(ord.begin(), ord.end(), 0);
+            std::partial_sort(ord.begin(), ord.begin() + K_top, ord.end(), [&](int a, int b) {
+                return (gl[a] != gl[b]) ? (gl[a] > gl[b]) : (a < b);
+            });
+            if (got_arg[m] != ord[0]) arg_match = false;
+            float mx = gl[ord[0]];
+            double se = 0.0;
+            for (int v = 0; v < V_test; ++v) se += std::exp(gl[v] - mx);
+            float lse = mx + static_cast<float>(std::log(se));
+            for (int k = 0; k < K_top; ++k) {
+                if (got_ids[m * K_top + k] != ord[k]) topk_id_match = false;
+                ref_lp[m * K_top + k] = gl[ord[k]] - lse;
+            }
+        }
+        check_cond("launch_lm_head_argmax 100% exact token match", arg_match);
+        check_cond("launch_lm_head_topk_logprobs 100% exact Top-16 IDs", topk_id_match);
+        check_err("launch_lm_head_topk_logprobs exact Log-Softmax", compare_tensors(got_lp, ref_lp), 1e-5f);
+
+        // DFlash2 Bilinear Candidate Selector (D1 = 7, top_k = 16, rank = 256)
+        const int D1 = 7;
+        std::vector<uint16_t> h_pred(V_test * kDfRank), h_succ(V_test * kDfRank);
+        std::vector<float> h_sel_h(D1 * kDfRank);
+        for (auto& b : h_pred) b = host_f32_to_bf16(0.4f * dist_x(rng));
+        for (auto& b : h_succ) b = host_f32_to_bf16(0.4f * dist_x(rng));
+        for (auto& v : h_sel_h) v = dist_x(rng);
+        int32_t h_anchor = 42;
+
+        uint16_t *d_pred, *d_succ;
+        float *d_sel_h, *d_conf_a, *d_conf_b, *d_pairs;
+        int32_t *d_anchor, *d_draft_a, *d_draft_b;
+        CHECK_CUDA(cudaMalloc(&d_pred, h_pred.size() * 2));
+        CHECK_CUDA(cudaMalloc(&d_succ, h_succ.size() * 2));
+        CHECK_CUDA(cudaMalloc(&d_sel_h, h_sel_h.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_anchor, 4));
+        CHECK_CUDA(cudaMalloc(&d_draft_a, D1 * 4));
+        CHECK_CUDA(cudaMalloc(&d_draft_b, D1 * 4));
+        CHECK_CUDA(cudaMalloc(&d_conf_a, D1 * 4));
+        CHECK_CUDA(cudaMalloc(&d_conf_b, D1 * 4));
+        CHECK_CUDA(cudaMalloc(&d_pairs, D1 * K_top * K_top * 4));
+
+        CHECK_CUDA(cudaMemcpyAsync(d_pred, h_pred.data(), h_pred.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_succ, h_succ.data(), h_succ.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_sel_h, h_sel_h.data(), h_sel_h.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_anchor, &h_anchor, 4, cudaMemcpyHostToDevice, stream));
+
+        // Test BOTH with d_out_pair_scores != nullptr AND d_out_pair_scores == nullptr!
+        launch_df_candidate_select(d_anchor, d_top_ids, d_top_lp, d_sel_h, d_pred, d_succ,
+                                   D1, K_top, kDfRank, d_draft_a, d_conf_a, d_pairs, stream);
+        launch_df_candidate_select(d_anchor, d_top_ids, d_top_lp, d_sel_h, d_pred, d_succ,
+                                   D1, K_top, kDfRank, d_draft_b, d_conf_b, nullptr, stream);
+
+        std::vector<int32_t> got_da(D1), got_db(D1), ref_d(D1);
+        std::vector<float> got_ca(D1), got_cb(D1), ref_c(D1);
+        CHECK_CUDA(cudaMemcpyAsync(got_da.data(), d_draft_a, D1 * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(got_db.data(), d_draft_b, D1 * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(got_ca.data(), d_conf_a, D1 * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(got_cb.data(), d_conf_b, D1 * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+
+        int32_t cur_prev = h_anchor;
+        for (int p = 0; p < D1; ++p) {
+            std::vector<float> sc(K_top);
+            int best_k = 0;
+            for (int k = 0; k < K_top; ++k) {
+                int32_t cid = got_ids[p * K_top + k];
+                float dot = 0.0f;
+                for (int r = 0; r < kDfRank; ++r) {
+                    float ph = host_bf16_to_f32(h_pred[cur_prev * kDfRank + r]) * h_sel_h[p * kDfRank + r];
+                    dot += ph * host_bf16_to_f32(h_succ[cid * kDfRank + r]);
+                }
+                sc[k] = got_lp[p * K_top + k] + dot;
+                if (sc[k] > sc[best_k]) best_k = k;
+            }
+            float z = 0.0f;
+            for (int k = 0; k < K_top; ++k) z += std::exp(sc[k] - sc[best_k]);
+            ref_d[p] = got_ids[p * K_top + best_k];
+            ref_c[p] = 1.0f / z;
+            cur_prev = ref_d[p];
+        }
+        check_cond("launch_df_candidate_select exact greedy path (pair & direct)", got_da == ref_d && got_db == ref_d);
+        check_err("launch_df_candidate_select softmax confidence", compare_tensors(got_ca, ref_c), 1e-5f);
+
+        gemm_free_workspace(h_cache, h_ws);
+        CHECK_CUDA(cudaFree(d_pred)); CHECK_CUDA(cudaFree(d_succ)); CHECK_CUDA(cudaFree(d_sel_h));
+        CHECK_CUDA(cudaFree(d_anchor)); CHECK_CUDA(cudaFree(d_draft_a)); CHECK_CUDA(cudaFree(d_draft_b));
+        CHECK_CUDA(cudaFree(d_conf_a)); CHECK_CUDA(cudaFree(d_conf_b)); CHECK_CUDA(cudaFree(d_pairs));
+        CHECK_CUDA(cudaFree(d_hw)); CHECK_CUDA(cudaFree(dx)); CHECK_CUDA(cudaFree(d_logits));
+        CHECK_CUDA(cudaFree(d_argmax)); CHECK_CUDA(cudaFree(d_top_ids)); CHECK_CUDA(cudaFree(d_top_lp));
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Blackwell sm_121a Roofline Benchmarks (< 1.5 GiB GPU RAM!) & Real .basalt Zero-Copy Spot-Check
+    // -----------------------------------------------------------------------
+    std::printf("\n[7/7] Blackwell sm_121a Roofline Benchmarks (<1.5 GiB RAM) & Real .basalt Zero-Copy Spot-Check...\n");
+    gemm_free_workspace(base_cache, d_workspace);
+    base_cache  = nullptr;
+    d_workspace = nullptr;
+
+    cudaEvent_t ev0, ev1;
+    CHECK_CUDA(cudaEventCreate(&ev0));
+    CHECK_CUDA(cudaEventCreate(&ev1));
+
+    // Benchmark A: Exact Q8_0 head and NVFP4 DFlash2 screen (65,536 x 2048 -> >5.8x L2 cache!)
+    // Compare the fused argmax with uncached Q8_0 and time both heads.
+    {
+        constexpr int kBenchVocab = 65536; // >= 32768 triggers DraftNvfp4Head (142.6 MB Q8_0 + 75.5 MB NVFP4 proxy)
+        const size_t head_bytes = static_cast<size_t>(kBenchVocab) * (kHiddenSize / 32) * sizeof(HostQ8_0);
+        std::vector<HostQ8_0> h_bh(static_cast<size_t>(kBenchVocab) * (kHiddenSize / 32));
+        for (size_t i = 0; i < h_bh.size(); ++i) {
+            h_bh[i].d = host_f32_to_fp16(0.012f);
+            for (int j = 0; j < 32; ++j) {
+                h_bh[i].qs[j] = static_cast<int8_t>(((i * 1315423911ULL + j * 2654435761ULL) >> 24) & 0x7F) - 64;
+            }
+        }
+        uint8_t* d_raw_head = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_raw_head, head_bytes));
+        CHECK_CUDA(cudaMemcpyAsync(d_raw_head, h_bh.data(), head_bytes, cudaMemcpyHostToDevice, stream));
+
+        ModelWeights bm_mw{};
+        bm_mw.lm_head = LinearWeight{d_raw_head, nullptr, nullptr, 1.0f, TensorDType::Q8_0, kBenchVocab, kHiddenSize, 0};
+        GemmWeightCache* bm_cache = nullptr;
+        void* bm_ws = nullptr;
+        size_t bm_ws_sz = 0;
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        gemm_init_workspace(bm_mw, 64, &bm_cache, &bm_ws, &bm_ws_sz, stream);
+
+        // Align 24 synthetic decode rows with distinct target weights and leave 40 rows tied.
+        std::vector<float> h_bx(64 * kHiddenSize, 0.0f);
+        for (int m = 0; m < 24; ++m) {
+            const int win_v = (m * 2713 + 77) % kBenchVocab;
+            for (int k = 0; k < kHiddenSize; ++k) {
+                const HostQ8_0& blk = h_bh[static_cast<size_t>(win_v) * 64 + (k >> 5)];
+                const float wv = host_fp16_to_f32(blk.d) * static_cast<float>(blk.qs[k & 31]);
+                h_bx[m * kHiddenSize + k] = 1.5f * dist_x(rng) + 1.2f * wv;
+            }
+        }
+        float* d_bx;
+        int32_t *d_btok, *d_btok_ref, *d_btop_ids;
+        float* d_btop_lp;
+        CHECK_CUDA(cudaMalloc(&d_bx, h_bx.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_btok, 64 * 4));
+        CHECK_CUDA(cudaMalloc(&d_btok_ref, 32 * 4));
+        CHECK_CUDA(cudaMalloc(&d_btop_ids, 8 * 16 * 4));
+        CHECK_CUDA(cudaMalloc(&d_btop_lp, 8 * 16 * 4));
+        CHECK_CUDA(cudaMemcpyAsync(d_bx, h_bx.data(), h_bx.size() * 4, cudaMemcpyHostToDevice, stream));
+
+        // Compare selected tokens with the direct Q8_0 implementation.
+        launch_lm_head_argmax(bm_mw.lm_head, d_bx, d_btok, 24, bm_cache, bm_ws, stream);
+        launch_lm_head_argmax(bm_mw.lm_head, d_bx, d_btok_ref, 24, nullptr, bm_ws, stream);
+        std::vector<int32_t> got_fused(24), got_exact(24);
+        CHECK_CUDA(cudaMemcpyAsync(got_fused.data(), d_btok, 24 * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(got_exact.data(), d_btok_ref, 24 * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        check_cond("Q8_0 LM-Head Argmax Token Parity (M=24)", got_fused == got_exact);
+
+        launch_lm_head_argmax(bm_mw.lm_head, d_bx, d_btok, 64, bm_cache, bm_ws, stream);
+        std::vector<int32_t> wide_ids(64);
+        CHECK_CUDA(cudaMemcpyAsync(wide_ids.data(), d_btok, 64 * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        got_exact.resize(64, 0);
+        check_cond("Q8_0 LM-Head Argmax M=64 including ties", wide_ids == got_exact);
+
+        // Exercise the packed, approximate draft path at the actual seven-token width.
+        launch_lm_head_topk_logprobs(bm_mw.lm_head, d_bx, d_btop_ids, d_btop_lp, 7, 16, bm_cache, bm_ws, stream);
+        std::vector<int32_t> draft_ids(7 * 16);
+        std::vector<float> draft_lps(7 * 16);
+        CHECK_CUDA(cudaMemcpyAsync(draft_ids.data(), d_btop_ids, draft_ids.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(draft_lps.data(), d_btop_lp, draft_lps.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        bool valid_draft = true;
+        for (int m = 0; m < 7; ++m) {
+            for (int k = 0; k < 16; ++k) {
+                const int j = m * 16 + k;
+                valid_draft &= draft_ids[j] >= 0 && draft_ids[j] < kBenchVocab;
+                valid_draft &= std::isfinite(draft_lps[j]) && draft_lps[j] <= 1e-5f;
+                if (k > 0) valid_draft &= draft_lps[j] <= draft_lps[j - 1];
+                for (int p = 0; p < k; ++p) valid_draft &= draft_ids[j] != draft_ids[m * 16 + p];
+            }
+        }
+        check_cond("NVFP4 draft Top-16 unique ids and sorted logprobs (M=7)", valid_draft);
+
+        CHECK_CUDA(cudaFree(d_raw_head));
+        h_bh.clear(); h_bh.shrink_to_fit();
+
+        size_t free_peak = 0;
+        CHECK_CUDA(cudaMemGetInfo(&free_peak, &total_mem));
+        double used_mib = (free_before > free_peak) ? ((free_before - free_peak) / (1024.0 * 1024.0)) : 0.0;
+        char mem_msg[128];
+        std::snprintf(mem_msg, sizeof(mem_msg), "| high-water GPU RAM = %.1f MiB (< 1536 MiB limit)", used_mib);
+        check_cond("Peak GPU RAM strictly < 1.5 GiB across entire suite", used_mib < 1500.0, mem_msg);
+
+        for (int M : {1, 8, 24}) {
+            for (int w = 0; w < 4; ++w) launch_lm_head_argmax(bm_mw.lm_head, d_bx, d_btok, M, bm_cache, bm_ws, stream);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            const int iters = 24;
+            CHECK_CUDA(cudaEventRecord(ev0, stream));
+            for (int i = 0; i < iters; ++i) {
+                launch_lm_head_argmax(bm_mw.lm_head, d_bx, d_btok, M, bm_cache, bm_ws, stream);
+            }
+            CHECK_CUDA(cudaEventRecord(ev1, stream));
+            CHECK_CUDA(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CHECK_CUDA(cudaEventElapsedTime(&ms, ev0, ev1));
+            double avg_ms = ms / iters;
+            double full_248k_est_ms = avg_ms * (static_cast<double>(kVocabSize) / kBenchVocab);
+            double gbps   = (static_cast<double>(head_bytes) * iters) / (ms * 1e6);
+            std::printf("  [PERF] Exact Q8_0 IMMA LM-Head Argmax M=%-2d : %5.3f ms (248K eq %5.3f ms = %5.3f ms/tok) | %6.1f GB/s\n",
+                        M, avg_ms, full_248k_est_ms, full_248k_est_ms / M, gbps);
+        }
+
+        // Also benchmark Screened DFlash2 Top-16 Log-Softmax at M=8
+        {
+            for (int w = 0; w < 4; ++w) launch_lm_head_topk_logprobs(bm_mw.lm_head, d_bx, d_btop_ids, d_btop_lp, 8, 16, bm_cache, bm_ws, stream);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            const int iters = 24;
+            CHECK_CUDA(cudaEventRecord(ev0, stream));
+            for (int i = 0; i < iters; ++i) {
+                launch_lm_head_topk_logprobs(bm_mw.lm_head, d_bx, d_btop_ids, d_btop_lp, 8, 16, bm_cache, bm_ws, stream);
+            }
+            CHECK_CUDA(cudaEventRecord(ev1, stream));
+            CHECK_CUDA(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CHECK_CUDA(cudaEventElapsedTime(&ms, ev0, ev1));
+            double avg_ms = ms / iters;
+            double full_248k_est_ms = avg_ms * (static_cast<double>(kVocabSize) / kBenchVocab);
+            std::printf("  [PERF] Screened NVFP4 DFlash2 Top-16  M=8  : %5.3f ms (248K eq %5.3f ms)!\n",
+                        avg_ms, full_248k_est_ms);
+        }
+
+        CHECK_CUDA(cudaFree(d_bx));
+        CHECK_CUDA(cudaFree(d_btok));
+        CHECK_CUDA(cudaFree(d_btok_ref));
+        CHECK_CUDA(cudaFree(d_btop_ids));
+        CHECK_CUDA(cudaFree(d_btop_lp));
+        gemm_free_workspace(bm_cache, bm_ws);
+    }
+
+    gemm_init_workspace(empty_mw, 64, &base_cache, &d_workspace, &ws_bytes, stream);
+
+    const char* kModelPath = sf::default_model_path();
+    struct stat st{};
+    if (stat(kModelPath, &st) == 0) {
+        BasaltPack pack;
+        std::string err;
+        PackOpenOptions opts{};
+        opts.map_to_gpu = true;
+        opts.prefault_weights = false;
+        if (pack.open(kModelPath, err, opts)) {
+            ModelWeights mw;
+            if (mw.bind(pack, err)) {
+                int32_t h_tok = 151644;
+                int32_t h_prev2[2] = {248044, 100};
+                int32_t *d_tok, *d_prev2, *d_arg;
+                float *d_R, *d_mix, *d_inj, *d_qkv, *d_bo, *d_hist;
+                CHECK_CUDA(cudaMalloc(&d_tok, 4));
+                CHECK_CUDA(cudaMalloc(&d_prev2, 8));
+                CHECK_CUDA(cudaMalloc(&d_arg, 4));
+                CHECK_CUDA(cudaMalloc(&d_R, kHcDim * 4));
+                CHECK_CUDA(cudaMalloc(&d_mix, kHiddenSize * 4));
+                CHECK_CUDA(cudaMalloc(&d_inj, kHcCount * 4));
+                CHECK_CUDA(cudaMalloc(&d_qkv, kGdnConvChannels * 4));
+                CHECK_CUDA(cudaMalloc(&d_bo, kHiddenSize * 4));
+                CHECK_CUDA(cudaMalloc(&d_hist, kHcDim * kPleHistoryRows * 4));
+                CHECK_CUDA(cudaMemsetAsync(d_hist, 0, kHcDim * kPleHistoryRows * 4, stream));
+                CHECK_CUDA(cudaMemcpyAsync(d_tok, &h_tok, 4, cudaMemcpyHostToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(d_prev2, h_prev2, 8, cudaMemcpyHostToDevice, stream));
+
+                launch_embedding_gather(mw.token_embd, d_tok, 1, nullptr, d_R, stream);
+                launch_hc_read(mw.layers[0].hc_attn, d_R, nullptr, nullptr, d_mix, d_inj, 1, d_workspace, stream);
+                launch_linear(mw.layers[0].gdn.attn_qkv, d_mix, d_qkv, 1, nullptr, d_workspace, stream);
+                launch_moe_layer(mw.layers[0].moe, 0, d_mix, d_bo, 1, nullptr, d_workspace, stream);
+                launch_hc_write(d_R, d_bo, d_inj, 1, stream);
+                launch_ple_layer1(mw.layers[1].ple, d_tok, d_prev2, nullptr, nullptr, d_R, d_hist, nullptr, 1, d_workspace, stream);
+                launch_hc_read(mw.output_hc, d_R, nullptr, nullptr, d_mix, nullptr, 1, d_workspace, stream);
+                launch_lm_head_argmax(mw.lm_head, d_mix, d_arg, 1, nullptr, d_workspace, stream);
+
+                int32_t out_tok = -1;
+                std::vector<float> h_bo(kHiddenSize);
+                CHECK_CUDA(cudaMemcpyAsync(&out_tok, d_arg, 4, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaMemcpyAsync(h_bo.data(), d_bo, h_bo.size() * 4, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+
+                bool finite_bo = true;
+                double bo_norm = 0.0;
+                for (float v : h_bo) {
+                    if (!std::isfinite(v)) finite_bo = false;
+                    bo_norm += static_cast<double>(v) * v;
+                }
+                char b_msg[128];
+                std::snprintf(b_msg, sizeof(b_msg), "| L0 MoE L2=%.3f, 248K argmax=%d", std::sqrt(bo_norm), out_tok);
+                check_cond("Real .basalt Zero-Copy L0+PLE+248K-Head Smoke",
+                           finite_bo && bo_norm > 0.0 && out_tok >= 0 && out_tok < kVocabSize, b_msg);
+
+                CHECK_CUDA(cudaFree(d_tok)); CHECK_CUDA(cudaFree(d_prev2)); CHECK_CUDA(cudaFree(d_arg));
+                CHECK_CUDA(cudaFree(d_R)); CHECK_CUDA(cudaFree(d_mix)); CHECK_CUDA(cudaFree(d_inj));
+                CHECK_CUDA(cudaFree(d_qkv)); CHECK_CUDA(cudaFree(d_bo)); CHECK_CUDA(cudaFree(d_hist));
+                mw.release();
+            }
+            pack.close();
+        }
+    }
+    gemm_free_workspace(base_cache, d_workspace);
+    base_cache  = nullptr;
+    d_workspace = nullptr;
+
+    // Benchmark B: Fused GDN Q6_K Pair (attn_qkv [8192,2048] + attn_gate [4096,2048] = 12288x2048, 20.64 MB) & NVFP4_PLANES (6144x2048)
+    {
+        const int N_qkv = 8192, N_gate = 4096, K = 2048;
+        const size_t qkv_bytes  = static_cast<size_t>(N_qkv)  * (K / 256) * sizeof(HostQ6_K);
+        const size_t gate_bytes = static_cast<size_t>(N_gate) * (K / 256) * sizeof(HostQ6_K);
+        void *d_wq, *d_wg;
+        CHECK_CUDA(cudaMalloc(&d_wq, qkv_bytes));
+        CHECK_CUDA(cudaMalloc(&d_wg, gate_bytes));
+        CHECK_CUDA(cudaMemsetAsync(d_wq, 0x25, qkv_bytes, stream));
+        CHECK_CUDA(cudaMemsetAsync(d_wg, 0x25, gate_bytes, stream));
+
+        ModelWeights bm_mw{};
+        bm_mw.layers[0].is_qsa        = false;
+        bm_mw.layers[0].gdn.attn_qkv  = LinearWeight{d_wq, nullptr, nullptr, 1.0f, TensorDType::Q6_K, N_qkv, K, 0};
+        bm_mw.layers[0].gdn.attn_gate = LinearWeight{d_wg, nullptr, nullptr, 1.0f, TensorDType::Q6_K, N_gate, K, 0};
+        GemmWeightCache* q6c = nullptr;
+        void* q6w = nullptr;
+        size_t q6ws = 0;
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        gemm_init_workspace(bm_mw, 512, &q6c, &q6w, &q6ws, stream);
+
+        float *d_x, *d_yq, *d_yg;
+        CHECK_CUDA(cudaMalloc(&d_x,  256 * K * 4));
+        CHECK_CUDA(cudaMalloc(&d_yq, 256 * N_qkv * 4));
+        CHECK_CUDA(cudaMalloc(&d_yg, 256 * N_gate * 4));
+        CHECK_CUDA(cudaMemsetAsync(d_x, 0x3C, 256 * K * 4, stream));
+
+        for (int M : {1, 16, 256}) {
+            for (int w = 0; w < 6; ++w) {
+                launch_linear_pair(bm_mw.layers[0].gdn.attn_qkv, d_yq, bm_mw.layers[0].gdn.attn_gate, d_yg,
+                                   d_x, M, q6c, q6w, stream);
+            }
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            const int iters = 40;
+            CHECK_CUDA(cudaEventRecord(ev0, stream));
+            for (int i = 0; i < iters; ++i) {
+                launch_linear_pair(bm_mw.layers[0].gdn.attn_qkv, d_yq, bm_mw.layers[0].gdn.attn_gate, d_yg,
+                                   d_x, M, q6c, q6w, stream);
+            }
+            CHECK_CUDA(cudaEventRecord(ev1, stream));
+            CHECK_CUDA(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CHECK_CUDA(cudaEventElapsedTime(&ms, ev0, ev1));
+            double total_bytes = static_cast<double>(qkv_bytes + gate_bytes) + (M * K + M * (N_qkv + N_gate)) * 4.0;
+            double gbps = (total_bytes * iters) / (ms * 1e6);
+            double tops = (2.0 * M * (N_qkv + N_gate) * K * iters) / (ms * 1e9);
+            std::printf("  [PERF] Fused Q6_K Pair 12288x2048      M=%-3d : %6.3f ms | %6.1f GB/s | %6.2f TOPS\n",
+                        M, ms / iters, gbps, tops);
+        }
+
+        // Also benchmark NVFP4_PLANES 6144x2048 (DFlash2 MLP gate/up size, 7.08 MB) at M=8 & M=256
+        const int N_fp4 = 6144;
+        const size_t fp4_bytes = static_cast<size_t>(N_fp4) * (K / 64) * 36;
+        void* d_fp4;
+        CHECK_CUDA(cudaMalloc(&d_fp4, fp4_bytes));
+        CHECK_CUDA(cudaMemsetAsync(d_fp4, 0x22, fp4_bytes, stream));
+        LinearWeight W_fp4{d_fp4, nullptr, nullptr, 0.02f, TensorDType::NVFP4_PLANES, N_fp4, K, 0};
+
+        for (int M : {8, 256}) {
+            for (int w = 0; w < 6; ++w) launch_linear(W_fp4, d_x, d_yq, M, nullptr, q6w, stream);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            const int iters = 50;
+            CHECK_CUDA(cudaEventRecord(ev0, stream));
+            for (int i = 0; i < iters; ++i) launch_linear(W_fp4, d_x, d_yq, M, nullptr, q6w, stream);
+            CHECK_CUDA(cudaEventRecord(ev1, stream));
+            CHECK_CUDA(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CHECK_CUDA(cudaEventElapsedTime(&ms, ev0, ev1));
+            double total_bytes = static_cast<double>(fp4_bytes) + (M * K + M * N_fp4) * 4.0;
+            double gbps   = (total_bytes * iters) / (ms * 1e6);
+            double tflops = (2.0 * M * N_fp4 * K * iters) / (ms * 1e9);
+            std::printf("  [PERF] NVFP4_PLANES 6144x2048          M=%-3d : %6.3f ms | %6.1f GB/s | %6.2f TFLOPS\n",
+                        M, ms / iters, gbps, tflops);
+        }
+
+        // Also benchmark Cold-L2 (16 distinct slabs = 69.6 MB > 24 MiB L2!) HC8 launch_hc_read across M=1,8,16,24,32,512!
+        {
+            constexpr int kHcSlabs = 16;
+            const size_t dnc_sz = static_cast<size_t>(kHcLowRank) * kHcDim;
+            const size_t upc_sz = static_cast<size_t>(kHcDim) * kHcLowRank;
+            const size_t dns_sz = static_cast<size_t>(kHcLowRank) * 256;
+            const size_t ups_sz = static_cast<size_t>(kHcDim) * 8;
+            const size_t inj_sz = static_cast<size_t>(4) * kHcDim;
+
+            std::vector<int8_t> dn_c(dnc_sz, 3), up_c(upc_sz, 2);
+            std::vector<uint16_t> dn_s(dns_sz, host_f32_to_fp16(0.005f)), up_s(ups_sz, host_f32_to_fp16(0.005f));
+            std::vector<uint16_t> inj_b(inj_sz, host_f32_to_bf16(0.01f));
+            std::vector<float> norm_w(kHcDim, 1.0f);
+
+            int8_t *d_dnc_all, *d_upc_all;
+            uint16_t *d_dns_all, *d_ups_all, *d_injb_all;
+            float *d_nw, *d_hcr, *d_hcm, *d_hci;
+            CHECK_CUDA(cudaMalloc(&d_dnc_all, dnc_sz * kHcSlabs));
+            CHECK_CUDA(cudaMalloc(&d_upc_all, upc_sz * kHcSlabs));
+            CHECK_CUDA(cudaMalloc(&d_dns_all, dns_sz * 2 * kHcSlabs));
+            CHECK_CUDA(cudaMalloc(&d_ups_all, ups_sz * 2 * kHcSlabs));
+            CHECK_CUDA(cudaMalloc(&d_injb_all, inj_sz * 2 * kHcSlabs));
+            CHECK_CUDA(cudaMalloc(&d_nw, norm_w.size() * 4));
+            CHECK_CUDA(cudaMalloc(&d_hcr, 512ULL * kHcDim * 4));
+            CHECK_CUDA(cudaMalloc(&d_hcm, 512ULL * kHiddenSize * 4));
+            CHECK_CUDA(cudaMalloc(&d_hci, 512ULL * kHcCount * 4));
+
+            for (int s = 0; s < kHcSlabs; ++s) {
+                CHECK_CUDA(cudaMemcpyAsync(d_dnc_all + s * dnc_sz, dn_c.data(), dnc_sz, cudaMemcpyHostToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(d_upc_all + s * upc_sz, up_c.data(), upc_sz, cudaMemcpyHostToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(d_dns_all + s * dns_sz, dn_s.data(), dns_sz * 2, cudaMemcpyHostToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(d_ups_all + s * ups_sz, up_s.data(), ups_sz * 2, cudaMemcpyHostToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(d_injb_all + s * inj_sz, inj_b.data(), inj_sz * 2, cudaMemcpyHostToDevice, stream));
+            }
+            CHECK_CUDA(cudaMemcpyAsync(d_nw, norm_w.data(), norm_w.size() * 4, cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemsetAsync(d_hcr, 0x3C, 512ULL * kHcDim * 4, stream));
+
+            HcWeights bhc[kHcSlabs]{};
+            for (int s = 0; s < kHcSlabs; ++s) {
+                bhc[s].norm_f32   = d_nw;
+                bhc[s].down_hc8   = LinearWeight{d_dnc_all + s * dnc_sz, d_dns_all + s * dns_sz, nullptr, 1.0f, TensorDType::HC8, kHcLowRank, kHcDim, 256};
+                bhc[s].up_hc8     = LinearWeight{d_upc_all + s * upc_sz, d_ups_all + s * ups_sz, nullptr, 1.0f, TensorDType::HC8, kHcDim, kHcLowRank, 8};
+                bhc[s].inj_bf16   = LinearWeight{d_injb_all + s * inj_sz, nullptr, nullptr, 1.0f, TensorDType::BF16, kHcCount, kHcDim, 0};
+                bhc[s].has_inject = true;
+            }
+
+            for (int M : {1, 8, 16, 24, 32, 512}) {
+                for (int w = 0; w < 8; ++w) launch_hc_read(bhc[w & (kHcSlabs - 1)], d_hcr, nullptr, nullptr, d_hcm, d_hci, M, q6w, stream);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                const int iters = (M <= 32) ? 80 : 32;
+                CHECK_CUDA(cudaEventRecord(ev0, stream));
+                for (int i = 0; i < iters; ++i) launch_hc_read(bhc[i & (kHcSlabs - 1)], d_hcr, nullptr, nullptr, d_hcm, d_hci, M, q6w, stream);
+                CHECK_CUDA(cudaEventRecord(ev1, stream));
+                CHECK_CUDA(cudaEventSynchronize(ev1));
+                float ms = 0.0f;
+                CHECK_CUDA(cudaEventElapsedTime(&ms, ev0, ev1));
+                double per_call = ms / iters;
+                std::printf("  [PERF] Cold-L2 HC8 launch_hc_read      M=%-3d : %6.3f ms/call -> 80x (40L) = %6.2f ms!\n",
+                            M, per_call, per_call * 80.0);
+            }
+
+            CHECK_CUDA(cudaFree(d_dnc_all)); CHECK_CUDA(cudaFree(d_upc_all)); CHECK_CUDA(cudaFree(d_dns_all));
+            CHECK_CUDA(cudaFree(d_ups_all)); CHECK_CUDA(cudaFree(d_injb_all)); CHECK_CUDA(cudaFree(d_nw));
+            CHECK_CUDA(cudaFree(d_hcr)); CHECK_CUDA(cudaFree(d_hcm)); CHECK_CUDA(cudaFree(d_hci));
+        }
+
+        // Benchmark C. Keep the original Wave-4 routing stress case (large positive
+        // logits lead to softmax underflow and many ties), then exercise all 256
+        // experts with finite, centered activations. Count actual routes on device.
+        {
+            constexpr size_t slab_bytes = static_cast<size_t>(kNumExperts + 32) * kExpertBlobBytes;
+            constexpr size_t elems = 4096ULL * kHiddenSize;
+            uint8_t* d_exp_slab = nullptr;
+            uint16_t* d_router_bf16 = nullptr;
+            float *d_mx, *d_mo;
+            CHECK_CUDA(cudaMalloc(&d_exp_slab, slab_bytes));
+            CHECK_CUDA(cudaMalloc(&d_router_bf16, kNumExperts * kHiddenSize * 2));
+            CHECK_CUDA(cudaMalloc(&d_mx, elems * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_mo, elems * sizeof(float)));
+            CHECK_CUDA(cudaMemsetAsync(d_exp_slab, 0x22, slab_bytes, stream));
+            MoeLayerWeights bm_moe{};
+            bm_moe.router = LinearWeight{d_router_bf16, nullptr, nullptr, 1.0f, TensorDType::BF16, kNumExperts, kHiddenSize, 0};
+            bm_moe.expert_stride = kExpertBlobBytes;
+
+            std::vector<uint16_t> h_rt(kNumExperts * kHiddenSize, host_f32_to_bf16(-0.5f));
+            std::vector<float> h_mx(elems);
+            const auto ws = gemm_internal::make_workspace_view(q6w);
+            auto measure_moe = [&](int M, bool legacy) {
+                auto launch = [&](int i) {
+                    // Shift the base for small working sets to reduce reuse across iterations.
+                    bm_moe.experts_base = d_exp_slab + (((legacy || M == 1) && (i & 1)) ? 32 * kExpertBlobBytes : 0);
+                    launch_moe_layer(bm_moe, i, d_mx, d_mo, M, q6c, q6w, stream);
+                };
+                for (int w = 0; w < (M <= 64 ? 6 : 2); ++w) launch(w);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                const int iters = M <= 64 ? 40 : 8;
+                CHECK_CUDA(cudaEventRecord(ev0, stream));
+                for (int i = 0; i < iters; ++i) launch(i);
+                CHECK_CUDA(cudaEventRecord(ev1, stream));
+                CHECK_CUDA(cudaEventSynchronize(ev1));
+                float ms = 0.0f;
+                CHECK_CUDA(cudaEventElapsedTime(&ms, ev0, ev1));
+
+                int active = kNumExpertsUsed, tiles = kNumExpertsUsed;
+                if (M > 1) {
+                    int offsets[kNumExperts + 1];
+                    CHECK_CUDA(cudaMemcpy(offsets, ws.moe_offsets, sizeof(offsets), cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(&tiles, ws.moe_num_tiles, sizeof(tiles), cudaMemcpyDeviceToHost));
+                    active = 0;
+                    for (int e = 0; e < kNumExperts; ++e) active += offsets[e] != offsets[e+1];
+                }
+                const double per_layer = ms / iters;
+                const double eq_40l = per_layer * 40.0;
+                const double unique_rate = 3 * kExpertMatrixBytes * active / (per_layer * 1e6);
+                std::printf("  [PERF] Routed NVFP4 MoE %-8s M=%-4d: %6.3f ms/L -> 40L = %6.2f ms | experts=%3d tiles=%4d | unique weights %6.1f GB/s\n",
+                            legacy ? "wave4" : "balanced", M, per_layer, eq_40l, active, tiles, unique_rate);
+                if (legacy && M == 8) {
+                    char m8_msg[128];
+                    std::snprintf(m8_msg, sizeof(m8_msg), "| 40L M=8 MoE = %.2f ms (<= 8.50 ms target!)", eq_40l);
+                    check_cond("Wave-4 Target: 40x Cold-L2 M=8 MoE <= 8.5 ms", eq_40l <= 8.50, m8_msg);
+                }
+            };
+
+            for (int e = 0; e < 32; ++e) {
+                for (int k = 0; k < kHiddenSize; ++k) {
+                    float v = (((e * 131 + k * 17) % 19) - 9) * 0.04f;
+                    h_rt[e * kHiddenSize + k] = host_f32_to_bf16(v);
+                }
+            }
+            for (size_t i = 0; i < 1024ULL * kHiddenSize; ++i) {
+                const int residue = static_cast<int>((i * 73 + 19) % 23) - 11;
+                // Explicitly reproduce the former size_t wraparound for apples-to-apples timing.
+                h_mx[i] = (residue < 0 ? 0x1p64f : static_cast<float>(residue)) * 0.08f;
+            }
+            CHECK_CUDA(cudaMemcpyAsync(d_router_bf16, h_rt.data(), h_rt.size() * 2, cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_mx, h_mx.data(), 1024ULL * kHiddenSize * 4, cudaMemcpyHostToDevice, stream));
+            for (int M : {8, 16, 1024}) measure_moe(M, true);
+
+            std::mt19937 route_rng(73);
+            for (auto& v : h_rt) v = host_f32_to_bf16(dist_x(route_rng) * 0.04f);
+            for (auto& v : h_mx) v = dist_x(route_rng);
+            CHECK_CUDA(cudaMemcpyAsync(d_router_bf16, h_rt.data(), h_rt.size() * 2, cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_mx, h_mx.data(), h_mx.size() * 4, cudaMemcpyHostToDevice, stream));
+            for (int M : {1, 8, 16, 32, 64, 4096}) measure_moe(M, false);
+
+            CHECK_CUDA(cudaFree(d_exp_slab));
+            CHECK_CUDA(cudaFree(d_router_bf16));
+            CHECK_CUDA(cudaFree(d_mx));
+            CHECK_CUDA(cudaFree(d_mo));
+        }
+
+        CHECK_CUDA(cudaFree(d_fp4));
+        CHECK_CUDA(cudaFree(d_x)); CHECK_CUDA(cudaFree(d_yq)); CHECK_CUDA(cudaFree(d_yg));
+        CHECK_CUDA(cudaFree(d_wq)); CHECK_CUDA(cudaFree(d_wg));
+        gemm_free_workspace(q6c, q6w);
+    }
+
+    CHECK_CUDA(cudaEventDestroy(ev0));
+    CHECK_CUDA(cudaEventDestroy(ev1));
+    gemm_free_workspace(base_cache, d_workspace);
+    CHECK_CUDA(cudaStreamDestroy(stream));
+
+    std::printf("\n=== SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}

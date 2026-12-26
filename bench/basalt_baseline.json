@@ -1,0 +1,87 @@
+{
+  "engine": "basalt",
+  "version": "v0.10.0",
+  "model_file": "../models/Qwen4-35B-A3B-Uncensored-Basalt/Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt",
+  "model_alias": "qwen4-35b-a3b",
+  "hardware": {
+    "gpu": "NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU, sm_121a)",
+    "sm_count": 48,
+    "max_gpu_clock_mhz": 2346.0,
+    "cpu": "ARM64 20-core (10x Cortex-X925 @ 4.00 GHz + 10x Cortex-A725 @ 2.81 GHz)",
+    "unified_memory_gib": 120.28,
+    "lpddr5x_bus_bits": 256,
+    "lpddr5x_mem_clock_mhz": 8533.0,
+    "theoretical_dram_bw_gbps": 273.06,
+    "l2_cache_mib": 24.0,
+    "persisting_l2_max_mib": 18.0,
+    "cuda_driver": "13.5 (620.85.02)",
+    "nvcc_toolkit": "13.0 (V13.0.88)",
+    "host_compiler": "g++ (GCC) 16.1.1 20260430"
+  },
+  "measured_roofline": {
+    "uma_read_cudamalloc_gbps": 253.10,
+    "uma_read_peak_128mib_gbps": 265.28,
+    "uma_read_cudahostalloc_mapped_wc_gbps": 253.09,
+    "uma_read_cudahostalloc_mapped_gbps": 251.47,
+    "uma_read_cudahostregister_mapped_gbps": 131.29,
+    "uma_read_cudahostregister_readonly_error": 801,
+    "uma_read_cudamallocmanaged_gbps": 140.18,
+    "uma_copy_read_write_gbps": 217.05,
+    "l2_sustained_read_peak_gbps": 2059.61,
+    "tensor_core_nvfp4_ue4m3_tflops": 452.54,
+    "tensor_core_mxfp4_ue8m0_tflops": 413.69,
+    "tensor_core_mxfp8_ue8m0_tflops": 205.87,
+    "tensor_core_mxfp8x4_ue8m0_tflops": 228.46,
+    "tensor_core_int8_tops": 205.73,
+    "tensor_core_bf16_tflops": 104.56,
+    "raw_kernel_launch_pipelined_us": 1.59,
+    "cuda_graph_1node_pipelined_us": 2.45,
+    "cuda_graph_1node_launch_sync_us": 6.18,
+    "cuda_graph_64node_pipelined_us": 33.40,
+    "cuda_graph_320node_pipelined_us": 156.11,
+    "cuda_graph_320node_launch_sync_us": 161.72
+  },
+  "basalt_launch_config": {
+    "command": "../basalt/bin/basalt serve ../models/Qwen4-35B-A3B-Uncensored-Basalt/Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt --alias qwen4-35b-a3b --host 127.0.0.1 --port 8000 --max-context 1048576 --kv int8 --drafter dflash2 --spec 8 --ple-io ram --vram-reserve-mib 24576 --max-running 1 --fit-max-tokens --image-remote-only --totals-file off"
+  },
+  "basalt_memory_footprint": {
+    "cgroup_memory_gib": 55.2,
+    "nvidia_smi_gpu_proc_mib": 20415,
+    "weights_split": {
+      "total_gib": 47.0,
+      "cuda0_gib": 18.9,
+      "ram_experts_gib": 17.4,
+      "ngram_ple_table_gib": 10.7,
+      "kv_pool_cuda0_gib": 11.9
+    },
+    "system_ram_before_stop": {
+      "total_gib": 120,
+      "used_gib": 67,
+      "free_gib": 46,
+      "available_gib": 52
+    },
+    "system_ram_after_stop": {
+      "total_gib": 120,
+      "used_gib": 15,
+      "free_gib": 78,
+      "available_gib": 104,
+      "freed_unified_ram_gib": 52
+    }
+  },
+  "basalt_historical_metrics": {
+    "cold_load_time_s": 20.6,
+    "warm_load_time_s_range": [15.4, 17.5],
+    "prefill_tok_s_typical": 4894.0,
+    "prefill_tok_s_range": [3477.0, 5373.0],
+    "ttft_10k_cold_s": 2.2,
+    "ttft_41k_cold_s": 8.3,
+    "decode_short_chat_tok_s": 120.4,
+    "decode_reasoning_medium_tok_s": 170.3,
+    "decode_code_peak_tok_s": 268.0,
+    "decode_long_ctx_10k_11k_tok_s": 82.6,
+    "decode_long_ctx_40k_52k_tok_s": 100.2,
+    "dflash2_acc_pct_range": [42, 85],
+    "dflash2_dl_tokens_per_window_range": [1.7, 6.0],
+    "default_max_running_concurrency": 1
+  }
+}
