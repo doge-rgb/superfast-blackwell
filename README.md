@@ -2,7 +2,115 @@
 
 A C++20 and CUDA inference engine for the 33.12 GiB `Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt` pack with an embedded DFlash2 drafter. The build targets the ARM64 RTX Spark N1X (48 SMs, 24 MiB L2, 120 GiB unified memory) and produces native `sm_121a` code. It implements the pack reader, tokenizer, model, sampler, scheduler and HTTP server locally.
 
-**Measured December 26–27, 2026 on the benchmark build.** With both servers configured for 32 slots, Superfast reached 452.83 tok/s at C=32 versus 329.72 for Basalt v0.10.0. Peak memory was 24.58 GiB lower. Reusing the 32K prefix cut TTFT from 7,016 ms to 47 ms. Across 4K–32K, the speed ratio was 18.2–148.7× for reuse and 0.64–0.72× for cold prefill. Single-stream decode reached 0.77–0.87× Basalt throughput. [See the live measurements](#live-http-results).
+**Measured December 26–27, 2026 on `Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt` + DFlash2 (`sm_121a`, INT8 KV, `temperature=0`).**
+
+| Benchmark (Superfast vs Basalt v0.10.0) | Superfast | Basalt v0.10.0 | Speedup / Delta |
+|---|---:|---:|---:|
+| Ready time (matched 32-slot / default HTTP) | **8.45 s** / **8.40 s** (`1.12 s` in-process) | 21.10 s / 21.35 s | **2.50× – 2.54× faster** (`15×–20×` in-process) |
+| Peak unified memory (matched 32-slot / default) | **38.71 GiB** / **39.00 GiB** | 63.29 GiB / 56.43 GiB | **-24.58 GiB** / **-17.43 GiB** |
+| Prefix-cached prefill (4K / 16K / 32K, matched) | **91.7K** / **351.7K** / **687.1K tok/s** (`44–47 ms` TTFT) | 5.03K / 4.74K / 4.62K tok/s (`0.81–7.02 s` TTFT) | **18.23× / 74.16× / 148.74× faster** |
+| Cold prefill (512 tokens, matched) | **2,166.4 tok/s** (`255 ms`) | 1,606.5 tok/s (`344 ms`) | **1.35× faster** |
+| Cold prefill (4K / 16K / 32K, matched) | 3,597 / 3,555 / 3,062 tok/s | **5,011 / 5,531 / 4,412 tok/s** | 0.72× / 0.64× / 0.69× |
+| C=32 concurrent aggregate throughput (vs Basalt default 1-slot) | **450.33 tok/s** | 130.03 tok/s | **3.46× faster** (`574.5 tok/s` @ C=64 CLI) |
+| C=32 concurrent aggregate throughput (matched 32-slot) | **452.83 tok/s** | 329.72 tok/s | **1.37× faster** |
+| Single-stream uncached decode (5 suites, matched) | 84.7 – 205.9 tok/s | **102.6 – 243.5 tok/s** | 0.77× – 0.87× |
+| Deterministic accuracy (`temp=0`, incl. 16.5K needle) | **5 / 5 PASS** | **5 / 5 PASS** | 100% parity |
+
+## Live HTTP benchmark vs Basalt v0.10.0
+
+All rates are tokens per second. Throughput ratios divide Superfast by Basalt. Startup ratios divide Basalt time by Superfast time. Both runs use Basalt v0.10.0 with DFlash2 and `--spec 8`, and Superfast with the hybrid planner and `--spec 24`. The tables show target prompt lengths. Both servers received 553, 4,098, 16,244, 32,424 cold tokens at the four settings. The long decode fixture used 12,170 prompt tokens. Each server completed all 61 simultaneous-client requests across the five concurrency levels in each comparison.
+
+Superfast was faster on the 512-token cold workload and slower on all three longer cold workloads. Only the 4K–32K prefix reuse tests exceeded 10× Basalt throughput. The matched 32K reuse request reported 32,396 cached tokens out of 32,414 on Superfast and 0 on Basalt. The ratio reflects the actual cache behavior of each server. New documents require cold prefill.
+
+### Matched admission with 32 slots and a 32,768-token context
+
+[Paired report](bench/results/head_to_head_20261226_235209.md) · [Superfast JSON](bench/results/superfast_http_20261226_235209.json) · [Basalt JSON](bench/results/basalt_http_20261226_235209.json)
+
+Both servers passed 5/5 deterministic checks, including the 16,537-token retrieval prompt.
+
+| Metric | Superfast | Basalt | Comparison |
+|---|---:|---:|---:|
+| Ready time (s) | 8.451 | 21.103 | 2.50× |
+| Peak memory (GiB) | 38.71 | 63.29 | -24.58 GiB |
+
+| Prompt | Mode | TTFT ms SF / Basalt | SF tok/s | Basalt tok/s | Ratio |
+|---:|---|---:|---:|---:|---:|
+| 512 | Cold | 255.3 / 344.2 | 2,166.4 | 1,606.5 | 1.35× |
+| 512 | Reuse | 44.3 / 330.6 | 12,181.5 | 1,633.3 | 7.46× |
+| 4,096 | Cold | 1,139.4 / 817.8 | 3,596.7 | 5,011.2 | 0.72× |
+| 4,096 | Reuse | 44.5 / 811.8 | 91,702.3 | 5,030.6 | 18.23× |
+| 16,384 | Cold | 4,569.9 / 2,936.8 | 3,554.6 | 5,531.3 | 0.64× |
+| 16,384 | Reuse | 46.2 / 3,423.1 | 351,689.9 | 4,742.5 | 74.16× |
+| 32,768 | Cold | 10,590.2 / 7,348.5 | 3,061.7 | 4,412.3 | 0.69× |
+| 32,768 | Reuse | 47.2 / 7,016.3 | 687,128.8 | 4,619.8 | 148.74× |
+
+| Single stream | SF tok/s | Basalt tok/s | Ratio |
+|---|---:|---:|---:|
+| `short_chat` | 88.07 | 114.66 | 0.77× |
+| `long_code` | 122.68 | 146.78 | 0.84× |
+| `structured_json_sql` | 122.56 | 140.73 | 0.87× |
+| `reasoning` | 205.90 | 243.47 | 0.85× |
+| `long_ctx_12k_decode` | 84.69 | 102.64 | 0.83× |
+
+| Clients | SF end to end | Basalt end to end | Ratio | SF decode | Basalt decode |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 133.58 | 148.15 | 0.90× | 138.67 | 165.26 |
+| 4 | 158.36 | 215.80 | 0.73× | 160.36 | 224.34 |
+| 8 | 235.88 | 251.27 | 0.94× | 238.73 | 256.38 |
+| 16 | 325.36 | 296.58 | 1.10× | 326.53 | 320.87 |
+| 32 | 452.83 | 329.72 | 1.37× | 454.39 | 356.85 |
+
+### Default deployment with 32 Superfast slots and one Basalt slot
+
+[Paired report](bench/results/head_to_head_20261226_235717.md) · [Superfast JSON](bench/results/superfast_http_20261226_235717.json) · [Basalt JSON](bench/results/basalt_http_20261226_235717.json)
+
+Both servers passed 5/5 deterministic checks, including the 16,537-token retrieval prompt.
+
+| Metric | Superfast | Basalt | Comparison |
+|---|---:|---:|---:|
+| Ready time (s) | 8.400 | 21.350 | 2.54× |
+| Peak memory (GiB) | 39.00 | 56.43 | -17.43 GiB |
+
+| Prompt | Mode | TTFT ms SF / Basalt | SF tok/s | Basalt tok/s | Ratio |
+|---:|---|---:|---:|---:|---:|
+| 512 | Cold | 258.7 / 334.6 | 2,137.4 | 1,652.7 | 1.29× |
+| 512 | Reuse | 43.5 / 396.2 | 12,408.7 | 1,362.8 | 9.11× |
+| 4,096 | Cold | 1,132.0 / 893.5 | 3,620.3 | 4,586.7 | 0.79× |
+| 4,096 | Reuse | 44.4 / 908.4 | 91,928.2 | 4,495.8 | 20.45× |
+| 16,384 | Cold | 4,555.8 / 3,009.4 | 3,565.6 | 5,397.8 | 0.66× |
+| 16,384 | Reuse | 44.3 / 3,524.4 | 366,379.0 | 4,606.1 | 79.54× |
+| 32,768 | Cold | 10,522.8 / 7,105.6 | 3,081.3 | 4,563.1 | 0.68× |
+| 32,768 | Reuse | 47.3 / 7,206.7 | 684,878.1 | 4,497.8 | 152.27× |
+
+| Single stream | SF tok/s | Basalt tok/s | Ratio |
+|---|---:|---:|---:|
+| `short_chat` | 85.02 | 115.09 | 0.74× |
+| `long_code` | 126.62 | 147.20 | 0.86× |
+| `structured_json_sql` | 117.10 | 140.72 | 0.83× |
+| `reasoning` | 203.08 | 246.23 | 0.82× |
+| `long_ctx_12k_decode` | 81.42 | 102.88 | 0.79× |
+
+| Clients | SF end to end | Basalt end to end | Ratio | SF decode | Basalt decode |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 137.41 | 139.75 | 0.98× | 143.00 | 166.32 |
+| 4 | 158.61 | 136.01 | 1.17× | 160.10 | 140.45 |
+| 8 | 235.94 | 133.57 | 1.77× | 237.36 | 135.37 |
+| 16 | 324.84 | 134.08 | 2.42× | 326.06 | 134.76 |
+| 32 | 450.33 | 130.03 | 3.46× | 451.28 | 130.53 |
+
+### Matched server timings
+
+The two servers count work differently. Superfast excludes the first token from decode steps. Basalt reports tokens covered by its decode windows, which can differ from its total completion count. These diagnostics use each server's own predicted time, divided by its step or window count. The throughput comparisons above use client-observed timings.
+
+| Workload | SF steps | Tokens/step | ms/step | Basalt windows | Tokens/window | ms/window |
+|---|---:|---:|---:|---:|---:|---:|
+| `short_chat` | 104 | 2.45 | 27.85 | 115 | 2.23 | 19.62 |
+| `long_code` | 215 | 3.57 | 29.08 | 251 | 3.06 | 20.96 |
+| `structured_json_sql` | 163 | 3.92 | 31.99 | 203 | 3.15 | 22.54 |
+| `reasoning` | 119 | 6.45 | 31.30 | 133 | 5.65 | 23.91 |
+| `long_ctx_12k_decode` | 209 | 2.44 | 28.87 | 254 | 2.02 | 19.76 |
+
+Basalt led in all five single-stream workloads. Superfast emitted more tokens per step than Basalt reported per window on each fixture. Its 27.85–31.99 ms steps took longer than Basalt’s 19.62–23.91 ms windows.
 
 ## Agent clients
 
@@ -122,102 +230,6 @@ python3 bench/summarize_recall.py build/recall.tsv -o bench/results/draft_recall
 Cold prefill uses a fresh prompt prefix. It does not flush the OS file cache. Reuse tests change the final question after a warm-up request. Effective cached throughput divides total prompt tokens by time to first token (TTFT), including cached tokens. Decoding excludes the first token and its latency. Aggregate end-to-end throughput includes queueing and prompt processing. Each concurrency level starts simultaneous clients and requests up to 256 generated tokens per client. Peak memory is the highest of sampled process RSS, GPU allocation and the system memory delta. These measurements overlap on UMA. Adding them would double count shared memory. Each table reports one run per configuration, with no claim of statistical significance.
 
 The published HTTP comparisons ran with matching limits first and then with deployment defaults. Basalt ran first in each pair. Device read bandwidth immediately before each pair measured 256.58 and 258.05 GB/s respectively. Clocks varied under load. The [verification record](bench/results/verification.json) includes executable hashes, disassembly hashes and five-second GPU samples summarized at 70% utilization or higher. The final measurements use a forced rebuild after the Q6_K source changed during an earlier compilation. A second build produced the same Superfast device disassembly.
-
-## Live HTTP results
-
-All rates are tokens per second. Throughput ratios divide Superfast by Basalt. Startup ratios divide Basalt time by Superfast time. Both runs use Basalt v0.10.0 with DFlash2 and `--spec 8`, and Superfast with the hybrid planner and `--spec 24`. The tables show target prompt lengths. Both servers received 553, 4,098, 16,244, 32,424 cold tokens at the four settings. The long decode fixture used 12,170 prompt tokens. Each server completed all 61 simultaneous-client requests across the five concurrency levels in each comparison.
-
-Superfast was faster on the 512-token cold workload and slower on all three longer cold workloads. Only the 4K–32K prefix reuse tests exceeded 10× Basalt throughput. The matched 32K reuse request reported 32,396 cached tokens out of 32,414 on Superfast and 0 on Basalt. The ratio reflects the actual cache behavior of each server. New documents require cold prefill.
-
-### Matched admission with 32 slots and a 32,768-token context
-
-[Paired report](bench/results/head_to_head_20261226_235209.md) · [Superfast JSON](bench/results/superfast_http_20261226_235209.json) · [Basalt JSON](bench/results/basalt_http_20261226_235209.json)
-
-Both servers passed 5/5 deterministic checks, including the 16,537-token retrieval prompt.
-
-| Metric | Superfast | Basalt | Comparison |
-|---|---:|---:|---:|
-| Ready time (s) | 8.451 | 21.103 | 2.50× |
-| Peak memory (GiB) | 38.71 | 63.29 | -24.58 GiB |
-
-| Prompt | Mode | TTFT ms SF / Basalt | SF tok/s | Basalt tok/s | Ratio |
-|---:|---|---:|---:|---:|---:|
-| 512 | Cold | 255.3 / 344.2 | 2,166.4 | 1,606.5 | 1.35× |
-| 512 | Reuse | 44.3 / 330.6 | 12,181.5 | 1,633.3 | 7.46× |
-| 4,096 | Cold | 1,139.4 / 817.8 | 3,596.7 | 5,011.2 | 0.72× |
-| 4,096 | Reuse | 44.5 / 811.8 | 91,702.3 | 5,030.6 | 18.23× |
-| 16,384 | Cold | 4,569.9 / 2,936.8 | 3,554.6 | 5,531.3 | 0.64× |
-| 16,384 | Reuse | 46.2 / 3,423.1 | 351,689.9 | 4,742.5 | 74.16× |
-| 32,768 | Cold | 10,590.2 / 7,348.5 | 3,061.7 | 4,412.3 | 0.69× |
-| 32,768 | Reuse | 47.2 / 7,016.3 | 687,128.8 | 4,619.8 | 148.74× |
-
-| Single stream | SF tok/s | Basalt tok/s | Ratio |
-|---|---:|---:|---:|
-| `short_chat` | 88.07 | 114.66 | 0.77× |
-| `long_code` | 122.68 | 146.78 | 0.84× |
-| `structured_json_sql` | 122.56 | 140.73 | 0.87× |
-| `reasoning` | 205.90 | 243.47 | 0.85× |
-| `long_ctx_12k_decode` | 84.69 | 102.64 | 0.83× |
-
-| Clients | SF end to end | Basalt end to end | Ratio | SF decode | Basalt decode |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 133.58 | 148.15 | 0.90× | 138.67 | 165.26 |
-| 4 | 158.36 | 215.80 | 0.73× | 160.36 | 224.34 |
-| 8 | 235.88 | 251.27 | 0.94× | 238.73 | 256.38 |
-| 16 | 325.36 | 296.58 | 1.10× | 326.53 | 320.87 |
-| 32 | 452.83 | 329.72 | 1.37× | 454.39 | 356.85 |
-
-### Default deployment with 32 Superfast slots and one Basalt slot
-
-[Paired report](bench/results/head_to_head_20261226_235717.md) · [Superfast JSON](bench/results/superfast_http_20261226_235717.json) · [Basalt JSON](bench/results/basalt_http_20261226_235717.json)
-
-Both servers passed 5/5 deterministic checks, including the 16,537-token retrieval prompt.
-
-| Metric | Superfast | Basalt | Comparison |
-|---|---:|---:|---:|
-| Ready time (s) | 8.400 | 21.350 | 2.54× |
-| Peak memory (GiB) | 39.00 | 56.43 | -17.43 GiB |
-
-| Prompt | Mode | TTFT ms SF / Basalt | SF tok/s | Basalt tok/s | Ratio |
-|---:|---|---:|---:|---:|---:|
-| 512 | Cold | 258.7 / 334.6 | 2,137.4 | 1,652.7 | 1.29× |
-| 512 | Reuse | 43.5 / 396.2 | 12,408.7 | 1,362.8 | 9.11× |
-| 4,096 | Cold | 1,132.0 / 893.5 | 3,620.3 | 4,586.7 | 0.79× |
-| 4,096 | Reuse | 44.4 / 908.4 | 91,928.2 | 4,495.8 | 20.45× |
-| 16,384 | Cold | 4,555.8 / 3,009.4 | 3,565.6 | 5,397.8 | 0.66× |
-| 16,384 | Reuse | 44.3 / 3,524.4 | 366,379.0 | 4,606.1 | 79.54× |
-| 32,768 | Cold | 10,522.8 / 7,105.6 | 3,081.3 | 4,563.1 | 0.68× |
-| 32,768 | Reuse | 47.3 / 7,206.7 | 684,878.1 | 4,497.8 | 152.27× |
-
-| Single stream | SF tok/s | Basalt tok/s | Ratio |
-|---|---:|---:|---:|
-| `short_chat` | 85.02 | 115.09 | 0.74× |
-| `long_code` | 126.62 | 147.20 | 0.86× |
-| `structured_json_sql` | 117.10 | 140.72 | 0.83× |
-| `reasoning` | 203.08 | 246.23 | 0.82× |
-| `long_ctx_12k_decode` | 81.42 | 102.88 | 0.79× |
-
-| Clients | SF end to end | Basalt end to end | Ratio | SF decode | Basalt decode |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 137.41 | 139.75 | 0.98× | 143.00 | 166.32 |
-| 4 | 158.61 | 136.01 | 1.17× | 160.10 | 140.45 |
-| 8 | 235.94 | 133.57 | 1.77× | 237.36 | 135.37 |
-| 16 | 324.84 | 134.08 | 2.42× | 326.06 | 134.76 |
-| 32 | 450.33 | 130.03 | 3.46× | 451.28 | 130.53 |
-
-### Matched server timings
-
-The two servers count work differently. Superfast excludes the first token from decode steps. Basalt reports tokens covered by its decode windows, which can differ from its total completion count. These diagnostics use each server's own predicted time, divided by its step or window count. The throughput comparisons above use client-observed timings.
-
-| Workload | SF steps | Tokens/step | ms/step | Basalt windows | Tokens/window | ms/window |
-|---|---:|---:|---:|---:|---:|---:|
-| `short_chat` | 104 | 2.45 | 27.85 | 115 | 2.23 | 19.62 |
-| `long_code` | 215 | 3.57 | 29.08 | 251 | 3.06 | 20.96 |
-| `structured_json_sql` | 163 | 3.92 | 31.99 | 203 | 3.15 | 22.54 |
-| `reasoning` | 119 | 6.45 | 31.30 | 133 | 5.65 | 23.91 |
-| `long_ctx_12k_decode` | 209 | 2.44 | 28.87 | 254 | 2.02 | 19.76 |
-
-Basalt led in all five single-stream workloads. Superfast emitted more tokens per step than Basalt reported per window on each fixture. Its 27.85–31.99 ms steps took longer than Basalt’s 19.62–23.91 ms windows.
 
 ### Change since the first pass
 
