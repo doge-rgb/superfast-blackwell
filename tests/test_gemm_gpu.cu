@@ -1569,6 +1569,109 @@ int main() {
     CHECK_CUDA(cudaEventCreate(&ev0));
     CHECK_CUDA(cudaEventCreate(&ev1));
 
+    // The center scores tie at rows 0, 1, 2, but rows 1 and 2 have
+    // strictly higher exact scores. Sparse inputs force a dense fallback.
+    {
+        constexpr int vocab = 32768;
+        std::vector<HostQ8_0> w(vocab * 64);
+        uint32_t state = 17;
+        for (int i = 0; i < vocab * 64; ++i) {
+            auto& b = w[i];
+            const int row = i / 64;
+            b.d = i % 64 == 63 ? 1 : host_f32_to_fp16(row > 2 && (i & 1) ? -0.012f : 0.012f);
+            for (auto& q : b.qs) {
+                state = state * 1664525u + 1013904223u;
+                q = row < 3 ? (row == 0 ? 112 : 127) :
+                    (i % 64 == 0 ? 0 : static_cast<int>(state >> 24) - 128);
+            }
+        }
+        uint8_t* raw;
+        CHECK_CUDA(cudaMalloc(&raw, w.size() * sizeof(HostQ8_0)));
+        CHECK_CUDA(cudaMemcpyAsync(raw, w.data(), w.size() * sizeof(HostQ8_0), cudaMemcpyHostToDevice, stream));
+        ModelWeights model{};
+        model.lm_head = {raw, nullptr, nullptr, 1.0f, TensorDType::Q8_0, vocab, kHiddenSize, 0};
+        GemmWeightCache* cache = nullptr;
+        void* workspace = nullptr;
+        const bool ready = gemm_init_workspace(model, 16, &cache, &workspace, nullptr, stream);
+        check_cond("Q8 target bound cache", ready && cache && cache->target_bounds.source == raw);
+        if (ready && cache) {
+            float* x;
+            int32_t* out;
+            CHECK_CUDA(cudaMalloc(&x, 16 * kHiddenSize * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&out, 16 * sizeof(int32_t)));
+            std::vector<float> h(16 * kHiddenSize);
+            // Replay the same captured graph through sparse, dense and memo paths.
+            cudaGraph_t graph;
+            cudaGraphExec_t replay;
+            CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            launch_lm_head_argmax(model.lm_head, x, out, 8, cache, workspace, stream);
+            CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
+            CHECK_CUDA(cudaGraphInstantiate(&replay, graph, 0));
+            CHECK_CUDA(cudaGraphDestroy(graph));
+            auto check = [&](int rows, const char* label, int first, bool full, bool hit = false) {
+                CHECK_CUDA(cudaMemcpyAsync(x, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+                std::vector<int32_t> expected(rows), actual(rows);
+                cache->target_bounds.source = nullptr;
+                launch_lm_head_argmax(model.lm_head, x, out, rows, cache, workspace, stream);
+                CHECK_CUDA(cudaMemcpyAsync(expected.data(), out, rows * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                cache->target_bounds.source = raw;
+                if (rows == 8) CHECK_CUDA(cudaGraphLaunch(replay, stream));
+                else launch_lm_head_argmax(model.lm_head, x, out, rows, cache, workspace, stream);
+                gemm_internal::TargetBoundsPass pass{};
+                CHECK_CUDA(cudaMemcpyAsync(&pass, cache->ws_host.head_part_sumexp, sizeof(pass),
+                                           cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaMemcpyAsync(actual.data(), out, rows * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                bool ok = actual == expected && (first < 0 || actual[0] == first);
+                ok &= bool(pass.full) == full && (pass.norm[0] < 0) == hit;
+                if (rows == 1) ok &= pass.seed[0] == 0 && pass.count[0] == 3;
+                check_cond(label, ok);
+            };
+            std::fill_n(h.data(), kHiddenSize, 1.0f);
+            check(1, "Q8 target corrects coarse winner and breaks exact tie", 1, false);
+            for (int j = 0; j < kHiddenSize; ++j) {
+                const auto& b = w[771 * 64 + j / 32];
+                h[15 * kHiddenSize + j] = b.qs[j % 32] * host_fp16_to_f32(b.d);
+            }
+            check(16, "Q8 target signed codes, signed scales and zero ties", 1, false);
+            check(8, "Q8 target sparse graph replay", 1, false);
+            std::fill(h.begin(), h.end(), 0.0f);
+            h[0] = 1.0f;
+            check(8, "Q8 target dense fallback", 1, true);
+            check(8, "Q8 target repeated input", 1, false, true);
+            const uint4* different_head = reinterpret_cast<const uint4*>(raw);
+            CHECK_CUDA(cudaMemcpyAsync(&cache->ws_host.target_memo->frags, &different_head,
+                                       sizeof(different_head), cudaMemcpyHostToDevice, stream));
+            check(8, "Q8 target repeated input with different weight identity", 1, true);
+            h[0] = -1.0f;
+            check(8, "Q8 target changed code at identical scale", 3, true);
+            std::fill_n(h.data(), kHiddenSize, 0x1p-30f);
+            check(4, "Q8 target tiny scale fallback", 1, true);
+            std::fill_n(h.data(), kHiddenSize, 0x1p100f);
+            check(4, "Q8 target huge scale fallback", 1, true);
+            std::fill_n(h.data(), kHiddenSize, 1.0f);
+            h[0] = INFINITY;
+            check(4, "Q8 target nonfinite activation scale fallback", -1, true);
+            CHECK_CUDA(cudaGraphExecDestroy(replay));
+            gemm_free_workspace(cache, workspace);
+            cache = nullptr;
+            workspace = nullptr;
+            w.back().d = 0x7c00; // FP16 infinity in the last vocabulary row.
+            CHECK_CUDA(cudaMemcpyAsync(raw + (w.size() - 1) * sizeof(HostQ8_0), &w.back(),
+                                       sizeof(HostQ8_0), cudaMemcpyHostToDevice, stream));
+            if (gemm_init_workspace(model, 16, &cache, &workspace, nullptr, stream) && cache) {
+                h[0] = 1.0f;
+                check(4, "Q8 target nonfinite weight scale fallback", -1, true);
+            } else {
+                check_cond("Q8 target workspace reinitialization", false);
+            }
+            CHECK_CUDA(cudaFree(x));
+            CHECK_CUDA(cudaFree(out));
+        }
+        gemm_free_workspace(cache, workspace);
+        CHECK_CUDA(cudaFree(raw));
+    }
+
     // Benchmark A: Exact Q8_0 head and NVFP4 DFlash2 screen (65,536 x 2048 -> >5.8x L2 cache!)
     // Compare the fused argmax with uncached Q8_0 and time both heads.
     {
@@ -1673,7 +1776,7 @@ int main() {
             double avg_ms = ms / iters;
             double full_248k_est_ms = avg_ms * (static_cast<double>(kVocabSize) / kBenchVocab);
             double gbps   = (static_cast<double>(head_bytes) * iters) / (ms * 1e6);
-            std::printf("  [PERF] Exact Q8_0 IMMA LM-Head Argmax M=%-2d : %5.3f ms (248K eq %5.3f ms = %5.3f ms/tok) | %6.1f GB/s\n",
+            std::printf("  [PERF] Exact Q8_0 IMMA LM-Head Argmax M=%-2d : %5.3f ms (248K eq %5.3f ms = %5.3f ms/tok) | %6.1f effective Q8 GB/s\n",
                         M, avg_ms, full_248k_est_ms, full_248k_est_ms / M, gbps);
         }
 

@@ -316,6 +316,75 @@ bool cache_draft_projections(const DFlash2Weights& df, GemmWeightCache& cache, c
     return cudaGetLastError() == cudaSuccess;
 }
 
+// A signed Q8 code q is approximated by (q & ~15) + 7. Store its
+// high nibble in the same lane order as the original IMMA fragments.
+__global__ void pack_target_centers(const uint4* __restrict__ full, uint2* __restrict__ centers) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint4 w = full[i];
+    constexpr unsigned mask = 0xf0f0f0f0u;
+    centers[i] = make_uint2((w.x & mask) | ((w.y & mask) >> 4),
+                            (w.z & mask) | ((w.w & mask) >> 4));
+}
+
+// Bound the error of the entire rounded, 64-block FP32 calculation.
+// W, C and X denote the scaled Q8 row, its center and the Q8 input.
+// Integer dots are exact. Including the rounded scale product, each
+// dot accumulation has error <= gamma_65 ||W|| ||X|| (or C instead
+// of W), where gamma_65 < 4e-6. Hence the two computed logits differ
+// by <= [(1+gamma_65)||W-C|| + 2 gamma_65 ||W||] ||X||. All norms
+// sum nonnegative terms with < 16 rounding steps per path, including
+// sqrt. The 1.001 factor covers their rounding and the final additions.
+__global__ void target_error_norms(const BlockQ8_0* __restrict__ raw, float* __restrict__ radius,
+                                   int* __restrict__ invalid) {
+    const int row = blockIdx.x * 4 + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    float w2 = 0.0f, e2 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const auto& b = raw[row * 64 + i * 32 + lane];
+        const float d = fp16_bits_to_f32(b.d);
+        if (!isfinite(d)) atomicExch(invalid, 1);
+        int w = 0, e = 0;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int q = b.qs[j];
+            const int r = (q & 15) - 7;
+            w += q * q;
+            e += r * r;
+        }
+        w2 = fmaf(float(w), d * d, w2);
+        e2 = fmaf(float(e), d * d, e2);
+    }
+    const float wn = sqrtf(warp_reduce_sum(w2));
+    const float en = sqrtf(warp_reduce_sum(e2));
+    if (!lane) radius[row] = 1.001f * (en + 0x1p-14f * wn);
+}
+
+bool prepare_target_bounds(const LinearWeight& w, GemmWeightCache& cache, cudaStream_t stream) {
+    if (w.dtype != TensorDType::Q8_0 || w.cols != kHiddenSize || w.rows < 32768 ||
+        w.rows > 262144 || w.rows % 128) return true;
+    const auto* sw = cache.find_q80(w.data);
+    if (!sw) return true;
+    const size_t packed = static_cast<size_t>(w.rows) * kHiddenSize / 2;
+    uint8_t* slab = nullptr;
+    const auto err = cudaMalloc(&slab, packed + w.rows * sizeof(float) + sizeof(int));
+    if (err == cudaErrorMemoryAllocation) {
+        cudaGetLastError();
+        return true;
+    }
+    if (err != cudaSuccess) return false;
+    cache.device_allocs.push_back(slab);
+    auto* centers = reinterpret_cast<uint2*>(slab);
+    auto* radius = reinterpret_cast<float*>(slab + packed);
+    auto* invalid = reinterpret_cast<int*>(radius + w.rows);
+    if (cudaMemsetAsync(invalid, 0, sizeof(int), stream) != cudaSuccess) return false;
+    pack_target_centers<<<w.rows / 2, 256, 0, stream>>>(sw->frags, centers);
+    target_error_norms<<<w.rows / 4, 128, 0, stream>>>(
+        static_cast<const BlockQ8_0*>(w.data), radius, invalid);
+    cache.target_bounds = {w.data, w.rows, centers, radius, invalid};
+    return cudaGetLastError() == cudaSuccess;
+}
+
 struct PendingLinear {
     const LinearWeight* w;
 };
@@ -485,6 +554,10 @@ bool gemm_init_workspace(const ModelWeights& weights, int max_tokens, GemmWeight
         return false;
     }
 
+    if (out_cache && !prepare_target_bounds(weights.lm_head, *cache, stream)) {
+        gemm_free_workspace(cache, d_ws);
+        return false;
+    }
     cudaError_t sync_err = cudaStreamSynchronize(stream);
     if (sync_err != cudaSuccess) {
         gemm_free_workspace(cache, d_ws);

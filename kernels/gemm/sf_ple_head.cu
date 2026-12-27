@@ -420,14 +420,17 @@ __global__ void pack_head_inputs(const SfQ8_1* __restrict__ q8,
     b.d[group] = m < m_count ? q8[i].d : 0.0f;
 }
 
-template <int MTile>
+template <int MTile, bool Center = false>
 __global__ __launch_bounds__(128)
 void swizzled_q8_0_block_argmax_kernel(const uint4* __restrict__ frags,
                                        const uint32_t* __restrict__ scales,
                                        const HeadInputTile* __restrict__ x,
                                        float* __restrict__ part_vals,
                                        int32_t* __restrict__ part_ids,
-                                       int num_kb, int M, int num_rt) {
+                                       int num_kb, int M, int num_rt,
+                                       float4* __restrict__ centers = nullptr,
+                                       const int* __restrict__ fallback = nullptr) {
+    if (fallback && !*fallback) return;
     // Interleave M slices at each vocabulary tile to reuse weights in L2.
     const int rt = blockIdx.y * 4 + (threadIdx.x >> 5);
     if (rt >= num_rt) return;
@@ -439,7 +442,15 @@ void swizzled_q8_0_block_argmax_kernel(const uint4* __restrict__ frags,
     #pragma unroll 4
     for (int kb = 0; kb < num_kb; ++kb) {
         const int tile = rt * num_kb + kb;
-        const uint4 a = ld_cs_v4(frags + tile * 32 + lane);
+        uint4 a;
+        if constexpr (Center) {
+            const auto v = ld_cs_v2(reinterpret_cast<const uint2*>(frags) + tile * 32 + lane);
+            constexpr unsigned mask = 0xf0f0f0f0u, mid = 0x07070707u;
+            a = make_uint4((v.x & mask) | mid, ((v.x << 4) & mask) | mid,
+                           (v.y & mask) | mid, ((v.y << 4) & mask) | mid);
+        } else {
+            a = ld_cs_v4(frags + tile * 32 + lane);
+        }
         const uint32_t sc = scales[tile * 8 + g];
         const float dw0 = fp16_bits_to_f32(sc & 0xffff);
         const float dw1 = fp16_bits_to_f32(sc >> 16);
@@ -459,6 +470,10 @@ void swizzled_q8_0_block_argmax_kernel(const uint4* __restrict__ frags,
     }
     #pragma unroll
     for (int mt = 0; mt < MTile; ++mt) {
+        if constexpr (Center) {
+            centers[(mt * num_rt + rt) * 32 + lane] =
+                make_float4(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3]);
+        }
         #pragma unroll
         for (int p = 0; p < 2; ++p) {
             const int m = 8 * (mt0 + mt) + 2 * t + p;
@@ -875,6 +890,151 @@ __device__ __forceinline__ float exact_swizzled_q8_0_row_dot_subwarp4(const uint
         acc += static_cast<float>(dot) * (fp16_bits_to_f32(d_bits) * smem_q8[kb].d);
     }
     return acc;
+}
+
+// Greedy target head only. A center score can exclude a row, but every
+// possible winner is evaluated with the original Q8_0 fragments.
+__global__ void target_bounds_cut(const uint4* __restrict__ frags, const uint32_t* __restrict__ scales,
+                                  const SfQ8_1* __restrict__ q8, const int* __restrict__ invalid,
+                                  TargetBoundsPass* pass, const TargetHeadMemo* __restrict__ memo) {
+    const int m = blockIdx.x, t = threadIdx.x;
+    __shared__ SfQ8_1 x[64];
+    __shared__ float sum[2];
+    x[t] = q8[m * 64 + t];
+    const float d = x[t].d;
+    // The smallest nonzero FP16 weight scale is 2^-24. This range
+    // keeps every squared norm and scaled product normal or zero,
+    // with complete dot products below 2^74. Otherwise use full Q8.
+    const bool safe = d == 0.0f || (d >= 0x1p-32f && d <= 0x1p32f);
+    bool same = memo->frags == frags && d == memo->x[t].d;
+    int sq = 0;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int q = static_cast<int>(x[t].qs[j]);
+        same = same && x[t].qs[j] == memo->x[t].qs[j];
+        sq = __dp4a(q, q, sq);
+    }
+    const float partial = warp_reduce_sum(float(sq) * (d * d));
+    if (!(t & 31)) sum[t >> 5] = partial;
+    const bool hit = __syncthreads_and(same);
+    if (!__syncthreads_and(safe) || *invalid) {
+        if (!t) {
+            atomicExch(&pass->full, 1);
+            pass->norm[m] = 0.0f;
+            pass->cut[m] = 0.0f;
+        }
+        return;
+    }
+    if (t < 4) {
+        const float cut = exact_swizzled_q8_0_row_dot_subwarp4(
+            frags, scales, pass->seed[m], x, t, 15u);
+        if (!t) {
+            pass->norm[m] = hit ? -1.0f : sqrtf(sum[0] + sum[1]);
+            pass->cut[m] = cut;
+        }
+    }
+}
+
+__global__ void target_bounds_keep(const float4* __restrict__ center, const float* __restrict__ radius,
+                                   TargetBoundsPass* pass, int* __restrict__ candidates,
+                                   float* __restrict__ vals, int* __restrict__ ids,
+                                   const TargetHeadMemo* __restrict__ memo, int M, int tiles) {
+    const int i = blockIdx.x * 128 + threadIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int row = (i / 32) * 16 + lane / 4;
+    const float4 c = center[blockIdx.y * tiles * 32 + i];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int m = blockIdx.y * 8 + 2 * (lane & 3) + j;
+        if (m >= M) continue;
+        const float norm = pass->norm[m];
+        if (lane < 4) {
+            // Clear the per-tile reduction buffer. A zero input ties on
+            // every token. A memo hit already has the exact winning ID.
+            vals[m * tiles + i / 32] = norm > 0 ? -INFINITY : 0.0f;
+            ids[m * tiles + i / 32] = norm < 0 ? memo->token : 0;
+        }
+        if (norm <= 0) continue;
+        const float cut = pass->cut[m];
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int id = row + 8 * h;
+            const float score = h ? (j ? c.w : c.z) : (j ? c.y : c.x);
+            // Preserve every tie. The upper endpoint is rounded upwards.
+            if (__fmaf_ru(radius[id], norm, score) >= cut) {
+                const int n = atomicAdd(&pass->count[m], 1);
+                if (n < tiles) candidates[m * tiles + n] = id;
+                else if (n == tiles) atomicExch(&pass->full, 1);
+            }
+        }
+    }
+}
+
+__global__ void target_bounds_refine(const uint4* __restrict__ frags, const uint32_t* __restrict__ scales,
+                                     const SfQ8_1* __restrict__ q8, const TargetBoundsPass* pass,
+                                     const int* __restrict__ candidates, float* __restrict__ vals,
+                                     int* __restrict__ ids, int tiles) {
+    const int m = blockIdx.y;
+    const int t = threadIdx.x;
+    const int base = blockIdx.x * 32;
+    if (pass->full || base >= pass->count[m]) return;
+    __shared__ SfQ8_1 x[64];
+    if (t < 64) x[t] = q8[m * 64 + t];
+    __syncthreads();
+    if (base + t / 4 >= pass->count[m]) return;
+    const int i = m * tiles + base + t / 4;
+    const int row = candidates[i];
+    const float score = exact_swizzled_q8_0_row_dot_subwarp4(
+        frags, scales, row, x, t & 3, 15u << (t & 28));
+    if (!(t & 3)) {
+        vals[i] = score;
+        ids[i] = row;
+    }
+}
+
+// Padding often repeats one input with a very loose bound. Save one
+// dense fallback result, private to this workspace and immutable head.
+__global__ void target_bounds_remember(const TargetBoundsPass* pass, const uint4* frags, const SfQ8_1* q8,
+                                       const int* tokens, TargetHeadMemo* memo, int M, int tiles) {
+    if (!pass->full) return;
+    for (int m = 0; m < M; ++m) {
+        if (pass->count[m] <= tiles) continue;
+        memo->x[threadIdx.x] = q8[m * 64 + threadIdx.x];
+        if (!threadIdx.x) {
+            memo->token = tokens[m];
+            memo->frags = frags;
+        }
+        return;
+    }
+}
+
+template<int MT>
+void launch_bounded_head(const GemmWeightCache::TargetBounds& screen, const SwizzledQ8_0& w,
+                         const HeadInputTile* x, int* tokens, int M, const GemmWorkspaceView& ws,
+                         cudaStream_t stream) {
+    const int tiles = screen.rows / 16;
+    auto* pass = reinterpret_cast<TargetBoundsPass*>(ws.head_part_sumexp);
+    auto* partial = reinterpret_cast<float4*>(ws.moe_routed_down);
+    auto* candidates = ws.head_part_ids + M * tiles;
+    const dim3 grid(1, tiles / 4);
+    cudaMemsetAsync(pass, 0, sizeof(*pass), stream);
+    swizzled_q8_0_block_argmax_kernel<MT, true><<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const uint4*>(screen.centers), w.scales, x, ws.head_part_vals,
+        ws.head_part_ids, 64, M, tiles, partial);
+    final_argmax_reduce_kernel<<<M, 256, 0, stream>>>(
+        ws.head_part_vals, ws.head_part_ids, pass->seed, tiles, M);
+    target_bounds_cut<<<M, 64, 0, stream>>>(
+        w.frags, w.scales, ws.q8_act, screen.invalid, pass, ws.target_memo);
+    target_bounds_keep<<<dim3(tiles / 4, MT), 128, 0, stream>>>(
+        partial, screen.radius, pass, candidates, ws.head_part_vals, ws.head_part_ids, ws.target_memo, M, tiles);
+    target_bounds_refine<<<dim3((tiles + 31) / 32, M), 128, 0, stream>>>(
+        w.frags, w.scales, ws.q8_act, pass, candidates, ws.head_part_vals, ws.head_part_ids, tiles);
+    // Keep the decision on device even during CUDA Graph replay.
+    swizzled_q8_0_block_argmax_kernel<MT><<<grid, 128, 0, stream>>>(
+        w.frags, w.scales, x, ws.head_part_vals, ws.head_part_ids, 64, M, tiles, nullptr, &pass->full);
+    final_argmax_reduce_kernel<<<M, 256, 0, stream>>>(
+        ws.head_part_vals, ws.head_part_ids, tokens, tiles, M);
+    target_bounds_remember<<<1, 64, 0, stream>>>(pass, w.frags, ws.q8_act, tokens, ws.target_memo, M, tiles);
 }
 
 // The proposal head and the exact verifier share only the Q8_0 weights.
@@ -1403,8 +1563,7 @@ void launch_lm_head_argmax(const LinearWeight& lm_head, const float* d_mixed, in
 
     const GemmWorkspaceView ws = make_workspace_view(workspace);
     const SwizzledQ8_0* swiz = (cache && lm_head.dtype == TensorDType::Q8_0) ? cache->find_q80(lm_head.data) : nullptr;
-    // The full Q8_0 head is a single streaming pass. The NVFP4 draft
-    // proxy is never used to reject target candidates.
+    // Greedy target screening uses only Q8_0 weights and conservative bounds.
     for (int m0 = 0; m0 < M; m0 += 64) {
         const int cur_m = min(64, M - m0);
         const float* x_chunk = d_mixed + static_cast<size_t>(m0) * lm_head.cols;
@@ -1416,6 +1575,13 @@ void launch_lm_head_argmax(const LinearWeight& lm_head, const float* d_mixed, in
             auto* tiles = reinterpret_cast<HeadInputTile*>(ws.f16_act);
             const int n = ((cur_m + 31) & ~31) * num_kb;
             pack_head_inputs<<<(n + 127) / 128, 128, 0, stream>>>(ws.q8_act, tiles, num_kb, cur_m);
+            if (cur_m <= 16 && cache->target_bounds.source == lm_head.data &&
+                cache->target_bounds.rows == lm_head.rows && lm_head.cols == kHiddenSize &&
+                cache->ws_host.target_memo == ws.target_memo) {
+                auto bounded = cur_m <= 8 ? launch_bounded_head<1> : launch_bounded_head<2>;
+                bounded(cache->target_bounds, *swiz, tiles, tok_chunk, cur_m, ws, stream);
+                continue;
+            }
             auto run = [&](auto tile_count) {
                 constexpr int mt = decltype(tile_count)::value;
                 const dim3 grid((cur_m + 8 * mt - 1) / (8 * mt), (num_rt + 3) / 4);

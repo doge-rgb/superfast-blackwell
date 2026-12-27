@@ -1,7 +1,7 @@
 # Live HTTP comparison of `superfast-blackwell` and `basalt-v0.10.0`
 
-- **Candidate** `superfast-blackwell` (`2026-12-27T05:53:11Z`)
-- **Baseline** `basalt-v0.10.0` (`2026-12-27T05:48:35Z`)
+- **Candidate** `superfast-blackwell` (`2026-12-27T06:37:02Z`)
+- **Baseline** `basalt-v0.10.0` (`2026-12-27T06:32:25Z`)
 - `superfast-blackwell` used `--max-running 32` and reported 32 active slots.
 - `basalt-v0.10.0` used `--max-running 1` and reported 1 active slots.
 - Concurrency counts simultaneous clients. Server admission limits may differ.
@@ -15,13 +15,13 @@ E2E divides generated tokens by HTTP wall time from request start through stream
 
 | Workload | superfast-blackwell E2E | basalt-v0.10.0 E2E | E2E ratio | superfast-blackwell decode | basalt-v0.10.0 decode | Decode ratio | superfast-blackwell TTFT | basalt-v0.10.0 TTFT |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `short_chat` | **86.02** | 74.91 | 1.15× | 88.23 | 88.19 | 1.00× | 82.33 | 525.52 |
-| `long_code` | **112.37** | 107.94 | 1.04× | 113.99 | 112.60 | 1.01× | 103.00 | 303.08 |
-| `structured_json_sql` | **110.08** | 102.78 | 1.07× | 111.99 | 108.62 | 1.03× | 105.62 | 343.68 |
-| `reasoning` | **173.95** | 174.88 | 0.99× | 177.50 | 188.39 | 0.94× | 92.49 | 319.26 |
-| `long_ctx_12k_decode` | **41.88** | 50.67 | 0.83× | 74.88 | 79.56 | 0.94× | 5397.77 | 3681.87 |
-| Geometric mean | **95.04** | 94.06 | 1.01× | 108.40 | 110.08 | 0.98× | N/A | N/A |
-| Aggregate | **91.25** | 94.19 | 0.97× | N/A | N/A | N/A | N/A | N/A |
+| `short_chat` | **88.94** | 75.19 | 1.18× | 91.09 | 88.52 | 1.03× | 76.81 | 523.32 |
+| `long_code` | **114.24** | 108.32 | 1.05× | 115.79 | 113.02 | 1.02× | 96.64 | 302.40 |
+| `structured_json_sql` | **112.99** | 104.19 | 1.08× | 115.07 | 109.65 | 1.05× | 109.36 | 314.78 |
+| `reasoning` | **181.14** | 175.13 | 1.03× | 185.09 | 187.42 | 0.99× | 94.30 | 291.71 |
+| `long_ctx_12k_decode` | **42.83** | 51.22 | 0.84× | 78.28 | 80.50 | 0.97× | 5424.77 | 3648.59 |
+| Geometric mean | **97.71** | 94.69 | 1.03× | 111.95 | 110.60 | 1.01× | N/A | N/A |
+| Aggregate | **93.58** | 94.91 | 0.99× | N/A | N/A | N/A | N/A | N/A |
 
 ### Time available at 2× baseline E2E / 两倍端到端速度的耗时预算
 
@@ -29,38 +29,38 @@ The projection holds candidate output length, step count and time outside decode
 
 | Workload | Tokens/step | Measured ms/step | Fixed ms | Target total ms | Target ms/step |
 |---|---:|---:|---:|---:|---:|
-| `short_chat` | 2.68 | 30.42 | 85.91 | 1708.69 | 17.08 |
-| `long_code` | 3.55 | 31.15 | 105.73 | 3557.67 | 15.98 |
-| `structured_json_sql` | 3.92 | 35.00 | 108.26 | 3113.37 | 18.44 |
-| `reasoning` | 6.04 | 34.03 | 93.87 | 2195.82 | 16.55 |
-| `long_ctx_12k_decode` | 2.39 | 31.89 | 5399.90 | 5052.47 | — |
+| `short_chat` | 2.71 | 29.78 | 78.97 | 1702.43 | 17.27 |
+| `long_code` | 3.57 | 30.81 | 98.76 | 3545.10 | 16.03 |
+| `structured_json_sql` | 3.92 | 34.07 | 111.35 | 3071.44 | 18.16 |
+| `reasoning` | 5.99 | 32.37 | 95.94 | 2192.62 | 16.38 |
+| `long_ctx_12k_decode` | 2.33 | 29.81 | 5426.74 | 4998.21 | — |
 
 ## (a) Managed startup and peak memory estimate
 | Metric | `superfast-blackwell` | `basalt-v0.10.0` | Ratio / Delta |
 |---|---:|---:|---:|
-| Ready Load Time (s) | **8.56 s** | 23.65 s | **2.76x** |
-| Peak Memory (GiB) | **38.37 GiB** (RSS 38.37 / GPU 31.14) | 56.89 GiB (RSS 55.73 / GPU 23.26) | **-18.52 GiB** |
+| Ready Load Time (s) | **8.55 s** | 23.73 s | **2.77x** |
+| Peak Memory (GiB) | **38.62 GiB** (RSS 38.62 / GPU 31.38) | 57.34 GiB (RSS 55.73 / GPU 23.26) | **-18.72 GiB** |
 
 ## (b) Prefill Throughput & TTFT (512 .. 32K, Cold & Prefix-Cached)
 | Target | Mode | `superfast-blackwell` TTFT (ms) | `basalt-v0.10.0` TTFT (ms) | `superfast-blackwell` tok/s | `basalt-v0.10.0` tok/s | Speedup |
 |---:|---|---:|---:|---:|---:|---:|
-| 512 | `cold` | 339.33 | 429.63 | **1629.7** | 1287.1 | **1.27x** |
-| 512 | `prefix_cached` | 51.51 | 528.21 | **10483.6** | 1022.3 | **10.25x** |
-| 4096 | `cold` | 1581.07 | 1377.10 | **2591.9** | 2975.8 | **0.87x** |
-| 4096 | `prefix_cached` | 53.19 | 1368.18 | **76777.4** | 2985.0 | **25.72x** |
-| 16384 | `cold` | 7445.95 | 4904.75 | **2181.6** | 3311.9 | **0.66x** |
-| 16384 | `prefix_cached` | 58.12 | 4954.12 | **279325.8** | 3276.9 | **85.24x** |
-| 32768 | `cold` | 15659.59 | 10030.17 | **2070.6** | 3232.6 | **0.64x** |
-| 32768 | `prefix_cached` | 57.40 | 10100.64 | **564712.7** | 3209.1 | **175.97x** |
+| 512 | `cold` | 329.84 | 415.85 | **1676.6** | 1329.8 | **1.26x** |
+| 512 | `prefix_cached` | 47.05 | 549.81 | **11476.9** | 982.2 | **11.68x** |
+| 4096 | `cold` | 1440.00 | 1369.00 | **2845.8** | 2993.4 | **0.95x** |
+| 4096 | `prefix_cached` | 47.35 | 1324.76 | **86248.6** | 3082.8 | **27.98x** |
+| 16384 | `cold` | 6425.87 | 4931.52 | **2527.9** | 3293.9 | **0.77x** |
+| 16384 | `prefix_cached` | 48.38 | 4896.97 | **335571.0** | 3315.1 | **101.23x** |
+| 32768 | `cold` | 14325.96 | 9970.87 | **2263.3** | 3251.9 | **0.70x** |
+| 32768 | `prefix_cached` | 51.43 | 10096.90 | **630209.8** | 3210.3 | **196.31x** |
 
 ## (d) Concurrent Multi-Stream Aggregate Throughput (`C = 1..32`)
 | `C` | `superfast-blackwell` E2E (tok/s) | `superfast-blackwell` Pure Decode (tok/s) | `basalt-v0.10.0` E2E (tok/s) | `basalt-v0.10.0` Pure Decode (tok/s) | E2E Speedup |
 |---:|---:|---:|---:|---:|---:|
-| **1** | **128.51** | 133.59 | 108.67 | 127.01 | **1.18x** |
-| **4** | **140.73** | 141.90 | 106.19 | 109.47 | **1.33x** |
-| **8** | **194.46** | 196.41 | 103.69 | 105.04 | **1.88x** |
-| **16** | **260.18** | 260.81 | 103.53 | 103.94 | **2.51x** |
-| **32** | **372.02** | 372.48 | 100.42 | 100.48 | **3.70x** |
+| **1** | **139.94** | 145.87 | 108.16 | 129.20 | **1.29x** |
+| **4** | **143.12** | 144.77 | 106.37 | 109.64 | **1.35x** |
+| **8** | **197.90** | 198.81 | 98.23 | 99.36 | **2.01x** |
+| **16** | **260.35** | 261.14 | 97.80 | 98.19 | **2.66x** |
+| **32** | **371.02** | 371.44 | 102.04 | 102.25 | **3.64x** |
 
 ## (e) Deterministic Accuracy (`temperature=0`): `superfast-blackwell` **5/5** vs `basalt-v0.10.0` **5/5**
 | Check | `superfast-blackwell` | `basalt-v0.10.0` | `superfast-blackwell` Detail |

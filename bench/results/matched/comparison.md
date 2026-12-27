@@ -1,7 +1,7 @@
 # Live HTTP comparison of `superfast-blackwell` and `basalt-v0.10.0`
 
-- **Candidate** `superfast-blackwell` (`2026-12-27T05:45:55Z`)
-- **Baseline** `basalt-v0.10.0` (`2026-12-27T05:42:46Z`)
+- **Candidate** `superfast-blackwell` (`2026-12-27T06:29:48Z`)
+- **Baseline** `basalt-v0.10.0` (`2026-12-27T06:26:35Z`)
 - `superfast-blackwell` used `--max-running 32` and reported 32 active slots.
 - `basalt-v0.10.0` used `--max-running 32` and reported 32 active slots.
 - Concurrency counts simultaneous clients. Server admission limits may differ.
@@ -15,13 +15,13 @@ E2E divides generated tokens by HTTP wall time from request start through stream
 
 | Workload | superfast-blackwell E2E | basalt-v0.10.0 E2E | E2E ratio | superfast-blackwell decode | basalt-v0.10.0 decode | Decode ratio | superfast-blackwell TTFT | basalt-v0.10.0 TTFT |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `short_chat` | **85.47** | 82.74 | 1.03× | 87.47 | 89.82 | 0.97× | 78.02 | 254.11 |
-| `long_code` | **111.85** | 110.69 | 1.01× | 113.39 | 114.36 | 0.99× | 99.22 | 229.56 |
-| `structured_json_sql` | **107.74** | 106.26 | 1.01× | 109.63 | 110.44 | 0.99× | 109.17 | 236.47 |
-| `reasoning` | **171.60** | 179.26 | 0.96× | 175.60 | 188.59 | 0.93× | 106.25 | 215.96 |
-| `long_ctx_12k_decode` | **41.06** | 51.03 | 0.80× | 72.74 | 79.75 | 0.91× | 5442.77 | 3624.43 |
-| Geometric mean | **93.79** | 97.70 | 0.96× | 106.79 | 111.28 | 0.96× | N/A | N/A |
-| Aggregate | **89.90** | 96.93 | 0.93× | N/A | N/A | N/A | N/A | N/A |
+| `short_chat` | **89.12** | 81.58 | 1.09× | 91.33 | 88.68 | 1.03× | 78.30 | 261.26 |
+| `long_code` | **113.61** | 108.95 | 1.04× | 115.23 | 112.48 | 1.02× | 100.64 | 229.61 |
+| `structured_json_sql` | **111.64** | 104.51 | 1.07× | 113.74 | 108.66 | 1.05× | 111.54 | 242.56 |
+| `reasoning` | **180.61** | 177.37 | 1.02× | 184.90 | 186.74 | 0.99× | 102.28 | 221.46 |
+| `long_ctx_12k_decode` | **43.07** | 50.46 | 0.85× | 77.37 | 78.71 | 0.98× | 5280.45 | 3652.90 |
+| Geometric mean | **97.46** | 96.38 | 1.01× | 111.36 | 109.76 | 1.01× | N/A | N/A |
+| Aggregate | **93.45** | 95.63 | 0.98× | N/A | N/A | N/A | N/A | N/A |
 
 ### Time available at 2× baseline E2E / 两倍端到端速度的耗时预算
 
@@ -29,38 +29,38 @@ The projection holds candidate output length, step count and time outside decode
 
 | Workload | Tokens/step | Measured ms/step | Fixed ms | Target total ms | Target ms/step |
 |---|---:|---:|---:|---:|---:|
-| `short_chat` | 2.68 | 30.69 | 79.86 | 1547.08 | 15.44 |
-| `long_code` | 3.58 | 31.61 | 101.96 | 3469.02 | 15.73 |
-| `structured_json_sql` | 3.92 | 35.76 | 111.52 | 3011.45 | 17.79 |
-| `reasoning` | 5.99 | 34.12 | 107.69 | 2142.18 | 15.89 |
-| `long_ctx_12k_decode` | 2.32 | 31.93 | 5444.87 | 5016.59 | — |
+| `short_chat` | 2.68 | 29.39 | 80.57 | 1568.94 | 15.67 |
+| `long_code` | 3.53 | 30.67 | 103.72 | 3524.43 | 15.76 |
+| `structured_json_sql` | 3.90 | 34.26 | 114.26 | 3061.81 | 17.97 |
+| `reasoning` | 6.04 | 32.66 | 104.04 | 2165.01 | 16.23 |
+| `long_ctx_12k_decode` | 2.29 | 29.62 | 5282.70 | 5072.88 | — |
 
 ## (a) Managed startup and peak memory estimate
 | Metric | `superfast-blackwell` | `basalt-v0.10.0` | Ratio / Delta |
 |---|---:|---:|---:|
-| Ready Load Time (s) | **8.55 s** | 23.15 s | **2.71x** |
-| Peak Memory (GiB) | **38.10 GiB** (RSS 38.10 / GPU 30.89) | 63.44 GiB (RSS 61.65 / GPU 27.27) | **-25.34 GiB** |
+| Ready Load Time (s) | **8.54 s** | 23.28 s | **2.73x** |
+| Peak Memory (GiB) | **38.34 GiB** (RSS 38.34 / GPU 31.13) | 63.05 GiB (RSS 61.40 / GPU 27.18) | **-24.71 GiB** |
 
 ## (b) Prefill Throughput & TTFT (512 .. 32K, Cold & Prefix-Cached)
 | Target | Mode | `superfast-blackwell` TTFT (ms) | `basalt-v0.10.0` TTFT (ms) | `superfast-blackwell` tok/s | `basalt-v0.10.0` tok/s | Speedup |
 |---:|---|---:|---:|---:|---:|---:|
-| 512 | `cold` | 319.53 | 449.98 | **1730.6** | 1229.0 | **1.41x** |
-| 512 | `prefix_cached` | 47.94 | 477.81 | **11264.1** | 1130.2 | **9.97x** |
-| 4096 | `cold` | 1467.05 | 1255.12 | **2793.4** | 3265.0 | **0.86x** |
-| 4096 | `prefix_cached` | 51.87 | 1249.56 | **78730.3** | 3268.4 | **24.09x** |
-| 16384 | `cold` | 6556.85 | 4645.06 | **2477.4** | 3497.0 | **0.71x** |
-| 16384 | `prefix_cached` | 51.96 | 4713.57 | **312459.5** | 3444.1 | **90.72x** |
-| 32768 | `cold` | 14602.99 | 9638.66 | **2220.4** | 3364.0 | **0.66x** |
-| 32768 | `prefix_cached` | 56.52 | 9719.70 | **573456.5** | 3334.9 | **171.96x** |
+| 512 | `cold` | 322.44 | 422.74 | **1715.1** | 1308.1 | **1.31x** |
+| 512 | `prefix_cached` | 45.46 | 468.81 | **11878.9** | 1151.8 | **10.31x** |
+| 4096 | `cold` | 1446.65 | 1292.07 | **2832.8** | 3171.6 | **0.89x** |
+| 4096 | `prefix_cached` | 48.82 | 1291.05 | **83649.2** | 3163.3 | **26.44x** |
+| 16384 | `cold` | 6433.55 | 4806.19 | **2524.9** | 3379.8 | **0.75x** |
+| 16384 | `prefix_cached` | 50.79 | 4796.96 | **319602.9** | 3384.2 | **94.44x** |
+| 32768 | `cold` | 14343.79 | 9805.06 | **2260.5** | 3306.9 | **0.68x** |
+| 32768 | `prefix_cached` | 58.87 | 9927.55 | **550582.7** | 3265.1 | **168.63x** |
 
 ## (d) Concurrent Multi-Stream Aggregate Throughput (`C = 1..32`)
 | `C` | `superfast-blackwell` E2E (tok/s) | `superfast-blackwell` Pure Decode (tok/s) | `basalt-v0.10.0` E2E (tok/s) | `basalt-v0.10.0` Pure Decode (tok/s) | E2E Speedup |
 |---:|---:|---:|---:|---:|---:|
-| **1** | **132.96** | 138.05 | 115.04 | 127.66 | **1.16x** |
-| **4** | **136.11** | 137.35 | 162.99 | 168.70 | **0.84x** |
-| **8** | **191.82** | 193.09 | 191.60 | 195.36 | **1.00x** |
-| **16** | **256.53** | 257.85 | 229.26 | 247.92 | **1.12x** |
-| **32** | **369.34** | 369.57 | 250.06 | 251.25 | **1.48x** |
+| **1** | **140.71** | 146.37 | 114.69 | 127.46 | **1.23x** |
+| **4** | **143.15** | 144.19 | 164.84 | 178.33 | **0.87x** |
+| **8** | **197.94** | 201.52 | 182.80 | 186.81 | **1.08x** |
+| **16** | **260.59** | 261.70 | 212.43 | 214.44 | **1.23x** |
+| **32** | **363.45** | 366.92 | 237.70 | 239.03 | **1.53x** |
 
 ## (e) Deterministic Accuracy (`temperature=0`): `superfast-blackwell` **5/5** vs `basalt-v0.10.0` **5/5**
 | Check | `superfast-blackwell` | `basalt-v0.10.0` | `superfast-blackwell` Detail |

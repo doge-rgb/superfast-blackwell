@@ -1542,6 +1542,12 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
                     static_cast<const int8_t*>(hc.up_hc8.data), hc.up_hc8.hc8_scale, hc.up_hc8.srow,
                     packed, ws.f16_row_scale, ws.hc_xn,
                     save_rms_only ? r_chunk : nullptr, hc.norm_f32, mix_chunk, tap_chunk, eff_tap_stride, cur_m);
+            } else if (save_rms_only && cur_m == kWorkspaceChunkM) {
+                dim3 up_grid(kHiddenSize / 16, (cur_m + 47) / 48);
+                hc_fused_up_mix_hc8_tc_kernel<6, false><<<up_grid, 128, 0, stream>>>(
+                    static_cast<const int8_t*>(hc.up_hc8.data), hc.up_hc8.hc8_scale, hc.up_hc8.srow,
+                    packed, ws.f16_row_scale, ws.hc_xn, r_chunk, hc.norm_f32,
+                    mix_chunk, tap_chunk, eff_tap_stride, cur_m);
             } else {
                 dim3 up_grid(kHiddenSize / 16, (cur_m + 31) / 32);
                 const auto up = cur_m <= 32 ? hc_fused_up_mix_hc8_tc_kernel<4, true>

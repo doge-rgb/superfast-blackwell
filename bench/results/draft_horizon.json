@@ -1,0 +1,124 @@
+{
+  "measurement": "Offline DFlash2 candidate coverage with perfect knowledge of future target tokens. These are optimistic step counts, not HTTP throughput.",
+  "inputs": "In-process decode fixtures, INT8 KV, default arithmetic. All 2,944 generated token IDs matched the ordinary one-row run. Each first token came from prefill.",
+  "capture": "At each post-prefill anchor, run both DFlash2 passes before advancing the target by one row. Save 16 candidates for each of 14 positions. All 41,146 conditional top-1 choices matched the primary path.",
+  "rules": "A step may emit a matching draft prefix followed by one target token. Entry into the second block requires the seven primary first-block tokens. No suffix matches, confidence gates, tree costs or time estimates.",
+  "minimum_steps": "For n generated tokens, set D[n-1] = 0. At each earlier anchor i, let m be the length of the longest matching candidate prefix. D[i] = 1 + min D[i+j] for 1 <= j <= min(m+1, n-1-i).",
+  "source": "Primary follows conditional top-1. Any16 can choose any of the 16 candidate IDs at each depth, subject to the same block boundary.",
+  "results": {
+    "short_chat": {
+      "post_prefill_tokens": 255,
+      "primary_7": {
+        "min_steps": 105,
+        "tokens_per_step": 2.429
+      },
+      "primary_14": {
+        "min_steps": 105,
+        "tokens_per_step": 2.429
+      },
+      "any16_7": {
+        "min_steps": 61,
+        "tokens_per_step": 4.18
+      },
+      "any16_14": {
+        "min_steps": 61,
+        "tokens_per_step": 4.18
+      }
+    },
+    "long_code": {
+      "post_prefill_tokens": 767,
+      "primary_7": {
+        "min_steps": 219,
+        "tokens_per_step": 3.502
+      },
+      "primary_14": {
+        "min_steps": 211,
+        "tokens_per_step": 3.635
+      },
+      "any16_7": {
+        "min_steps": 147,
+        "tokens_per_step": 5.218
+      },
+      "any16_14": {
+        "min_steps": 137,
+        "tokens_per_step": 5.599
+      }
+    },
+    "structured_json_sql": {
+      "post_prefill_tokens": 639,
+      "primary_7": {
+        "min_steps": 185,
+        "tokens_per_step": 3.454
+      },
+      "primary_14": {
+        "min_steps": 182,
+        "tokens_per_step": 3.511
+      },
+      "any16_7": {
+        "min_steps": 112,
+        "tokens_per_step": 5.705
+      },
+      "any16_14": {
+        "min_steps": 109,
+        "tokens_per_step": 5.862
+      }
+    },
+    "reasoning": {
+      "post_prefill_tokens": 767,
+      "primary_7": {
+        "min_steps": 118,
+        "tokens_per_step": 6.5
+      },
+      "primary_14": {
+        "min_steps": 101,
+        "tokens_per_step": 7.594
+      },
+      "any16_7": {
+        "min_steps": 102,
+        "tokens_per_step": 7.52
+      },
+      "any16_14": {
+        "min_steps": 77,
+        "tokens_per_step": 9.961
+      }
+    },
+    "long_ctx_12k_decode": {
+      "post_prefill_tokens": 511,
+      "primary_7": {
+        "min_steps": 230,
+        "tokens_per_step": 2.222
+      },
+      "primary_14": {
+        "min_steps": 229,
+        "tokens_per_step": 2.231
+      },
+      "any16_7": {
+        "min_steps": 141,
+        "tokens_per_step": 3.624
+      },
+      "any16_14": {
+        "min_steps": 140,
+        "tokens_per_step": 3.65
+      }
+    },
+    "all": {
+      "post_prefill_tokens": 2939,
+      "primary_7": {
+        "min_steps": 857,
+        "tokens_per_step": 3.429
+      },
+      "primary_14": {
+        "min_steps": 828,
+        "tokens_per_step": 3.55
+      },
+      "any16_7": {
+        "min_steps": 563,
+        "tokens_per_step": 5.22
+      },
+      "any16_14": {
+        "min_steps": 524,
+        "tokens_per_step": 5.609
+      }
+    }
+  }
+}

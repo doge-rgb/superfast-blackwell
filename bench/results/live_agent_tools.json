@@ -4,55 +4,55 @@
   "checks": {
     "endpoints": {
       "passed": true,
-      "seconds": 0.006
+      "seconds": 0.005
     },
     "messages": {
       "passed": true,
-      "seconds": 0.599
+      "seconds": 0.56
     },
     "messages_stream": {
       "passed": true,
-      "seconds": 0.309
+      "seconds": 0.348
     },
     "thinking": {
       "passed": true,
-      "seconds": 0.613
+      "seconds": 0.732
     },
     "parallel": {
       "passed": true,
-      "seconds": 1.442
+      "seconds": 1.465
     },
     "edit": {
       "passed": true,
-      "seconds": 0.34
+      "seconds": 0.332
     },
     "typed": {
       "passed": true,
-      "seconds": 1.171
+      "seconds": 1.204
     },
     "chat": {
       "passed": true,
-      "seconds": 0.481
+      "seconds": 0.571
     },
     "chat_stream": {
       "passed": true,
-      "seconds": 0.3
+      "seconds": 0.327
     },
     "responses": {
       "passed": true,
-      "seconds": 0.302
+      "seconds": 0.309
     },
     "apply_patch": {
       "passed": true,
-      "seconds": 0.503
+      "seconds": 0.495
     },
     "claude": {
       "passed": true,
-      "seconds": 2.217
+      "seconds": 2.504
     },
     "codex": {
       "passed": true,
-      "seconds": 5.287
+      "seconds": 5.844
     }
   }
 }

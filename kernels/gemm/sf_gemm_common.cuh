@@ -108,6 +108,19 @@ struct DraftNvfp4Head {
 // ---------------------------------------------------------------------------
 inline constexpr uint64_t kGemmWorkspaceMagic = 0x534647454D4D5753ULL; // "SFGEMMWS"
 
+static_assert(kHiddenSize == 64 * 32, "The bounded head uses 64 Q8 blocks per row.");
+struct TargetBoundsPass {
+    int full;
+    int seed[16], count[16];
+    float norm[16], cut[16];
+};
+
+struct TargetHeadMemo {
+    SfQ8_1 x[64];
+    const uint4* frags;
+    int token;
+};
+
 struct GemmWorkspaceView {
     uint64_t magic              = 0;
     int32_t  max_chunk_m        = 0;
@@ -142,11 +155,13 @@ struct GemmWorkspaceView {
     float*   moe_routed_interm  = nullptr; // [kWorkspaceChunkM * 8, 512]  (8 MiB)
     float*   moe_routed_down    = nullptr; // [kWorkspaceChunkM * 8, 2048] (32 MiB)
 
-    // LM-Head device reduction scratch (avoids materializing 248,320 floats when argmax/topk requested!)
-    float*   head_part_vals     = nullptr; // [kWorkspaceChunkM, 512 * 32]
-    int32_t* head_part_ids      = nullptr; // [kWorkspaceChunkM, 512 * 32]
-    float*   head_part_max      = nullptr; // [kWorkspaceChunkM, 512]
-    float*   head_part_sumexp   = nullptr; // [kWorkspaceChunkM, 512]
+    // LM head reductions. The bounded path also uses spare entries in
+    // head_part_ids for surviving vocabulary rows and moe_routed_down for centers.
+    float*   head_part_vals     = nullptr; // [64, 512 * 32]
+    int32_t* head_part_ids      = nullptr; // [64, 512 * 32]
+    float*   head_part_max      = nullptr; // [64, 512]
+    float*   head_part_sumexp   = nullptr; // [64, 512]
+    TargetHeadMemo* target_memo = nullptr;
 
     // DFlash2 candidate selector scratch when d_out_pair_scores == nullptr
     float*   df_pair_scores     = nullptr; // [64 * 32 * 32]
@@ -177,6 +192,14 @@ struct GemmWeightCache {
         const auto& p = it->second;
         return p.dtype == w.dtype && p.rows == w.rows && p.cols == w.cols ? p.packed : nullptr;
     }
+
+    struct TargetBounds {
+        const void* source = nullptr;
+        int rows = 0;
+        const uint2* centers = nullptr;
+        const float* radius = nullptr;
+        const int* invalid = nullptr;
+    } target_bounds;
 
     const gemm_internal::SwizzledQ6_K* find_q6k(const void* data) const noexcept {
         auto it = q6k_map.find(data);
@@ -247,6 +270,7 @@ inline GemmWorkspaceView make_workspace_view(void* base_ptr, size_t* out_total_b
     v.head_part_max   = static_cast<float*>(carve(64ULL * 512 * sizeof(float)));
     v.head_part_sumexp= static_cast<float*>(carve(64ULL * 512 * sizeof(float)));
     v.df_pair_scores  = static_cast<float*>(carve(64ULL * 32 * 32 * sizeof(float)));
+    v.target_memo = static_cast<TargetHeadMemo*>(carve(sizeof(TargetHeadMemo)));
     if (out_total_bytes) *out_total_bytes = off;
     return v;
 }

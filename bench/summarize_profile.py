@@ -44,7 +44,7 @@ def segments(lines):
             region = "tap_commit"
         elif name.startswith(("commit_gdn_", "commit_qsa_")):
             region = "state_commit"
-        elif name.startswith(("repack_", "build_")):
+        elif name.startswith(("repack_", "build_", "pack_target_centers", "target_error_norms")):
             region = "setup"
         elif name.startswith(("copy_phys_page", "set_slot_seq_len", "fill_int32_array")):
             region = "cache"
@@ -128,7 +128,8 @@ def stages(label, launches):
                 yield "hc"
             else:
                 yield "router" if following.startswith("moe_softmax") else "ple"
-        elif name.startswith(("q8_", "swizzled_q8_", "pack_head", "cert_head_", "logits_", "final_argmax")) or (
+        elif name.startswith(("q8_", "swizzled_q8_", "pack_head", "cert_head_", "target_bounds_",
+                              "logits_", "final_argmax")) or (
             name.startswith("quantize_q8_") and following.startswith(("pack_head", "swizzled_q8_", "cert_head_"))
         ):
             yield "target_head"

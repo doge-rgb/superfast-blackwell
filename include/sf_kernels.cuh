@@ -18,8 +18,7 @@ namespace sf::kernels {
 // PART A: GEMM, MoE, Hyper-Connection, PLE & LM-Head Kernels
 // ===========================================================================
 
-// Optional fast GPU-side pre-repacked weight cache (e.g. Q6_K/Q8_0 -> NVFP4/MXFP8/INT8 Tensor Core planes).
-// Fits easily in <2 GiB of our 120 GiB unified memory while keeping 100% zero-copy .basalt weights intact!
+// Optional GPU-side repacked weight cache. The original model weights remain immutable.
 struct GemmWeightCache;
 
 // Initialize / destroy optional Tensor Core weight cache & persistent GEMM/MoE workspace (`max_tokens` covers prefill chunks)
