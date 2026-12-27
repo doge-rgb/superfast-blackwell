@@ -282,7 +282,7 @@ def claude_read():
                           text=True, timeout=240, stdin=subprocess.DEVNULL)
     rows = [json.loads(s) for s in proc.stdout.splitlines() if s.startswith("{")]
     require(proc.returncode == 0 and rows, f"Claude exit {proc.returncode} {proc.stderr[:220]}")
-    require("Optional API features are off after a refused request" not in proc.stdout + proc.stderr,
+    require("Optional API features are off" not in proc.stdout + proc.stderr,
             "Claude disabled optional API features during the session")
     used = set()
     confirmed = False

@@ -24,7 +24,7 @@ if [[ -n "$heavy" ]]; then
   printf '[gpu_guard] GPU processes over 4 GiB (PID and memory)\n%s\n' "$heavy" >&2
   exit 1
 fi
-if pgrep -x 'superfast|superfast-bench|superfast-profi|test_engine|test_pack|basalt' >/dev/null; then
+if pgrep -x 'superfast|superfast-bench|superfast-profi|test_engine|test_pack|test_attn_gpu|test_gemm_gpu|test_engine_spe|roofline_probe|basalt' >/dev/null; then
   echo '[gpu_guard] Another model process is running' >&2
   exit 1
 fi

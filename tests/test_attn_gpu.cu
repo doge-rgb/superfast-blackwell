@@ -829,6 +829,99 @@ void run_suite_gdn(AttnStatePool* pool, cudaStream_t stream) {
         std::printf("[PASS] GDN ragged prefill (17 + 35 rows) bitwise outputs, recurrent state and conv history\n");
     }
 
+    // Compare the striped verifier to the full tree kernel. Sharing the
+    // same backing allocations and disabling chunk scratch in the reference
+    // selects the fallback without changing any row or arithmetic inputs.
+    {
+        AttnStatePool reference{};
+        reference.view = pool->view;
+        reference.view.d_scratch_gdn_chunk = nullptr;
+        reference.view.gdn_chunk_bytes = 0;
+        constexpr int layer = 8;
+        constexpr int capacity = 32;
+        constexpr size_t slot_n = state_n + conv_n;
+        static_assert(2 * slot_n <= kPfLen * kGdnConvChannels);
+
+        auto check_tree = [&](int rows, bool mixed, bool commit) {
+            std::vector<int32_t> slots(rows), parents(rows, -1), pos(rows, -1);
+            std::vector<uint64_t> path(rows);
+            std::vector<uint8_t> active(rows);
+            int tail[2] = {-1, -1};
+            for (int i = 0; i < rows; ++i) {
+                const int slot = mixed ? (i % 3 == 0 ? 0 : 1) : 1;
+                slots[i] = slot;
+                // Include holes and force a fork across the 16-row boundary.
+                if (i == 5 || i == 18 || i == 29) continue;
+                active[i] = 1;
+                int p = tail[slot];
+                if ((i == 6 || i == 16 || i == 31) && p >= 0) p = parents[p];
+                parents[i] = p;
+                path[i] = (p >= 0 ? path[p] : 0ULL) | (1ULL << i);
+                pos[i] = 11 + __builtin_popcountll(path[i]);
+                tail[slot] = i;
+            }
+            auto* d_slots = dev_alloc_copy(slots);
+            auto* d_parents = dev_alloc_copy(parents);
+            auto* d_path = dev_alloc_copy(path);
+            auto* d_pos = dev_alloc_copy(pos);
+            auto* d_active = dev_alloc_copy(active);
+            VerifyTreeMeta meta{};
+            meta.M = rows;
+            meta.d_slots = d_slots;
+            meta.d_pos = d_pos;
+            meta.d_parent_idx = d_parents;
+            meta.d_tree_mask = d_path;
+            meta.d_active_row = d_active;
+            meta.speculative = true;
+            meta.commit_gdn_root = commit;
+            const size_t output_n = rows * kGdnValueDim;
+            auto run = [&](AttnStatePool* target) {
+                for (int s = 0; s < 2; ++s) {
+                    const size_t idx = s * kNumGdnLayers + layer;
+                    const float* seed = d_pqkv + s * slot_n;
+                    CUDA_CHECK(cudaMemcpyAsync(state0 + idx * state_n, seed, state_n * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(conv0 + idx * conv_n, seed + state_n, conv_n * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, stream));
+                }
+                CUDA_CHECK(cudaMemsetAsync(d_py, 0xff, output_n * sizeof(float), stream));
+                launch_gdn_sequence(gw, layer, target, d_px, d_pqkv, d_pz, d_py, meta, stream);
+                std::vector<float> snapshot(output_n + 2 * state_n);
+                CUDA_CHECK(cudaMemcpyAsync(snapshot.data(), d_py, output_n * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream));
+                for (int s = 0; s < 2; ++s) {
+                    const size_t idx = s * kNumGdnLayers + layer;
+                    CUDA_CHECK(cudaMemcpyAsync(snapshot.data() + output_n + s * state_n,
+                                               state0 + idx * state_n, state_n * sizeof(float),
+                                               cudaMemcpyDeviceToHost, stream));
+                }
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                return snapshot;
+            };
+            const auto expected = run(&reference);
+            const auto actual = run(pool);
+            for (size_t i = 0; i < expected.size(); ++i) {
+                if (!std::isfinite(expected[i]) || std::memcmp(&actual[i], &expected[i], sizeof(float)) ||
+                    (i < output_n && !active[i / kGdnValueDim] && actual[i] != 0.0f)) {
+                    std::fprintf(stderr, "FAIL: GDN M=%d %s at %zu, got %.9g expected %.9g\n",
+                                 rows, i < output_n ? "output" : "state", i, actual[i], expected[i]);
+                    std::exit(1);
+                }
+            }
+            CUDA_CHECK(cudaFree(d_slots));
+            CUDA_CHECK(cudaFree(d_parents));
+            CUDA_CHECK(cudaFree(d_path));
+            CUDA_CHECK(cudaFree(d_pos));
+            CUDA_CHECK(cudaFree(d_active));
+        };
+        check_tree(8, false, false);
+        check_tree(12, false, true);
+        check_tree(16, true, true);
+        check_tree(capacity, false, true);
+        check_tree(capacity, true, false);
+        std::printf("[PASS] GDN short trees match full verify bitwise across forks, padding, slots and commits\n");
+    }
+
     // Compare two successive independent batches against staged tree commits.
     // Slot 1 is inactive. Row 23 exercises a mask bit past the first 16 warps.
     {
@@ -1095,6 +1188,43 @@ void run_suite_qsa_for_precision(KvPrecision prec, const char* prec_name, float 
         CUDA_CHECK(cudaMemcpy(sgot.data(), d_out, kQsaOutInDim * sizeof(float), cudaMemcpyDeviceToHost));
         max_cow_err = std::max(max_cow_err, compare_buffers(sgot.data(), sref.data(), kQsaOutInDim).max_abs);
         cudaFree(dx); cudaFree(dqf); cudaFree(dk); cudaFree(dv); cudaFree(dpos);
+    }
+
+    // The same bucket can hold a dense prefix and a sparse query. Compare
+    // their outputs to independent launches, poisoning index scratch before
+    // the combined call to detect accidental reuse of an earlier projection.
+    {
+        constexpr int rows = 2;
+        auto* d_slots = dev_alloc_copy(std::vector<int32_t>{1, 0});
+        auto* d_pos = dev_alloc_copy(std::vector<int32_t>{kChunkA + 4, kTotPf});
+        VerifyTreeMeta meta{};
+        meta.speculative = true;
+        for (int i = 0; i < rows; ++i) {
+            meta.d_slots = d_slots + i;
+            meta.d_pos = d_pos + i;
+            launch_qsa_attention(qw, 0, pool, d_x + i * kHiddenSize, d_qf + i * kQsaQFullDim,
+                                 d_k + i * kQsaKvDim, d_v + i * kQsaKvDim,
+                                 d_out + i * kQsaOutInDim, meta, stream);
+        }
+        CUDA_CHECK(cudaMemsetAsync(pool->view.d_scratch_q_idx, 0xff,
+                                   rows * kQsaIdxHeads * kQsaIdxKeyDim * sizeof(float), stream));
+        meta.M = rows;
+        meta.d_slots = d_slots;
+        meta.d_pos = d_pos;
+        launch_qsa_attention(qw, 0, pool, d_x, d_qf, d_k, d_v, d_out + rows * kQsaOutInDim, meta, stream);
+        std::vector<float> outputs(2 * rows * kQsaOutInDim);
+        CUDA_CHECK(cudaMemcpyAsync(outputs.data(), d_out, outputs.size() * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (int i = 0; i < rows * kQsaOutInDim; ++i) {
+            if (!std::isfinite(outputs[i]) ||
+                std::memcmp(&outputs[i], &outputs[rows * kQsaOutInDim + i], sizeof(float))) {
+                std::fprintf(stderr, "FAIL: QSA %s dense/sparse batch at %d\n", prec_name, i);
+                std::exit(1);
+            }
+        }
+        CUDA_CHECK(cudaFree(d_slots));
+        CUDA_CHECK(cudaFree(d_pos));
     }
 
     // 3b. Long-Context (`past_len = 2350 > 2051`, `2350 % 4 = 2`!) Multi-Branch Speculative Tree `M = 16`

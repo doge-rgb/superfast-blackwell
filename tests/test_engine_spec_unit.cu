@@ -87,6 +87,13 @@ void test_suffix_automaton() {
 }
 
 void test_tree_planner() {
+    const uint64_t fork = 1ULL | (1ULL << 5) | (1ULL << 31);
+    for (int n : {0, 1, 2, 3, 4, 193, 256}) {
+        const auto window = sf::penalty_window(fork, 3, 192, n);
+        assert(window.ancestors == (n == 0 ? 0 : n == 1 ? 1ULL << 31 : n == 2 ? fork - 1 : fork));
+        assert(window.prior == std::clamp(n - 3, 0, 190));
+    }
+
     sf::SuffixAutomaton sa(3, 64, 4096);
     // History contains a known sequence after DFlash2's 7-token chain `[501..507] -> [601..612]`
     std::vector<int32_t> hist = {
@@ -171,6 +178,54 @@ void test_tree_planner() {
     }
     assert(saw_fork_at_p2);
     assert(saw_graft_601);
+
+    // A competing branch matches a span near the start of a long prompt.
+    // The predicted tail must be available even after restoring the index,
+    // and a target mismatch on that branch must terminate verification.
+    {
+        std::vector<int32_t> prompt(12170);
+        for (int i = 0; i < int(prompt.size()); ++i) prompt[i] = 20000 + i;
+        const int32_t phrase[] = {501, 502, 1503, 504, 505, 790, 791, 792, 793};
+        std::copy_n(phrase, std::size(phrase), prompt.begin() + 10);
+        sf::SuffixAutomaton index;
+        index.sync(prompt.data(), prompt.size());
+        auto restored = index;
+        restored.append(999);
+        const auto branches = sf::TreePlanner::build_hybrid_tree(
+            999, prompt.size(), 32, 32, sp, &lat, &restored, costs, true);
+        int graft = -1;
+        std::vector<int32_t> picks(branches.bucket_m, 12345);
+        for (int m = 0; m < branches.num_nodes; ++m) {
+            if (branches.tokens[m] == 790) graft = m;
+            if (branches.depth[m] < 6) picks[m] = phrase[branches.depth[m]];
+        }
+        assert(graft >= 0 && branches.source[graft] == sf::TokenSource::Suffix);
+        const auto verified = sf::TreePlanner::verify_tree_picks(branches, picks.data());
+        assert(verified.num_accepted_tokens == 7 && verified.accepted_rows[6] == graft);
+        assert(verified.emitted_tokens[6] == 12345);
+    }
+
+    // Block two follows the anchor predicted by the first seven rows.
+    // Verify the join, the context bound, and rejection of a wrong eighth ID.
+    {
+        sf::DFlash2Lattice two{};
+        two.num_positions = 14;
+        two.top_k = 1;
+        two.has_primary_path = true;
+        for (int p = 0; p < 14; ++p) {
+            two.primary_ids[p] = 100 + p;
+            two.primary_conf[p] = 0.99f;
+        }
+        const auto chain = sf::TreePlanner::build_hybrid_tree(99, 2046, 24, 20, sp, &two, nullptr);
+        assert(chain.max_depth == 14 && chain.positions[14] == 2060);
+        int32_t picks[16]{};
+        for (int i = 0; i < 7; ++i) picks[i] = 100 + i;
+        picks[7] = 888;
+        const auto outcome = sf::TreePlanner::verify_tree_picks(chain, picks);
+        assert(outcome.num_accepted_tokens == 8 && outcome.emitted_tokens[7] == 888);
+        const auto capped = sf::TreePlanner::build_hybrid_tree(99, 2046, 24, 9, sp, &two, nullptr);
+        assert(capped.max_depth <= 8);
+    }
 
     for (int m = plan.num_nodes; m < plan.bucket_m; ++m) {
         assert(plan.active_row[m] == 0u);

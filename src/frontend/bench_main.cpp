@@ -451,7 +451,9 @@ void print_usage(const char* prog) {
         "  --decode-scale <factor>     Scale max_tokens of single-stream fixtures (default: 1.0)\n"
         "  --drafter <mode>            hybrid|dflash2|suffix|mtp|none (default: hybrid)\n"
         "  --spec <nodes>              Speculative tree M-budget (default: 24)\n"
-        "  --spec-chain <depth>        Max speculative chain depth (default: 16)\n"
+        "  --two-block-df              Try a second block on confident greedy drafts (opt-in)\n"
+        "  --no-two-block-df           Disable adaptive second draft block\n"
+        "  --spec-chain <depth>        Max speculative chain depth (default: 24)\n"
         "  --max-running <slots>       Engine max_running slots (default: 64)\n"
         "  --kv <int8|fp8|bf16>        KV cache dtype (default: int8)\n"
         "  --kv-pool-tokens <tokens>   KV pool capacity in tokens (default: 131072)\n"
@@ -509,6 +511,10 @@ int main(int argc, char** argv) {
             drafter_str = require_arg(i, "--drafter");
         } else if (arg == "--spec") {
             ecfg.spec_tree_budget = std::max(0, std::atoi(require_arg(i, "--spec")));
+        } else if (arg == "--two-block-df") {
+            ecfg.allow_two_block_df = true;
+        } else if (arg == "--no-two-block-df") {
+            ecfg.allow_two_block_df = false;
         } else if (arg == "--spec-chain") {
             ecfg.spec_max_chain = std::max(1, std::atoi(require_arg(i, "--spec-chain")));
         } else if (arg == "--max-running") {
@@ -778,6 +784,7 @@ int main(int argc, char** argv) {
     report.set("mode", "bare_metal_in_process");
     report.set("model_path", pack_name);
     report.set("drafter", drafter_str);
+    report.set("allow_two_block_df", ecfg.allow_two_block_df);
     report.set("spec_tree_budget", static_cast<int64_t>(ecfg.spec_tree_budget));
     report.set("kv_dtype", ecfg.kv_dtype);
 

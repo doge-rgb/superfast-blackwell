@@ -1637,17 +1637,37 @@ __device__ __forceinline__ uint32_t planes_scale_pair(uint32_t raw) {
 
 // One warp per output tile avoids a CTA rendezvous for the small K/V
 // projections. Keep the 64-column accumulation boundary of the tiled path.
-__global__ void planes_mma8_kernel(const uint8_t* __restrict__ w, const float* d_scale, float h_scale,
+struct PlaneOutput {
+    const uint8_t* w;
+    const float* scale;
+    float* y;
+    float multiplier;
+    int rows;
+};
+
+__global__ void planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutput third,
                                    const uint2* __restrict__ packed, const float2* __restrict__ scales,
-                                   float* __restrict__ y, int rows, int cols, int M) {
+                                   int cols, int M) {
+    int row = blockIdx.x * 16;
+    if (row >= a.rows) {
+        row -= a.rows;
+        a = second;
+        if (row >= second.rows) {
+            row -= second.rows;
+            a = third;
+        }
+    }
+    const uint8_t* w = a.w;
+    float* y = a.y;
+    const int rows = a.rows;
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2;
     const int c = lane & 3;
-    const int r0 = blockIdx.x * 16 + g;
+    const int r0 = row + g;
     const int r1 = r0 + 8;
     const int stride = cols >> 1;
     const uint8_t* w_scales = w + static_cast<size_t>(rows) * stride;
-    const float multiplier = d_scale ? *d_scale : h_scale;
+    const float multiplier = a.scale ? *a.scale : a.multiplier;
     float acc[4] = {};
     #pragma unroll 4
     for (int kb = 0; kb < (cols >> 6); ++kb) {
@@ -1859,6 +1879,34 @@ void nvfp4_planes_prefill_bm64_bn64_kernel(const uint8_t* __restrict__ base_ptr,
     }
 }
 
+// Share the activation pack across Q/K/V, gate/up, or committed K/V.
+// Each warp selects exactly one projection and uses its own row stride and scale.
+static bool launch_planes_group(const float* x, int M, void* workspace, cudaStream_t stream,
+                                const LinearWeight& w0, float* y0,
+                                const LinearWeight* w1 = nullptr, float* y1 = nullptr,
+                                const LinearWeight* w2 = nullptr, float* y2 = nullptr) {
+    const int cols = w0.cols;
+    if (!workspace || M < 3 || M > 8 || cols <= 0 || cols > kMaxQ8Cols || cols % 64) return false;
+    auto valid = [cols](const LinearWeight& w, float* y) {
+        return w.dtype == TensorDType::NVFP4_PLANES && w.cols == cols &&
+               w.rows > 0 && w.rows % 16 == 0 && w.data && y;
+    };
+    if (!valid(w0, y0) || (w1 && !valid(*w1, y1)) || (w2 && !valid(*w2, y2))) return false;
+    auto output = [](const LinearWeight& w, float* y) {
+        return PlaneOutput{static_cast<const uint8_t*>(w.data), w.d_scale, y, w.h_scale, w.rows};
+    };
+    const PlaneOutput a = output(w0, y0);
+    const PlaneOutput b = w1 ? output(*w1, y1) : PlaneOutput{};
+    const PlaneOutput c = w2 ? output(*w2, y2) : PlaneOutput{};
+    const GemmWorkspaceView ws = make_workspace_view(workspace);
+    planes_pack8_kernel<<<cols / 64, 256, 0, stream>>>(
+        x, reinterpret_cast<uint32_t*>(ws.f16_act), ws.f16_row_scale, cols, M);
+    planes_mma8_kernel<<<(a.rows + b.rows + c.rows) / 16, 32, 0, stream>>>(
+        a, b, c, reinterpret_cast<const uint2*>(ws.f16_act),
+        reinterpret_cast<const float2*>(ws.f16_row_scale), cols, M);
+    return true;
+}
+
 static void launch_nvfp4_planes_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
                                        void* workspace, cudaStream_t stream) {
     if (M <= 0 || W.rows <= 0 || W.cols <= 0) return;
@@ -1872,14 +1920,8 @@ static void launch_nvfp4_planes_linear(const LinearWeight& W, const float* d_x, 
                 d_y + static_cast<size_t>(m0) * W.rows,
                 W.rows, W.cols, cur_m);
         }
-    } else if (M <= 8 && workspace && W.cols <= kMaxQ8Cols) {
-        const GemmWorkspaceView ws = make_workspace_view(workspace);
-        planes_pack8_kernel<<<W.cols / 64, 256, 0, stream>>>(
-            d_x, reinterpret_cast<uint32_t*>(ws.f16_act), ws.f16_row_scale, W.cols, M);
-        planes_mma8_kernel<<<W.rows / 16, 32, 0, stream>>>(
-            static_cast<const uint8_t*>(W.data), W.d_scale, W.h_scale,
-            reinterpret_cast<const uint2*>(ws.f16_act), reinterpret_cast<const float2*>(ws.f16_row_scale),
-            d_y, W.rows, W.cols, M);
+    } else if (launch_planes_group(d_x, M, workspace, stream, W, d_y)) {
+        return;
     } else if (M <= 8) {
         const int num_rt = W.rows >> 4;
         dim3 grid((num_rt + 3) / 4, 1);
@@ -2008,6 +2050,9 @@ void launch_linear_pair(const LinearWeight& W0, float* d_y0,
     using namespace gemm_internal;
     if (M <= 0) return;
 
+    if (W0.dtype == TensorDType::NVFP4_PLANES &&
+        launch_planes_group(d_x, M, workspace, stream, W0, d_y0, &W1, d_y1)) return;
+
     // Fast fused single-quantize + single-kernel path when both are Q6_K of same K!
     if (W0.dtype == TensorDType::Q6_K && W1.dtype == TensorDType::Q6_K && W0.cols == W1.cols && workspace != nullptr) {
         const GemmWorkspaceView ws = make_workspace_view(workspace);
@@ -2046,6 +2091,9 @@ void launch_linear_triple(const LinearWeight& W0, float* d_y0,
                           const GemmWeightCache* cache, void* workspace, cudaStream_t stream) {
     using namespace gemm_internal;
     if (M <= 0) return;
+
+    if (W0.dtype == TensorDType::NVFP4_PLANES &&
+        launch_planes_group(d_x, M, workspace, stream, W0, d_y0, &W1, d_y1, &W2, d_y2)) return;
 
     // Fast fused single-quantize + single-kernel path when all 3 are Q6_K of same K (e.g. QSA q + k + v!)
     if (W0.dtype == TensorDType::Q6_K && W1.dtype == TensorDType::Q6_K && W2.dtype == TensorDType::Q6_K &&

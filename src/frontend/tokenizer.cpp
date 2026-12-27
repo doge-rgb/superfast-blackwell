@@ -3378,7 +3378,8 @@ json::Value decode_tool_param_value(std::string_view raw_val, unsigned kinds) {
         if ((kinds & Null) && (word == "null" || word == "none")) return json::Value(nullptr);
     }
     json::Value parsed;
-    if (kinds != Text && json::parse(text, parsed)) {
+    if (kinds != Text && (json::parse(text, parsed) ||
+        (!(kinds & Text) && (kinds & (Object | Array)) && json::parse_tool_container(text, parsed)))) {
         if (parsed.is_float() && (kinds & Integer) && !(kinds & (Number | Text))) {
             const double number = parsed.as_double();
             if (number >= -0x1p63 && number < 0x1p63 && std::trunc(number) == number) {

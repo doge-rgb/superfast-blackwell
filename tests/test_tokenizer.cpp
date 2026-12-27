@@ -475,6 +475,8 @@ void test_agent_parameters(const sf::Tokenizer& tok) {
         "parameters":{"type":"object","properties":{"content":{"type":"string"},
         "count":{"type":["integer","null"]},"offset":{"type":["null","integer"]},
         "flag":{"type":"boolean"},"enabled":{"type":["boolean","null"]},
+        "meta":{"type":"object"},"nested":{"type":"array"},"broken":{"type":"object"},
+        "verbatim":{"type":"string"},
         "literal":{"type":"string"},"raw":{"type":"string"}}}}}])";
     // Include literal Qwen control strings in the body as data tokens and feed
     // only the outer control IDs as special tokens, just like encoded history.
@@ -487,7 +489,14 @@ void test_agent_parameters(const sf::Tokenizer& tok) {
         "<parameter=count>\n-1024\n</parameter>\n<parameter=offset>\nnull\n</parameter>\n"
         "<parameter=flag>\nFalse\n</parameter>\n<parameter=raw>\n42\n</parameter>\n"
         "<parameter=enabled>\nTrue\n</parameter>\n<parameter=literal>\nTrue\n</parameter>\n"
+        "<parameter=meta>\n{'id': 7}\n</parameter>\n"
+        "<parameter=nested>\n[{'name': 'O\\'Brien', 'label': '007'}, None, True, False]\n</parameter>\n"
+        "<parameter=broken>\n{'id': 7} trailing\n</parameter>\n"
+        "<parameter=verbatim>\n{'id': 7}\n</parameter>\n"
         "<parameter=untyped>\n[3]\n</parameter>\n</function>\n";
+    sf::json::Value invalid;
+    CHECK(!sf::json::parse("{'id': 7}", invalid) && !sf::json::parse("[True, None]", invalid),
+          "HTTP input must still require JSON");
     const auto tokens = tok.encode(body, false);
     for (bool incremental : {false, true}) {
         sf::Qwen4StreamParser parser(false, tools, incremental);
@@ -518,6 +527,12 @@ void test_agent_parameters(const sf::Tokenizer& tok) {
         CHECK(args.get("enabled").is_bool() && args.get("enabled").as_bool(), "Python True boolean");
         CHECK(args.get("literal").as_string() == "True", "Python literal in a string parameter");
         CHECK(args.get("raw").as_string() == "42", "Quoted numeric value");
+        CHECK(args.get("meta").get("id").is_int() && args.get("meta").get("id").as_int() == 7,
+              "Expected a typed object with a numeric field");
+        CHECK(args.get("nested").dump() == R"([{"name":"O'Brien","label":"007"},null,true,false])",
+              "Nested literal values changed in " + args.dump());
+        CHECK(args.get("broken").as_string() == "{'id': 7} trailing", "Partial object was accepted");
+        CHECK(args.get("verbatim").as_string() == "{'id': 7}", "A string field was reinterpreted");
         CHECK(args.get("untyped").as_string() == "[3]", "Unknown parameter must stay text");
     }
 }

@@ -57,7 +57,8 @@ void print_usage(const char* prog) {
         "  --page-size <tokens>        KV page / prefix-cache block size (default: 64)\n"
         "  --drafter <mode>            Speculative drafter: hybrid|dflash2|suffix|mtp|none (default: hybrid)\n"
         "  --spec <nodes>              Speculative verify tree M-budget (0=off, default: 24)\n"
-        "  --spec-chain <depth>        Max speculative chain depth (default: 16)\n"
+        "  --spec-chain <depth>        Max speculative chain depth (default: 24)\n"
+        "  --two-block-df              Try a second block on confident greedy drafts (opt-in)\n"
         "  --no-two-block-df           Disable 2-block DFlash2 chaining\n"
         "  --prefill-chunk <tokens>    Chunk size for Tensor Core prefill (default: 4096)\n"
         "  --vram-reserve-mib <mib>    Unified memory reserve for OS/desktop (default: 16384)\n"
@@ -132,6 +133,8 @@ int main(int argc, char** argv) {
             ecfg.spec_tree_budget = std::max(0, std::atoi(require_arg(i, "--spec")));
         } else if (arg == "--spec-chain") {
             ecfg.spec_max_chain = std::max(1, std::atoi(require_arg(i, "--spec-chain")));
+        } else if (arg == "--two-block-df") {
+            ecfg.allow_two_block_df = true;
         } else if (arg == "--no-two-block-df") {
             ecfg.allow_two_block_df = false;
         } else if (arg == "--prefill-chunk") {

@@ -37,7 +37,7 @@ run_superfast_http() {
     echo "[head_to_head] ERROR: $SF_BIN not built yet. Run 'make' first." >&2
     exit 1
   fi
-  SF_CMD="${SF_SERVER_CMD:-$(printf %q "$SF_BIN") serve --model $(printf %q "$SF_MODEL") --alias $MODEL_ALIAS --host 127.0.0.1 --port $PORT --max-running ${SF_MAX_RUNNING:-32}}"
+  SF_CMD="${SF_SERVER_CMD:-$(printf %q "$SF_BIN") serve --model $(printf %q "$SF_MODEL") --alias $MODEL_ALIAS --host 127.0.0.1 --port $PORT --kv int8 --drafter hybrid --spec ${SF_SPEC:-24} --spec-chain 24 --no-two-block-df --vram-reserve-mib 24576 --fit-max-tokens --max-running ${SF_MAX_RUNNING:-32}}"
   if [[ -n "${SF_MAX_CONTEXT:-}" && -z "${SF_SERVER_CMD:-}" ]]; then
     SF_CMD+=" --max-context $SF_MAX_CONTEXT"
   fi

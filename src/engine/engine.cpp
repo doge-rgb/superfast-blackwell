@@ -25,6 +25,7 @@
 #include <future>
 #include <mutex>
 #include <random>
+#include <span>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -860,7 +861,9 @@ struct Engine::Impl {
 
         // Check PrefixCheckpointCache first (avoids 63 MiB redundant memset on cache hits!)
         PrefixMatchResult pmatch{};
-        if (cfg_.enable_prefix_cache && prefix_cache_.enabled()) {
+        // A prefix from another batch may have used a different reduction
+        // order. Report probabilities from a reproducible cold forward pass.
+        if (st.req.sampling.logprobs < 0 && cfg_.enable_prefix_cache && prefix_cache_.enabled()) {
             pmatch = prefix_cache_.match_and_restore(
                 st.req.session_id,
                 prompt.data(),
@@ -1151,8 +1154,8 @@ struct Engine::Impl {
 
         for (size_t i = 0; i < n; ++i) {
             const int32_t np = static_cast<int32_t>(jobs[i].req.prompt_tokens.size());
-            // Route invalid, empty, or multi-chunk (`> prefill_chunk_`) prompts through single-slot prefill
-            if (np <= 0 || np >= cfg_.max_context || np > prefill_chunk_) {
+            // Score requests use the same projection shape as single-slot prefill.
+            if (np <= 0 || np >= cfg_.max_context || np > prefill_chunk_ || jobs[i].req.sampling.logprobs >= 0) {
                 admit_and_prefill_slot(*free_slots[i], std::move(jobs[i]));
                 continue;
             }
@@ -1355,7 +1358,7 @@ struct Engine::Impl {
                     rp               = DeviceRowSampleParams{};
                     rp.seed          = bc.st->effective_seed;
                     rp.draw_pos      = bc.N_p - 1;
-                    rp.tree_anc_mask = 1ULL;
+                    rp.tree_anc_mask = slot_pen ? 1ULL : 0ULL;
                     rp.temperature   = sp.temperature;
                     rp.top_p         = sp.top_p;
                     rp.min_p         = sp.min_p;
@@ -1426,55 +1429,50 @@ struct Engine::Impl {
     }
 
     // ------------------------------------------------------------------------
-    // Step 2: DFlash2 Lattice Draft Extractor (Target-Conditioned 7-Position Block)
+    // Step 2: Extract a target-conditioned draft and optional continuation.
     // ------------------------------------------------------------------------
-    void populate_dflash2_lattice(ActiveSlot& st, int /*slot_budget*/, int /*rem_gen*/, DFlash2Lattice& lat) {
-        lat = DFlash2Lattice{};
-        constexpr int D1 = kDfBlockSize - 1; // 7
+    void populate_dflash2_lattice(ActiveSlot& st, int budget, int remaining, DFlash2Lattice& lat) {
+        constexpr int horizon = kDfBlockSize - 1;
+        static_assert(2 * horizon <= DFlash2Lattice::kMaxPositions && kDfTopK == DFlash2Lattice::kMaxTopK);
+        lat.top_k = kDfTopK;
+        lat.has_pairs = lat.pairs_include_unary = lat.has_primary_path = true;
 
-        const auto t_d0 = Clock::now();
-        run_df2_draft_slot(st.slot_id, st.pending_anchor, st.committed_len);
-        cudaStreamSynchronize(stream_);
-        const double d_ms = elapsed_ms(t_d0, Clock::now());
-
-        lat.num_positions    = D1;
-        lat.top_k            = kDfTopK;
-        lat.has_pairs        = true;
-        lat.pairs_include_unary = true;
-        lat.has_primary_path = true;
-
-        for (int p = 0; p < D1; ++p) {
-            lat.primary_ids[p]  = gpu_buf_.h_df2_draft_ids[p];
-            lat.primary_conf[p] = gpu_buf_.h_df2_conf[p];
-            for (int k = 0; k < kDfTopK; ++k) {
-                lat.cand_id[p][k] = gpu_buf_.h_df2_top_ids[p * kDfTopK + k];
-                lat.cand_lp[p][k] = gpu_buf_.h_df2_top_lps[p * kDfTopK + k];
-                for (int kp = 0; kp < kDfTopK; ++kp) {
-                    lat.pairs[p][kp][k] = gpu_buf_.h_df2_pairs[(p * kDfTopK + kp) * kDfTopK + k];
-                }
+        auto draft = [&](int offset, int anchor) {
+            const auto start = Clock::now();
+            run_df2_draft_slot(st.slot_id, anchor, st.committed_len + offset);
+            cudaStreamSynchronize(stream_);
+            bucket_costs_.observe_draft_ms(elapsed_ms(start, Clock::now()));
+            lat.num_positions = offset + horizon;
+            std::copy_n(gpu_buf_.h_df2_draft_ids, horizon, lat.primary_ids + offset);
+            std::copy_n(gpu_buf_.h_df2_conf, horizon, lat.primary_conf + offset);
+            for (int p = 0; p < horizon; ++p) {
+                std::copy_n(gpu_buf_.h_df2_top_ids + p * kDfTopK, kDfTopK, lat.cand_id[offset + p]);
+                std::copy_n(gpu_buf_.h_df2_top_lps + p * kDfTopK, kDfTopK, lat.cand_lp[offset + p]);
+                std::memcpy(lat.pairs[offset + p], gpu_buf_.h_df2_pairs + p * kDfTopK * kDfTopK,
+                            sizeof(lat.pairs[0]));
             }
-        }
+        };
+        draft(0, st.pending_anchor);
+        if (!cfg_.allow_two_block_df || budget < 2 * horizon + 1 || remaining <= 2 * horizon ||
+            cfg_.spec_max_chain < 2 * horizon || st.req.sampling.temperature > 0) return;
 
-        // Note: DFlash2's 5-layer KV ring requires target hidden-state taps `{20,24,28,32,36}` at every
-        // context position; chaining a 2nd DFlash2 block before target verification attends to unverified
-        // mask-token KV (`[248077 x 7]`). Coherent depth extension beyond +7 (+8..+24) is instead grafted
-        // at zero GPU cost via `SuffixAutomaton::propose_after` inside `TreePlanner`!
-        bucket_costs_.observe_draft_ms(d_ms);
+        // The ring reserves 64 extra positions beyond the visible window. The
+        // second pass reads speculative K/V from the first and replaces its last
+        // mask with the predicted anchor. Only target-verified taps are committed.
+        float reach = 1.0f;
+        for (int p = 0; p < horizon; ++p) reach *= lat.primary_conf[p];
+        if (reach >= 0.40f) draft(horizon, lat.primary_ids[horizon - 1]);
     }
 
     // ------------------------------------------------------------------------
     // Step 3: Multi-Stream Continuous-Batching & Speculative Tree Decode Step
     // ------------------------------------------------------------------------
-    void run_decode_batch_step(std::vector<ActiveSlot*>& batch) {
+    void run_decode_batch_step(std::span<ActiveSlot*> batch) {
         const int C = static_cast<int>(batch.size());
         if (C <= 0) return;
 
-        // 4-Gear Automatic Per-Slot Tree Budget Policy:
-        //   C == 1     : Full Hybrid DFlash2 (1 or 2 block) + Suffix Multi-Branch Tree (M <= 32)
-        //   C == 2..4  : 1-Block DFlash2 + Suffix Sub-Trees (M_slot <= 12, M_total <= 48)
-        //   C == 5..16 : Zero-Cost O(1) Suffix Automaton Sub-Trees (M_slot <= 64/C, M_total <= 64)
-        // Optional per-request speculative mode tag in `session_id` (e.g. "__spec:none:1", "__spec:none_tc:1",
-        // "__spec:df2_tc:16", "__spec:sfx_tc:16", "__spec:hyb_tc:24") for zero-reload 0-ULP parity tests!
+        // Parity tests can select a drafter per request without a model reload.
+        // The _tc suffix pads the reference path to at least eight rows.
         int force_min_bucket = 1;
         auto parse_req_spec_tag = [&](const std::string& sid, DrafterMode& io_mode, int& io_budget) -> bool {
             if (sid.rfind("__spec:", 0) != 0) return false;
@@ -1495,12 +1493,14 @@ struct Engine::Impl {
             return true;
         };
 
-        //   C == 1     : Full Hybrid DFlash2 + Suffix Multi-Branch Tree (M <= 24..32)
-        //   C == 2..16 : Wide Tensor-Core Continuous Batching + High-Precision Order-6/12 Suffix Superblocks!
-        //   C >= 17    : Pure Wide Tensor-Core 1-Token-Per-Slot Continuous Batching (M_total = C <= 64)
+        // Only a single slot runs DFlash2. Up to 16 slots can use suffix
+        // matches. Larger batches allocate one target row per slot.
         DrafterMode eff_drafter = cfg_.drafter;
         int eff_budget          = cfg_.spec_tree_budget;
-        if (C == 1) {
+        const bool scoring = C == 1 && batch[0]->req.sampling.logprobs >= 0;
+        if (scoring) {
+            eff_budget = 1;
+        } else if (C == 1) {
             (void)parse_req_spec_tag(batch[0]->req.session_id, eff_drafter, eff_budget);
         }
         const bool spec_enabled = (eff_drafter != DrafterMode::None && eff_budget > 1);
@@ -1542,7 +1542,7 @@ struct Engine::Impl {
 
             DrafterMode slot_mode = eff_drafter;
             int slot_b = per_slot_budget;
-            (void)parse_req_spec_tag(st.req.session_id, slot_mode, slot_b);
+            if (!scoring) (void)parse_req_spec_tag(st.req.session_id, slot_mode, slot_b);
             slot_b = std::min({slot_b, per_slot_budget, rem_gen});
             const bool slot_df2 = use_neural_df2 &&
                 (slot_mode == DrafterMode::Hybrid || slot_mode == DrafterMode::DFlash2 || slot_mode == DrafterMode::Mtp);
@@ -1562,9 +1562,7 @@ struct Engine::Impl {
                 st.committed_len + slot_b + 2 >= cfg_.max_context) {
                 st.step_plan = TreePlanner::build_single_token(st.pending_anchor, st.committed_len);
             } else {
-                // Zero-Cost Grace-CPU Suffix Superblock Fast-Path:
-                // When SuffixAutomaton already has an Order-6 or Order-12 lock-on continuation (>= 8 tokens)
-                // at low/greedy temperature, skip the 6.4 ms DFlash2 GPU draft pass + host sync completely!
+                // A long match can supply the proposals without a draft pass.
                 bool skip_df2_for_sfx_lockon = false;
                 if (slot_df2 && slot_sfx &&
                     (!std::isfinite(st.req.sampling.temperature) || st.req.sampling.temperature <= 0.25f)) {
@@ -1582,12 +1580,14 @@ struct Engine::Impl {
                     populate_dflash2_lattice(st, slot_b, rem_gen, lat);
                     lat_ptr = &lat;
                 }
+                SamplingParams proposal = st.req.sampling;
+                proposal.seed = st.effective_seed;
                 st.step_plan = TreePlanner::build_hybrid_tree(
                     st.pending_anchor,
                     st.committed_len,
                     std::min(slot_b, kMaxTreeNodes - total_rows - (C - 1 - i)),
-                    rem_gen,
-                    st.req.sampling,
+                    std::min(rem_gen, 1 + std::clamp(cfg_.spec_max_chain, 1, kMaxSpecTreeNodes - 1)),
+                    proposal,
                     lat_ptr,
                     slot_sfx ? &st.suffix : nullptr,
                     bucket_costs_,
@@ -1693,7 +1693,9 @@ struct Engine::Impl {
                     rp               = DeviceRowSampleParams{};
                     rp.seed          = st.effective_seed;
                     rp.draw_pos      = pl.positions[m];
-                    rp.tree_anc_mask = pl.tree_anc_mask[m]; // Relative to `slot_row0`!
+                    const auto window = penalty_window(pl.tree_anc_mask[m], pl.depth[m] + 1,
+                                                       slot_max_h, slot_pen ? sp.penalty_last_n : 0);
+                    rp.tree_anc_mask = window.ancestors;
                     rp.temperature   = sp.temperature;
                     rp.top_p         = sp.top_p;
                     rp.min_p         = sp.min_p;
@@ -1701,13 +1703,8 @@ struct Engine::Impl {
                     rp.rep_penalty   = sp.repetition_penalty;
                     rp.freq_penalty  = sp.frequency_penalty;
                     rp.pres_penalty  = sp.presence_penalty;
-                    // Trim prior history by `depth[m] + 1` (since `tree_anc_mask[m]` has `depth[m] + 1` tokens)
-                    // so `[prior + tree_anc]` equals the exact `penalty_last_n` window!
-                    const int want_prior = slot_pen
-                                               ? std::min<int>(slot_max_h, std::max<int>(0, sp.penalty_last_n - (pl.depth[m] + 1)))
-                                               : 0;
-                    rp.hist_offset   = slot_hist_off + (slot_max_h - want_prior);
-                    rp.hist_len      = want_prior;
+                    rp.hist_offset   = slot_hist_off + (slot_max_h - window.prior);
+                    rp.hist_len      = window.prior;
                     rp.slot_row0     = st.batch_row0;
                     rp.want_logprobs = sp.logprobs;
                     rp.active        = 1u;
@@ -2086,9 +2083,18 @@ struct Engine::Impl {
                 active_decode_cnt_.store(static_cast<int32_t>(active_batch.size()), std::memory_order_relaxed);
                 kv_used_tokens_.store(used_kv, std::memory_order_relaxed);
 
-                if (!active_batch.empty()) {
-                    run_decode_batch_step(active_batch);
+                // A tree can agree on the token yet round its raw logprob
+                // differently. Isolate explicit score requests at M=1 while
+                // leaving the rest of the batch eligible for speculation.
+                size_t ordinary = 0;
+                for (auto* slot : active_batch) {
+                    if (slot->req.sampling.logprobs >= 0) {
+                        run_decode_batch_step({&slot, 1});
+                    } else {
+                        active_batch[ordinary++] = slot;
+                    }
                 }
+                if (ordinary) run_decode_batch_step({active_batch.data(), ordinary});
             }
             tick_live_throughput();
         }

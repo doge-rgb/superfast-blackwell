@@ -246,12 +246,10 @@ __global__ void __launch_bounds__(kSampleThreads) coupled_gumbel_sample_kernel(
         }
     }
     s_u64[tid] = local_max_key;
-    s_f32[tid] = local_max_raw;
     __syncthreads();
     for (int s = kSampleThreads >> 1; s > 0; s >>= 1) {
         if (tid < s) {
             if (s_u64[tid + s] > s_u64[tid]) s_u64[tid] = s_u64[tid + s];
-            if (s_f32[tid + s] > s_f32[tid]) s_f32[tid] = s_f32[tid + s];
         }
         __syncthreads();
     }
@@ -259,7 +257,9 @@ __global__ void __launch_bounds__(kSampleThreads) coupled_gumbel_sample_kernel(
     const float    row_max_l  = key_to_logit(top1_key);
     const int32_t  top1_id    = key_to_id(top1_key);
     const float    max_scaled = row_max_l * inv_temp;
-    const float    raw_max_f  = s_f32[0];
+    // The rank key already contains the full sanitized FP32 logit. Reuse
+    // it so the sum reduction never races a read of the old shared maximum.
+    const float    raw_max_f  = row_max_l;
 
     float raw_log_z = 0.0f;
     if (want_lp) {

@@ -92,7 +92,10 @@ public:
 
     void append(const int32_t* tokens, size_t n) {
         if (!tokens || n == 0) return;
-        hist_.reserve(hist_.size() + n);
+        // Single-token appends must retain geometric growth even after a
+        // long prompt or an exact-capacity copy from the session cache.
+        if (n > hist_.capacity() - hist_.size())
+            hist_.reserve(std::max(hist_.size() + n, 2 * hist_.capacity()));
         for (size_t i = 0; i < n; ++i) {
             const int32_t tok = tokens[i];
             if (cursor_next_ != 0) {

@@ -250,6 +250,243 @@ __global__ void __launch_bounds__(128) gdn_tree_conv_l2_kernel(
     }
 }
 
+// A short verify tree can share all its key products and decay factors across
+// column stripes. The diagonal contains the row update. Off-diagonal entries
+// are needed only on the row's path back to the committed state.
+struct GdnVerifyRow {
+    int slot;
+    unsigned ancestors;
+};
+
+template<int Rows>
+struct GdnVerifyTerms {
+    GdnVerifyRow rows[Rows];
+    float4 coeff[kGdnVHeads][Rows][Rows];
+};
+
+template<int Rows>
+__global__ void __launch_bounds__(128) gdn_verify_terms_kernel(
+    AttnPoolDeviceView pv, VerifyTreeMeta meta,
+    const float* __restrict__ q, const float* __restrict__ k,
+    const float* __restrict__ gate, const float* __restrict__ beta,
+    GdnVerifyTerms<Rows>* __restrict__ terms
+) {
+    const int vh = blockIdx.x;
+    const int m = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    int slot, pos, parent, past;
+    uint64_t path;
+    const bool active = resolve_tree_row(meta, pv, m, slot, pos, path, parent, past);
+    const unsigned self = 1u << m;
+    const unsigned ancestors = active ? static_cast<unsigned>(path) & (self - 1) : 0u;
+    if (vh == 0 && threadIdx.x == 0) terms->rows[m] = {active ? slot : -1, ancestors};
+    if (!active) return;
+
+    // Sum the log gates in path order. Keep the decay separate from the
+    // two dots so that decay * delta rounds before the two fused adds.
+    const float g = (lane <= m) ? gate[lane * kGdnVHeads + vh] : 0.0f;
+    float prefix = 0.0f, total = 0.0f;
+    for (unsigned a = ancestors; a; a &= a - 1) {
+        const int u = __ffs(a) - 1;
+        prefix += __shfl_sync(0xffffffffu, g, u);
+        if (lane == u) total = prefix;
+    }
+    const float dec = expf(prefix - total);
+    const float eg = expf(__shfl_sync(0xffffffffu, g, m));
+    const float ep = expf(prefix);
+    const float b = beta[m * kGdnVHeads + vh];
+
+    const int qh = vh % kGdnKHeads;
+    const int offset = qh * kGdnStateSize + lane;
+    constexpr int stride = kGdnKHeads * kGdnStateSize;
+    const unsigned assigned = (ancestors | self) & (0x11111111u << warp);
+    for (unsigned a = assigned; a; a &= a - 1) {
+        const int u = __ffs(a) - 1;
+        float kk = 0.0f, kq = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = offset + j * 32;
+            const float ku = k[u * stride + i];
+            kk = fmaf(ku, k[m * stride + i], kk);
+            kq = fmaf(ku, q[m * stride + i], kq);
+        }
+        kk = warp_sum_f32(kk);
+        kq = warp_sum_f32(kq);
+        const float du = __shfl_sync(0xffffffffu, dec, u);
+        if (!lane) terms->coeff[vh][m][u] = u == m ? make_float4(ep, eg, b, kq)
+                                                    : make_float4(kk, kq, du, 0.0f);
+    }
+}
+
+// Each warp owns eight adjacent columns. Its four groups of eight lanes
+// hold the four consecutive 32-row slices used by the state commit kernel.
+__device__ __forceinline__ float gdn_stripe_sum(float part, int column) {
+    const float a = __shfl_sync(0xffffffffu, part, column);
+    const float b = __shfl_sync(0xffffffffu, part, column + 8);
+    const float c = __shfl_sync(0xffffffffu, part, column + 16);
+    const float d = __shfl_sync(0xffffffffu, part, column + 24);
+    return a + b + c + d;
+}
+
+__device__ __forceinline__ void gdn_copy_vector(void* dst, const void* src) {
+    const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(address), "l"(src) : "memory");
+}
+
+template<int Rows>
+__global__ void __launch_bounds__(128) gdn_verify_stripe_kernel(
+    float* __restrict__ states, int layer, int M, bool commit_root,
+    const float* __restrict__ q, const float* __restrict__ k,
+    const float* __restrict__ v, const GdnVerifyTerms<Rows>* __restrict__ terms,
+    float* __restrict__ out
+) {
+    constexpr int Tile = Rows < 16 ? Rows : 16;
+    __shared__ float4 keys[Tile][32], queries[Tile][32];
+    __shared__ float4 coeff[Tile][Rows];
+    __shared__ float values[Tile][32];
+    __shared__ float delta[Rows][32];
+
+    const int vh = blockIdx.x >> 2;
+    const int qh = vh % kGdnKHeads;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int r0 = (lane >> 3) * 32;
+    const int c = warp * 8 + (lane & 7);
+    const int col0 = (blockIdx.x & 3) * 32;
+    const int col = col0 + c;
+
+    // Discover slot groups in a warp. Graph replay may supply a different
+    // number of slots or a different padding pattern on every launch.
+    const auto row = lane < M ? terms->rows[lane] : GdnVerifyRow{-1, 0};
+    unsigned remaining = __ballot_sync(0xffffffffu, row.slot >= 0);
+    const unsigned peers = __match_any_sync(0xffffffffu, row.slot);
+    while (remaining) {
+        const int lead = __ffs(remaining) - 1;
+        const int slot = __shfl_sync(0xffffffffu, row.slot, lead);
+        const unsigned group = __shfl_sync(0xffffffffu, peers, lead);
+        remaining &= ~group;
+        float* state = states + (((static_cast<size_t>(slot) * kNumGdnLayers + layer)
+            * kGdnVHeads + vh) * kGdnStateSize + r0) * kGdnStateSize + col;
+
+        // Keep the committed FP32 matrix resident across siblings and tile
+        // boundaries. The compact delta table represents every branch.
+        float s[32];
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) s[j] = state[j * kGdnStateSize];
+
+        for (int base = 0; base < M; base += Tile) {
+            unsigned pending = (group >> base) & ((1u << Tile) - 1);
+            if (!pending) continue;
+            #pragma unroll
+            for (int t = warp; t < Tile; t += 4) {
+                const int m = base + t;
+                if (m < M) {
+                    const int i = (m * kGdnKHeads + qh) * kGdnStateSize + lane * 4;
+                    gdn_copy_vector(&keys[t][lane], k + i);
+                    gdn_copy_vector(&queries[t][lane], q + i);
+                    values[t][lane] = v[(m * kGdnVHeads + vh) * kGdnStateSize + col0 + lane];
+                }
+            }
+            #pragma unroll
+            for (int i = tid; i < Tile * Rows; i += 128) {
+                const int t = i / Rows;
+                const int u = i % Rows;
+                // The terms kernel only writes visible entries.
+                const int step = base + t;
+                const unsigned path = __shfl_sync(0xffffffffu, row.ancestors, step);
+                if ((group & (1u << step)) && (u == step || ((path >> u) & 1u))) {
+                    gdn_copy_vector(&coeff[t][u], &terms->coeff[vh][step][u]);
+                }
+            }
+            asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+
+            for (; pending; pending &= pending - 1) {
+                const int t = __ffs(pending) - 1;
+                const int m = base + t;
+                const float4 diag = coeff[t][m];
+                float kv = 0.0f, o = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float4 km = keys[t][r0 / 4 + i];
+                    const float4 qm = queries[t][r0 / 4 + i];
+                    kv = fmaf(s[i * 4],     km.x, kv);
+                    o  = fmaf(s[i * 4],     qm.x, o);
+                    kv = fmaf(s[i * 4 + 1], km.y, kv);
+                    o  = fmaf(s[i * 4 + 1], qm.y, o);
+                    kv = fmaf(s[i * 4 + 2], km.z, kv);
+                    o  = fmaf(s[i * 4 + 2], qm.z, o);
+                    kv = fmaf(s[i * 4 + 3], km.w, kv);
+                    o  = fmaf(s[i * 4 + 3], qm.w, o);
+                }
+                kv = diag.x * gdn_stripe_sum(kv, lane & 7);
+                o  = diag.x * gdn_stripe_sum(o, lane & 7);
+                unsigned ancestors = __shfl_sync(0xffffffffu, row.ancestors, m) & group;
+                for (; ancestors; ancestors &= ancestors - 1) {
+                    const int u = __ffs(ancestors) - 1;
+                    const float4 a = coeff[t][u];
+                    const float du = a.z * delta[u][c];
+                    kv = fmaf(a.x, du, kv);
+                    o  = fmaf(a.y, du, o);
+                }
+                const float d = (values[t][c] - diag.y * kv) * diag.z;
+                if (r0 == 0) {
+                    delta[m][c] = d;
+                    const float scale = rsqrtf(static_cast<float>(kGdnStateSize));
+                    out[(m * kGdnVHeads + vh) * kGdnStateSize + col] =
+                        fmaf(diag.w, d, diag.y * o) * scale;
+                }
+                __syncwarp();
+                if (commit_root && m == lead) {
+                    const float* km = reinterpret_cast<const float*>(&keys[t][r0 / 4]);
+                    #pragma unroll
+                    for (int j = 0; j < 32; ++j) {
+                        state[j * kGdnStateSize] = fmaf(diag.y, s[j], km[j] * d);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template<int Rows>
+__global__ void __launch_bounds__(128) gdn_verify_norm_kernel(
+    const GdnVerifyTerms<Rows>* __restrict__ terms, const float* __restrict__ z,
+    const float* __restrict__ norm, float* __restrict__ out
+) {
+    const int m = blockIdx.y;
+    const int col = threadIdx.x;
+    const int i = (m * kGdnVHeads + blockIdx.x) * kGdnStateSize + col;
+    if (terms->rows[m].slot < 0) {
+        out[i] = 0.0f;
+        return;
+    }
+    const float y = out[i];
+    const float gamma = norm ? norm[col] : 1.0f;
+    const float sigmoid = 1.0f / (1.0f + expf(-z[i]));
+    const float partial = warp_sum_f32(y * y);
+    __shared__ float sums[4];
+    if (!(col & 31)) sums[col >> 5] = partial;
+    __syncthreads();
+    const float sq = sums[0] + sums[1] + sums[2] + sums[3];
+    out[i] = y * rsqrtf(sq / static_cast<float>(kGdnStateSize) + kRmsEps) * gamma * sigmoid;
+}
+
+template<int Rows>
+void gdn_verify_short(const AttnPoolDeviceView& pv, int layer, const VerifyTreeMeta& meta,
+                      const float* q, const float* k, const float* v, const float* gate, const float* beta,
+                      const float* z, const float* norm, float* out, cudaStream_t stream) {
+    auto* terms = static_cast<GdnVerifyTerms<Rows>*>(pv.d_scratch_gdn_chunk);
+    const dim3 grid(kGdnVHeads, meta.M);
+    gdn_verify_terms_kernel<<<grid, 128, 0, stream>>>(pv, meta, q, k, gate, beta, terms);
+    gdn_verify_stripe_kernel<<<4 * kGdnVHeads, 128, 0, stream>>>(
+        pv.d_gdn_state, layer, meta.M, meta.commit_gdn_root, q, k, v, terms, out);
+    gdn_verify_norm_kernel<<<grid, 128, 0, stream>>>(terms, z, norm, out);
+}
+
 // 1c. Unified 512-Thread Gated DeltaNet Recurrence + Per-Head RMSNorm * ssm_norm * sigmoid(z) Kernel!
 //     - Grid = (kGdnVHeads = 32, slot_groups), Block = dim3(128, 4) = 512 threads:
 //       `col = threadIdx.x` (0..127), `rg = threadIdx.y` (0..3 -> owns 32 rows `[rg*32 .. rg*32+31]` of column `col`!).
@@ -1389,7 +1626,15 @@ void launch_gdn_recurrent(
     gdn_tree_conv_l2_kernel<<<dim3(kGdnConvChannels / kGdnStateSize, conv_rows), kGdnStateSize, 0, stream>>>(
         pv, gdn_layer_idx, w.ssm_conv1d, d_qkv, d_qn, d_kn, d_v, meta);
 
-    // 3. Unified GDN Recurrence + Per-Head RMSNorm * ssm_norm * sigmoid(z)
+    // 3. Short speculative trees share per-row coefficients across stripes.
+    if (meta.speculative && !meta.independent_roots && meta.M >= 8 && meta.M <= 32 &&
+        pv.d_scratch_gdn_chunk && pv.gdn_chunk_bytes >= sizeof(GdnVerifyTerms<32>)) {
+        const auto run = meta.M <= 8 ? gdn_verify_short<8> :
+                         meta.M <= 16 ? gdn_verify_short<16> : gdn_verify_short<32>;
+        run(pv, gdn_layer_idx, meta, d_qn, d_kn, d_v, d_gate, d_beta, d_z, w.ssm_norm, d_y_out, stream);
+        return;
+    }
+
     const unsigned slot_groups = (meta.d_slots != nullptr) ? static_cast<unsigned>(meta.M) : 1u;
     const dim3 grid(kGdnVHeads, slot_groups);
     if (meta.speculative && meta.commit_gdn_root && meta.independent_roots) {

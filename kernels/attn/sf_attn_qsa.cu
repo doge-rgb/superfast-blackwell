@@ -84,6 +84,14 @@ __global__ void __launch_bounds__(256) qsa_idx_proj_verify_kernel(
     }
 
     const bool is_q = (row_idx >= kQsaIdxKeyDim);
+    // Dense rows never consume an index query. A graph bucket may cross
+    // the sparse threshold, so check the actual positions on every replay.
+    // All eight warps use the same predicate before the shared weight load.
+    if (is_q && meta.d_pos) {
+        const bool sparse = (lane < meta.M && meta.d_pos[lane] >= kQsaSelectionMaxCells) ||
+            (lane + 32 < meta.M && meta.d_pos[lane + 32] >= kQsaSelectionMaxCells);
+        if (!__any_sync(0xffffffffu, sparse)) return;
+    }
     const int out_d = is_q ? (row_idx - kQsaIdxKeyDim) : row_idx;
     const uint16_t* w_base = is_q ? w_idx_q : w_idx_k;
 
@@ -113,6 +121,7 @@ __global__ void __launch_bounds__(256) qsa_idx_proj_verify_kernel(
             continue;
         }
 
+        if (is_q && pos_m < kQsaSelectionMaxCells) continue;
         const float4* x4 = reinterpret_cast<const float4*>(d_mixed + static_cast<size_t>(m) * kHiddenSize);
         float acc = 0.0f;
         #pragma unroll
@@ -304,6 +313,7 @@ __global__ void __launch_bounds__(256) qsa_prepare_qk_kv_idx_kernel(
     // Case 3: 4 Indexer Query Heads RMSNorm(128) + Partial NeoX-64 RoPE (hj == 18)
     // ------------------------------------------------------------------------
     if (hj == 18) {
+        if (active && pos_m < kQsaSelectionMaxCells) return;
         const int half_blk = d >> 7;  // 0 or 1 (128 threads = 4 warps per head)
         const int dl       = d & 127; // 0..127
         float* qi_base = pv.d_scratch_q_idx + static_cast<size_t>(m) * (kQsaIdxHeads * kQsaIdxKeyDim);
@@ -806,7 +816,8 @@ __global__ void __launch_bounds__(1024, 1) qsa_radix_topk_verify_kernel(
 //     Grid = (kQsaDecodeSplits = 32, kQsaKvHeads = 2, M), Block = 256 threads (8 warps):
 //     - Collaborative 8-cell KV tile load & INT8/FP8/BF16 dequantize ONCE per KV head into 16 KiB smem!
 //     - Warp `g in 0..7` owns query head `qh = kvh * 8 + g` (`8` dims per lane in registers)!
-__global__ void __launch_bounds__(256, 3) qsa_split_kv_gqa_kernel(
+template<KvPrecision Precision>
+__global__ void __launch_bounds__(256, 4) qsa_split_kv_gqa_kernel(
     AttnPoolDeviceView pv,
     int qsa_layer_idx,
     VerifyTreeMeta meta
@@ -814,8 +825,6 @@ __global__ void __launch_bounds__(256, 3) qsa_split_kv_gqa_kernel(
     constexpr int kTileKv = 8;
     __shared__ __align__(16) float sm_k[kTileKv][kQsaHeadDim]; // 8 KiB
     __shared__ __align__(16) float sm_v[kTileKv][kQsaHeadDim]; // 8 KiB
-    __shared__ int sm_anc[64];
-    __shared__ int sm_tree_cells;
 
     const int split = blockIdx.x; // 0..31
     const int kvh   = blockIdx.y; // 0..1
@@ -840,20 +849,9 @@ __global__ void __launch_bounds__(256, 3) qsa_split_kv_gqa_kernel(
         return;
     }
 
-    if (tid == 0) {
-        int cnt = 0;
-        uint64_t mask = tmask;
-        while (mask != 0ULL && cnt < 64) {
-            const int bit = __ffsll(static_cast<long long>(mask)) - 1;
-            sm_anc[cnt++] = bit;
-            mask &= (mask - 1ULL);
-        }
-        sm_tree_cells = cnt;
-    }
-    __syncthreads();
-
     const int sel_cnt = pv.d_scratch_sel_cnt[m];
-    const int total_vis = (sel_cnt < 0) ? (past_len_m + sm_tree_cells) : sel_cnt;
+    const int tree_cells = __popcll(tmask);
+    const int total_vis = (sel_cnt < 0) ? (past_len_m + tree_cells) : sel_cnt;
     const int per_split = (total_vis + kQsaDecodeSplits - 1) / kQsaDecodeSplits;
     const int s_begin   = min(total_vis, split * per_split);
     const int s_end     = min(total_vis, s_begin + per_split);
@@ -883,6 +881,10 @@ __global__ void __launch_bounds__(256, 3) qsa_split_kv_gqa_kernel(
     const int32_t* slot_pt = pv.d_page_table + static_cast<size_t>(slot_m) * pv.max_pages_per_slot;
     const int32_t* sel_ids = pv.d_scratch_sel_ids + static_cast<size_t>(m) * kQsaSelectionMaxCells;
 
+    // Store the two float4 halves separately. Consecutive lanes then
+    // touch consecutive shared banks in both halves of each KV row.
+    const int lo = lane * 4;
+    const int hi = lo + kQsaHeadDim / 2;
     for (int base = s_begin; base < s_end; base += kTileKv) {
         const int tile_n = min(kTileKv, s_end - base);
 
@@ -896,13 +898,13 @@ __global__ void __launch_bounds__(256, 3) qsa_split_kv_gqa_kernel(
 
             if (meta.speculative && c_pos >= past_len_m) {
                 const int off = c_pos - past_len_m;
-                const int anc = (off >= 0 && off < sm_tree_cells) ? sm_anc[off] : m;
+                const int anc = (off >= 0 && off < tree_cells) ? nth_set_bit64(tmask, off) : m;
                 if (anc >= 0 && anc < pv.max_tree_nodes) {
                     const size_t srow = spec_kv_row_idx(pv.max_tree_nodes, qsa_layer_idx, anc, kvh);
-                    lk0 = load_kv_float4(pv.kv_precision, srow, d0,     pv.d_spec_qsa_k_codes, pv.d_spec_qsa_k_scales, pv.d_spec_qsa_k_bf16);
-                    lk1 = load_kv_float4(pv.kv_precision, srow, d0 + 4, pv.d_spec_qsa_k_codes, pv.d_spec_qsa_k_scales, pv.d_spec_qsa_k_bf16);
-                    lv0 = load_kv_float4(pv.kv_precision, srow, d0,     pv.d_spec_qsa_v_codes, pv.d_spec_qsa_v_scales, pv.d_spec_qsa_v_bf16);
-                    lv1 = load_kv_float4(pv.kv_precision, srow, d0 + 4, pv.d_spec_qsa_v_codes, pv.d_spec_qsa_v_scales, pv.d_spec_qsa_v_bf16);
+                    lk0 = load_kv_float4(Precision, srow, d0,     pv.d_spec_qsa_k_codes, pv.d_spec_qsa_k_scales, pv.d_spec_qsa_k_bf16);
+                    lk1 = load_kv_float4(Precision, srow, d0 + 4, pv.d_spec_qsa_k_codes, pv.d_spec_qsa_k_scales, pv.d_spec_qsa_k_bf16);
+                    lv0 = load_kv_float4(Precision, srow, d0,     pv.d_spec_qsa_v_codes, pv.d_spec_qsa_v_scales, pv.d_spec_qsa_v_bf16);
+                    lv1 = load_kv_float4(Precision, srow, d0 + 4, pv.d_spec_qsa_v_codes, pv.d_spec_qsa_v_scales, pv.d_spec_qsa_v_bf16);
                 }
             } else if (c_pos >= 0 && c_pos < pv.max_context) {
                 const int lpage = c_pos / kKvPageSize;
@@ -910,23 +912,24 @@ __global__ void __launch_bounds__(256, 3) qsa_split_kv_gqa_kernel(
                 const int phys  = (lpage < pv.max_pages_per_slot) ? slot_pt[lpage] : -1;
                 if (phys >= 0) {
                     const size_t prow = paged_kv_row_idx(phys, qsa_layer_idx, kvh, cpage);
-                    lk0 = load_kv_float4(pv.kv_precision, prow, d0,     pv.d_kv_k_codes, pv.d_kv_k_scales, pv.d_kv_k_bf16);
-                    lk1 = load_kv_float4(pv.kv_precision, prow, d0 + 4, pv.d_kv_k_codes, pv.d_kv_k_scales, pv.d_kv_k_bf16);
-                    lv0 = load_kv_float4(pv.kv_precision, prow, d0,     pv.d_kv_v_codes, pv.d_kv_v_scales, pv.d_kv_v_bf16);
-                    lv1 = load_kv_float4(pv.kv_precision, prow, d0 + 4, pv.d_kv_v_codes, pv.d_kv_v_scales, pv.d_kv_v_bf16);
+                    lk0 = load_kv_float4(Precision, prow, d0,     pv.d_kv_k_codes, pv.d_kv_k_scales, pv.d_kv_k_bf16);
+                    lk1 = load_kv_float4(Precision, prow, d0 + 4, pv.d_kv_k_codes, pv.d_kv_k_scales, pv.d_kv_k_bf16);
+                    lv0 = load_kv_float4(Precision, prow, d0,     pv.d_kv_v_codes, pv.d_kv_v_scales, pv.d_kv_v_bf16);
+                    lv1 = load_kv_float4(Precision, prow, d0 + 4, pv.d_kv_v_codes, pv.d_kv_v_scales, pv.d_kv_v_bf16);
                 }
             }
-            *reinterpret_cast<float4*>(&sm_k[warp][d0])     = lk0;
-            *reinterpret_cast<float4*>(&sm_k[warp][d0 + 4]) = lk1;
-            *reinterpret_cast<float4*>(&sm_v[warp][d0])     = lv0;
-            *reinterpret_cast<float4*>(&sm_v[warp][d0 + 4]) = lv1;
+            *reinterpret_cast<float4*>(&sm_k[warp][lo]) = lk0;
+            *reinterpret_cast<float4*>(&sm_k[warp][hi]) = lk1;
+            *reinterpret_cast<float4*>(&sm_v[warp][lo]) = lv0;
+            *reinterpret_cast<float4*>(&sm_v[warp][hi]) = lv1;
         }
         __syncthreads();
 
-        // All 8 GQA query heads consume the shared KV tile from fast smem!
+        // Interleave two independent query-key products per warp.
+        #pragma unroll 2
         for (int t = 0; t < tile_n; ++t) {
-            const float4 k0 = *reinterpret_cast<const float4*>(&sm_k[t][d0]);
-            const float4 k1 = *reinterpret_cast<const float4*>(&sm_k[t][d0 + 4]);
+            const float4 k0 = *reinterpret_cast<const float4*>(&sm_k[t][lo]);
+            const float4 k1 = *reinterpret_cast<const float4*>(&sm_k[t][hi]);
             float dot = q0.x * k0.x + q0.y * k0.y + q0.z * k0.z + q0.w * k0.w +
                         q1.x * k1.x + q1.y * k1.y + q1.z * k1.z + q1.w * k1.w;
             const float s = warp_sum_f32(dot);
@@ -937,8 +940,8 @@ __global__ void __launch_bounds__(256, 3) qsa_split_kv_gqa_kernel(
             l_i = l_i * alpha + p;
             m_i = m_new;
 
-            const float4 v0 = *reinterpret_cast<const float4*>(&sm_v[t][d0]);
-            const float4 v1 = *reinterpret_cast<const float4*>(&sm_v[t][d0 + 4]);
+            const float4 v0 = *reinterpret_cast<const float4*>(&sm_v[t][lo]);
+            const float4 v1 = *reinterpret_cast<const float4*>(&sm_v[t][hi]);
             acc0.x = fmaf(p, v0.x, acc0.x * alpha);
             acc0.y = fmaf(p, v0.y, acc0.y * alpha);
             acc0.z = fmaf(p, v0.z, acc0.z * alpha);
@@ -982,35 +985,31 @@ __global__ void __launch_bounds__(256) qsa_split_kv_merge_gate_kernel(
         return;
     }
 
-    __shared__ float sm_m[kQsaDecodeSplits];
-    __shared__ float sm_l[kQsaDecodeSplits];
+    // One warp computes the split weights for all 256 output dimensions.
+    // Keep the ordered fused accumulations used by the split-KV decoder.
+    static_assert(kQsaDecodeSplits == 32);
+    __shared__ float weights[kQsaDecodeSplits];
+    __shared__ float sums[kQsaDecodeSplits];
     if (d < kQsaDecodeSplits) {
         const size_t idx = (static_cast<size_t>(m) * kQsaDecodeSplits + d) * kQsaHeads + qh;
-        sm_m[d] = pv.d_scratch_split_m[idx];
-        sm_l[d] = pv.d_scratch_split_l[idx];
+        const float l = pv.d_scratch_split_l[idx];
+        const float mx = l > 0.0f ? pv.d_scratch_split_m[idx] : -FLT_MAX;
+        const float top = warp_max_f32(mx);
+        weights[d] = expf(mx - top);
+        sums[d] = l;
     }
     __syncthreads();
 
-    float m_max = -FLT_MAX;
-    #pragma unroll
-    for (int s = 0; s < kQsaDecodeSplits; ++s) {
-        if (sm_l[s] > 0.0f) {
-            m_max = fmaxf(m_max, sm_m[s]);
-        }
-    }
-
     float o_acc = 0.0f;
     float l_acc = 0.0f;
-    if (m_max > -FLT_MAX) {
-        #pragma unroll
-        for (int s = 0; s < kQsaDecodeSplits; ++s) {
-            const float ls = sm_l[s];
-            if (ls > 0.0f) {
-                const float w = expf(sm_m[s] - m_max);
-                const size_t s_idx = (static_cast<size_t>(m) * kQsaDecodeSplits + s) * kQsaHeads + qh;
-                o_acc = fmaf(w, pv.d_scratch_split_o[s_idx * kQsaHeadDim + d], o_acc);
-                l_acc = fmaf(w, ls, l_acc);
-            }
+    #pragma unroll
+    for (int s = 0; s < kQsaDecodeSplits; ++s) {
+        const float ls = sums[s];
+        if (ls > 0.0f) {
+            const float w = weights[s];
+            const size_t idx = (static_cast<size_t>(m) * kQsaDecodeSplits + s) * kQsaHeads + qh;
+            o_acc = fmaf(w, pv.d_scratch_split_o[idx * kQsaHeadDim + d], o_acc);
+            l_acc = fmaf(w, ls, l_acc);
         }
     }
 
@@ -2225,8 +2224,18 @@ void launch_qsa_attention(
         pv, m_run);
 
     // 5. 32-Way Split-KV GQA Flash-Decoding + Fused Sigmoid Output Gate Merge
-    qsa_split_kv_gqa_kernel<<<dim3(kQsaDecodeSplits, kQsaKvHeads, static_cast<unsigned>(m_run.M)), 256, 0, stream>>>(
-        pv, qsa_layer_idx, m_run);
+    const dim3 grid(kQsaDecodeSplits, kQsaKvHeads, m_run.M);
+    switch (pv.kv_precision) {
+        case KvPrecision::INT8:
+            qsa_split_kv_gqa_kernel<KvPrecision::INT8><<<grid, 256, 0, stream>>>(pv, qsa_layer_idx, m_run);
+            break;
+        case KvPrecision::FP8:
+            qsa_split_kv_gqa_kernel<KvPrecision::FP8><<<grid, 256, 0, stream>>>(pv, qsa_layer_idx, m_run);
+            break;
+        case KvPrecision::BF16:
+            qsa_split_kv_gqa_kernel<KvPrecision::BF16><<<grid, 256, 0, stream>>>(pv, qsa_layer_idx, m_run);
+            break;
+    }
 
     qsa_split_kv_merge_gate_kernel<<<dim3(kQsaHeads, static_cast<unsigned>(m_run.M)), 256, 0, stream>>>(
         pv, d_q_full, d_gated_out, m_run);

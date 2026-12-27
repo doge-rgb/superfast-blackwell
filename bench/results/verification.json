@@ -1,39 +1,65 @@
 {
   "tests": {
     "pack": "pass",
-    "tokenizer": 984,
-    "http": 66,
-    "gemm": 59,
-    "attention": "all suites including ragged GDN, independent roots at M=32 and KV pool exhaustion",
-    "spec_unit": 4,
-    "engine": 113,
+    "gemm": 71,
+    "attention": "pass",
+    "spec_unit": "pass",
     "wide_batch_engine": 211,
-    "wide_batch_slots": [
-      32,
-      64
-    ],
-    "live_http": {
-      "matched": {
-        "superfast": 5,
-        "basalt": 5
-      },
-      "default": {
-        "superfast": 5,
-        "basalt": 5
-      }
+    "wide_batch_engine_two_block": 211,
+    "tokenizer": 1232,
+    "http": 8811,
+    "live_agent_tools": 13,
+    "scalar_scoring": {
+      "penalty_last_n": [
+        1,
+        2,
+        8,
+        64,
+        192,
+        193,
+        194,
+        1000
+      ],
+      "tokens_per_request": 48,
+      "max_chosen_logprob_delta": 0,
+      "mixed_batch_top_three": "pass"
     },
-    "draft_recall": "draft_recall.json",
-    "engine_full_q8_draft": 113
+    "live_http": {
+      "default": {
+        "superfast": {
+          "accuracy_passed": 5,
+          "needle_prompt_tokens": 16537,
+          "results": "default/superfast.json"
+        },
+        "basalt": {
+          "accuracy_passed": 5,
+          "needle_prompt_tokens": 16537,
+          "results": "default/basalt.json"
+        }
+      },
+      "matched": {
+        "superfast": {
+          "accuracy_passed": 5,
+          "needle_prompt_tokens": 16537,
+          "results": "matched/superfast.json"
+        },
+        "basalt": {
+          "accuracy_passed": 5,
+          "needle_prompt_tokens": 16537,
+          "results": "matched/basalt.json"
+        }
+      }
+    }
   },
   "static_audit": {
     "superfast": {
-      "functions": 139,
+      "functions": 152,
       "arch": "sm_121a",
       "mma_instructions": {
         "OMMA.SF.16864": 200,
         "IMMA.16832": 101,
         "IMMA.16816": 160,
-        "HMMA.16816": 1452
+        "HMMA.16816": 1548
       },
       "local_loads": 0,
       "local_stores": 0,
@@ -45,20 +71,20 @@
         "libm.so.6",
         "libgcc_s.so.1",
         "libc.so.6",
-        "/lib/ld-linux-aarch64.so.1",
+        "ld-linux-aarch64.so.1",
         "libpthread.so.0",
         "libdl.so.2",
         "librt.so.1"
       ]
     },
     "superfast-bench": {
-      "functions": 139,
+      "functions": 152,
       "arch": "sm_121a",
       "mma_instructions": {
         "OMMA.SF.16864": 200,
         "IMMA.16832": 101,
         "IMMA.16816": 160,
-        "HMMA.16816": 1452
+        "HMMA.16816": 1548
       },
       "local_loads": 0,
       "local_stores": 0,
@@ -70,250 +96,11 @@
         "libm.so.6",
         "libgcc_s.so.1",
         "libc.so.6",
-        "/lib/ld-linux-aarch64.so.1",
+        "ld-linux-aarch64.so.1",
         "libpthread.so.0",
         "libdl.so.2",
         "librt.so.1"
       ]
-    }
-  },
-  "moe_synthetic": [
-    {
-      "activation": "wave4",
-      "M": 8,
-      "ms_40_layers": 4.86,
-      "active_experts": 13,
-      "tiles": 13,
-      "unique_weight_GB_s": 189.2
-    },
-    {
-      "activation": "wave4",
-      "M": 16,
-      "ms_40_layers": 9.12,
-      "active_experts": 25,
-      "tiles": 32,
-      "unique_weight_GB_s": 193.9
-    },
-    {
-      "activation": "wave4",
-      "M": 1024,
-      "ms_40_layers": 71.05,
-      "active_experts": 28,
-      "tiles": 138,
-      "unique_weight_GB_s": 27.9
-    },
-    {
-      "activation": "balanced",
-      "M": 1,
-      "ms_40_layers": 3.22,
-      "active_experts": 8,
-      "tiles": 8,
-      "unique_weight_GB_s": 176.0
-    },
-    {
-      "activation": "balanced",
-      "M": 8,
-      "ms_40_layers": 21.76,
-      "active_experts": 61,
-      "tiles": 61,
-      "unique_weight_GB_s": 198.4
-    },
-    {
-      "activation": "balanced",
-      "M": 16,
-      "ms_40_layers": 37.57,
-      "active_experts": 107,
-      "tiles": 107,
-      "unique_weight_GB_s": 201.6
-    },
-    {
-      "activation": "balanced",
-      "M": 32,
-      "ms_40_layers": 79.09,
-      "active_experts": 171,
-      "tiles": 171,
-      "unique_weight_GB_s": 153.0
-    },
-    {
-      "activation": "balanced",
-      "M": 64,
-      "ms_40_layers": 104.99,
-      "active_experts": 225,
-      "tiles": 225,
-      "unique_weight_GB_s": 151.7
-    },
-    {
-      "activation": "balanced",
-      "M": 4096,
-      "ms_40_layers": 345.98,
-      "active_experts": 256,
-      "tiles": 636,
-      "unique_weight_GB_s": 52.4
-    }
-  ],
-  "roofline": {
-    "device": "NVIDIA RTX Spark N1X",
-    "runtime": "CUDA 13.0",
-    "samples": 1,
-    "read_buffer_MiB": 128,
-    "read_GB_s": 264.88,
-    "copy_GB_s": 238.78,
-    "l2_GB_s": 2030.95,
-    "nvfp4_TFLOPS": 492.31,
-    "mxfp8_x_mxfp4_TFLOPS": 245.71,
-    "int8_TOPS": 246.81,
-    "bf16_TFLOPS": 123.09
-  },
-  "benchmarked_binary_sha256": {
-    "bin/superfast": "630147085593ea812fb907a443279c16289990cb4c63e7c5bebbb72de507a36c",
-    "bin/superfast-bench": "9fe0f31134cb36e9824db5b5cba2fe29becebb780505f87f3f9acc13d21baa25",
-    "bin/test_engine": "f56123ffc6a2abd5ebf99cc15ea27c34ce88fa4bbb73c03f57734db4ca9732ab",
-    "bin/test_attn_gpu": "b38b37d6ae81f37d9f1bf24d880c113f77ddc630f6784518c65f65098da6922c",
-    "bin/test_gemm_gpu": "e404a81492a95d85f7ae9241e624ac61f70c6ef4f3829f5121b630fe11bc7d97",
-    "bin/superfast-profile": "9f8fc8c19cdf150015802d28b074c885053dfe07915f75462444b71f2c171896",
-    "bin/superfast-profile-recall": "6b9051e8765dd6907bc133bcce0efa7ea63ef3fb1504a10b29894d778d6a7842"
-  },
-  "device_disassembly_sha256": {
-    "superfast": "f7bcb0ffd3f80d45c9cc1e1da069e986e76e3315e1551084ce26977c2f71dda4",
-    "superfast-bench": "f7bcb0ffd3f80d45c9cc1e1da069e986e76e3315e1551084ce26977c2f71dda4"
-  },
-  "model": "Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt",
-  "runs": {
-    "cli": {
-      "start_utc": "2026-12-26T15:49:33.821Z",
-      "sampling_period_seconds": 5,
-      "busy_samples": {
-        "superfast-bench": {
-          "samples": 24,
-          "min_utilization_pct": 70,
-          "gpu_temperature_C": {
-            "min": 67.21,
-            "median": 67.61,
-            "max": 68.39
-          },
-          "sm_MHz": {
-            "min": 1618,
-            "median": 2057.0,
-            "max": 2223
-          },
-          "power_W": {
-            "min": 24.54,
-            "median": 25.81,
-            "max": 29.85
-          },
-          "clock_event_masks": [
-            "0x0000000000000004",
-            "0x0000000000000400"
-          ]
-        }
-      },
-      "report": "cli.json"
-    },
-    "matched": {
-      "start_utc": "2026-12-26T15:52:09.190Z",
-      "sampling_period_seconds": 5,
-      "busy_samples": {
-        "basalt": {
-          "samples": 24,
-          "min_utilization_pct": 70,
-          "gpu_temperature_C": {
-            "min": 61.89,
-            "median": 67.1,
-            "max": 68.27
-          },
-          "sm_MHz": {
-            "min": 1521,
-            "median": 1917.0,
-            "max": 2008
-          },
-          "power_W": {
-            "min": 22.94,
-            "median": 27.4,
-            "max": 43.03
-          },
-          "clock_event_masks": [
-            "0x0000000000000004",
-            "0x0000000000000400"
-          ]
-        },
-        "superfast": {
-          "samples": 24,
-          "min_utilization_pct": 70,
-          "gpu_temperature_C": {
-            "min": 64.6,
-            "median": 67.61,
-            "max": 68.1
-          },
-          "sm_MHz": {
-            "min": 1618,
-            "median": 2054.0,
-            "max": 2249
-          },
-          "power_W": {
-            "min": 24.39,
-            "median": 26.8,
-            "max": 44.28
-          },
-          "clock_event_masks": [
-            "0x0000000000000400"
-          ]
-        }
-      },
-      "report": "head_to_head_20261226_235209.md",
-      "read_GB_s_before": 256.58
-    },
-    "default": {
-      "start_utc": "2026-12-26T15:57:17.630Z",
-      "sampling_period_seconds": 5,
-      "busy_samples": {
-        "basalt": {
-          "samples": 34,
-          "min_utilization_pct": 70,
-          "gpu_temperature_C": {
-            "min": 61.21,
-            "median": 67.3,
-            "max": 68.21
-          },
-          "sm_MHz": {
-            "min": 1508,
-            "median": 1950.0,
-            "max": 2151
-          },
-          "power_W": {
-            "min": 18.19,
-            "median": 25.535,
-            "max": 43.63
-          },
-          "clock_event_masks": [
-            "0x0000000000000004",
-            "0x0000000000000400"
-          ]
-        },
-        "superfast": {
-          "samples": 24,
-          "min_utilization_pct": 70,
-          "gpu_temperature_C": {
-            "min": 64.21,
-            "median": 67.64,
-            "max": 68.24
-          },
-          "sm_MHz": {
-            "min": 1631,
-            "median": 2066.5,
-            "max": 2216
-          },
-          "power_W": {
-            "min": 23.54,
-            "median": 26.635,
-            "max": 44.99
-          },
-          "clock_event_masks": [
-            "0x0000000000000400"
-          ]
-        }
-      },
-      "report": "head_to_head_20261226_235717.md",
-      "read_GB_s_before": 258.05
     }
   }
 }

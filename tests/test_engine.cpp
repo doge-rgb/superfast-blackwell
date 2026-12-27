@@ -278,10 +278,13 @@ void print_mismatch_detail(const char* label,
 int main(int argc, char** argv) {
     std::string model_path = sf::default_model_path();
     bool wide_batch = false;
+    bool two_block = false;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
         if ((arg == "--model" || arg == "-m") && i + 1 < argc) {
             model_path = argv[++i];
+        } else if (arg == "--two-block-df") {
+            two_block = true;
         } else if (arg == "--wide-batch") {
             wide_batch = true;
         } else if (!arg.empty() && arg[0] != '-') {
@@ -307,7 +310,7 @@ int main(int argc, char** argv) {
     cfg.kv_dtype           = "int8";
     cfg.drafter            = sf::DrafterMode::Hybrid;
     cfg.spec_tree_budget   = 24;
-    cfg.allow_two_block_df = true;
+    cfg.allow_two_block_df = two_block;
     cfg.enable_cuda_graphs = true;
     cfg.warmup_graphs      = true;
     cfg.enable_prefix_cache= true;
@@ -491,7 +494,7 @@ int main(int argc, char** argv) {
     //          (`temp=0.8, top_k=24, top_p=0.92, min_p=0.03, penalties, logprobs=3`)
     // ========================================================================
     {
-        auto make_stoch_req = [&](const char* spec_tag) {
+        auto make_stoch_req = [&](const char* spec_tag, int scores = -1) {
             sf::GenerateRequest r{};
             r.session_id                  = spec_tag;
             r.prompt_tokens               = to_vec(kPromptRefactor);
@@ -506,7 +509,7 @@ int main(int argc, char** argv) {
             r.sampling.penalty_last_n     = 64;
             r.sampling.has_seed           = true;
             r.sampling.seed               = 20261226ULL;
-            r.sampling.logprobs           = 3;
+            r.sampling.logprobs           = scores;
             return r;
         };
 
@@ -524,14 +527,38 @@ int main(int argc, char** argv) {
         CHECK_TRUE(scalar.ok && production.ok && scalar.output_tokens == s_none.output_tokens &&
                    production.output_tokens == s_none.output_tokens,
                    "Production and scalar stochastic paths must agree with the padded target");
-        CHECK_TRUE(s_none.ok && s_hyb.ok, "Stochastic generation failed");
+        CHECK_TRUE(s_none.ok && s_hyb.ok && s_hyb.draft_accepted > 0 && production.draft_accepted > 0,
+                   "Stochastic generation must exercise speculative acceptance");
         print_mismatch_detail("Stochastic Hybrid vs None", s_none.output_tokens, s_hyb.output_tokens, decoder);
         CHECK_TRUE(s_hyb.output_tokens == s_none.output_tokens,
                    "Stochastic Coupled Gumbel-Max Hybrid trajectory diverged from spec=0!");
-        CHECK_TRUE(static_cast<int32_t>(s_hyb.output_logprobs.size()) == s_hyb.generated_tokens,
-                   "Expected %d logprobs, got %zu", s_hyb.generated_tokens, s_hyb.output_logprobs.size());
-        CHECK_TRUE(!s_hyb.output_top_logprobs.empty() && s_hyb.output_top_logprobs[0].size() == 3,
-                   "Expected top-3 logprobs per token");
+        // Score the same trajectory alone and while another request can speculate.
+        engine.clear_prefix_cache();
+        const auto reference = engine.generate(make_stoch_req("__spec:none:1", 3));
+        const auto mixed = engine.generate_batch({make_stoch_req(""), make_stoch_req("", 3)});
+        CHECK_TRUE(reference.ok && mixed.size() == 2 && mixed[1].ok && mixed[0].ok &&
+                   mixed[1].cached_prefix_tokens == 0 && mixed[1].draft_tree_nodes_verified == 0 &&
+                   mixed[0].draft_accepted > 0 && mixed[0].output_logprobs.empty() &&
+                   reference.output_tokens == scalar.output_tokens &&
+                   mixed[1].output_tokens == reference.output_tokens &&
+                   mixed[0].output_tokens == production.output_tokens &&
+                   mixed[1].output_logprobs == reference.output_logprobs &&
+                   reference.output_logprobs.size() == reference.output_tokens.size(),
+                   "Scoring changed the trajectory or the reported token log probabilities");
+        auto exact_top_three = [&]() {
+            if (mixed.size() != 2 || reference.output_top_logprobs.size() != reference.output_tokens.size() ||
+                mixed[1].output_top_logprobs.size() != reference.output_tokens.size()) return false;
+            for (size_t i = 0; i < reference.output_tokens.size(); ++i) {
+                const auto& a = reference.output_top_logprobs[i];
+                const auto& b = mixed[1].output_top_logprobs[i];
+                if (a.size() != 3 || b.size() != 3) return false;
+                for (int k = 0; k < 3; ++k) {
+                    if (a[k].token_id != b[k].token_id || a[k].logprob != b[k].logprob) return false;
+                }
+            }
+            return true;
+        };
+        CHECK_TRUE(exact_top_three(), "Expected bit-identical top-3 logprobs per token");
 
         std::printf("[PASS 4/7] 100%% Bit-Exact Seeded Stochastic Coupled Gumbel-Max Parity (%d toks, dl=%.2f, %.1f tok/s)\n",
                     s_hyb.generated_tokens, s_hyb.mean_accepted_len, s_hyb.decode_tok_per_s);

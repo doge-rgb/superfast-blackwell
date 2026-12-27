@@ -1,29 +1,8 @@
 #pragma once
-// ============================================================================
-// src/engine/tree_planner.hpp — Hybrid Multi-Branch Speculative Tree Planner,
-//   Coupled Philox4x32-10 Gumbel-Max RNG, and Renewal-Optimal Bucket Selector
-//
-// Core Innovations for 10x Speedup on Blackwell `sm_121a`:
-//   1. Exact Coupled Philox4x32-10 Gumbel-Max (`key = (seed, seq_pos, token_id)`):
-//      Guarantees 0.0000 distribution drift AND 100% bit-for-bit trajectory
-//      identity between `spec=0` and arbitrary multi-branch `spec=tree` across
-//      both greedy (`temp <= 0`) and stochastic (`temp > 0, top_k, top_p, min_p`)!
-//   2. DFlash2 Bilinear-Lattice Multi-Branch Expansion:
-//      Exploits DFlash2's `[7][16]` top-k unary log-scores + `[7][16][16]`
-//      `candidate_selector` transition scores to fork secondary/tertiary branches
-//      at uncertain positions AND extend forked siblings down their own conditional
-//      continuation paths at ZERO extra neural draft cost!
-//   3. Zero-Cost Suffix Automaton Grafting (Direct + `propose_after` Tip Extension):
-//      Merges Suffix Automaton branches into the same tree and grafts `+8..+24`
-//      continuations onto the tip of DFlash2's 7-token chain so a single `M=16..32`
-//      target CUDA-Graph pass can verify and emit up to 25+ tokens at once!
-//   4. Matroid-Optimal Prefix Property + Live GPU Latency Renewal Bucket Selector:
-//      Greedy best-first expansion by monotonic `reach_prob` produces a valid,
-//      topologically sorted (`parent[m] < m`), maximum-EV tree for EVERY prefix
-//      bucket `B in {8, 12, 16, 20, 24, 32}`, picking `B*` that maximizes
-//      `E[tokens(B)] / (T_draft + T_verify(B))`!
-// ============================================================================
+// Tree planning is advisory. Only matching target picks advance a branch.
+// All plans are topologically sorted so the cost model can prune by prefix.
 
+#include "sf_config.h"
 #include "sf_engine.hpp"
 #include "suffix_automaton.hpp"
 
@@ -184,6 +163,24 @@ struct SpecTreePlan {
     float       reach_prob[kMaxSpecTreeNodes]{};    // Estimated P(node m is visited)
 };
 
+// Scalar decoding includes at most 192 prior tokens plus the current
+// input. Topological order puts older ancestors in lower bits, even on
+// a fork. Trim those before drawing from the same window on a deep row.
+struct PenaltyWindow {
+    uint64_t ancestors;
+    int prior;
+};
+
+inline PenaltyWindow penalty_window(uint64_t path, int path_length, int available, int last_n) noexcept {
+    const int window = std::clamp(last_n, 0, 193);
+    if (!window) return {0, 0};
+    while (path_length > window) {
+        path &= path - 1;
+        --path_length;
+    }
+    return {path, std::min(available, window - path_length)};
+}
+
 // Result of exact tree verification after target model produces `target_picks[0..num_nodes-1]`
 struct TreeVerifyOutcome {
     int         num_accepted_tokens = 1; // Always >= 1 (at least root's target_pick[0]!)
@@ -197,17 +194,17 @@ struct TreeVerifyOutcome {
 // ============================================================================
 
 struct AdaptiveBucketCosts {
-    // Reference 256-expert Top-8 sparse-MoE curve on RTX Spark N1X sm_121a (ms).
+    // Initial verify-only costs in ms, normalized to the eight-row profile.
     // Observed buckets update directly via EMA (`obs_b[idx]`), while unobserved buckets scale
     // proportionally to observed `M=8` / `M=1` hardware latency so kernel speedups take effect immediately!
-    static constexpr double kInitM1Ms  = 14.50;
-    static constexpr double kInitM4Ms  = 17.00;
-    static constexpr double kInitM8Ms  = 19.50;
-    static constexpr double kInitM12Ms = 22.20;
-    static constexpr double kInitM16Ms = 24.80;
-    static constexpr double kInitM20Ms = 27.40;
-    static constexpr double kInitM24Ms = 30.00;
-    static constexpr double kInitM32Ms = 36.00;
+    static constexpr double kInitM1Ms  = 16.50;
+    static constexpr double kInitM4Ms  = 20.50;
+    static constexpr double kInitM8Ms  = 25.00;
+    static constexpr double kInitM12Ms = 28.25;
+    static constexpr double kInitM16Ms = 30.50;
+    static constexpr double kInitM20Ms = 36.50;
+    static constexpr double kInitM24Ms = 40.00;
+    static constexpr double kInitM32Ms = 46.00;
 
     double draft_df2_ms  = 3.80;
     double verify_m1_ms  = kInitM1Ms;
@@ -319,7 +316,7 @@ public:
 
         SpecTreePlan plan = build_single_token(anchor_token, base_pos);
 
-        const bool full_block = df2 && df2->num_positions == kDfBlockSize - 1 &&
+        const bool full_block = df2 && df2->num_positions >= kDfBlockSize - 1 &&
                                 budget >= kDfBlockSize && max_depth_allowed >= kDfBlockSize - 1;
         // Fixed-capacity stack frontier (zero heap allocation!)
         struct FrontierCand {
@@ -332,7 +329,7 @@ public:
             bool        spine = false;
             int8_t      df_pos      = -1; // 0..num_positions-1
             int8_t      df_k        = -1; // 0..top_k-1
-            int8_t      sfx_br      = -1; // 0..1
+            int8_t      sfx_br      = -1; // root or graft index
             int8_t      sfx_idx     = -1; // token index inside suffix_branches[sfx_br]
         };
 
@@ -376,8 +373,8 @@ public:
             }
         };
 
-        // 1. Query O(1) Suffix Automaton branches (up to 2 distinct root continuations + slot 2 reserved for tip grafting)
-        std::array<SuffixBranchProposal, 3> sfx_branches{};
+        // 1. Query O(1) Suffix Automaton branches (two root continuations plus one graft per neural node)
+        std::array<SuffixBranchProposal, 2 + kMaxSpecTreeNodes> sfx_branches{};
         int n_sfx = 0;
         if (suffix != nullptr) {
             const bool df2_present = (df2 != nullptr && df2->num_positions > 0);
@@ -436,7 +433,7 @@ public:
         const bool stochastic = std::isfinite(sampling.temperature) && sampling.temperature > 0.0f;
         const float inv_temp  = stochastic ? (1.0f / std::max(sampling.temperature, 1e-4f)) : 1.0f;
 
-        auto expand_dflash2_children = [&](int parent_node, float parent_reach, int p, int k_prev) noexcept {
+        auto expand_dflash2_children = [&](int parent_node, float parent_reach, int p, int k_prev, bool on_chain) noexcept {
             if (!df2 || p < 0 || p >= df2->num_positions) return;
             const int K = std::min(df2->top_k, DFlash2Lattice::kMaxTopK);
             if (K <= 0) return;
@@ -450,7 +447,7 @@ public:
                 fc.reach_prob  = parent_reach * std::clamp(df2->primary_conf[p], 0.01f, 0.99f);
                 fc.source      = TokenSource::DFlash;
                 fc.df_pos      = static_cast<int8_t>(p);
-                fc.spine       = full_block && parent_node == p;
+                fc.spine       = full_block && on_chain;
                 fc.df_k        = 0;
                 push_frontier(fc);
                 return;
@@ -536,11 +533,11 @@ public:
                 const bool is_primary = stochastic ? (k == gumbel_winner) : (k == best_k);
                 // Sparse-MoE Fork Discipline:
                 // Off-spine sibling forks activate disjoint routed experts across all 40 layers.
-                // Only fork a 2nd sibling branch at early depths (`p <= 3`, where rescuing a miss
+                // Only fork a 2nd sibling branch at early depths (`p <= 4`, where rescuing a miss
                 // recovers a multi-token subtree!) when the primary pick is genuinely uncertain!
                 if (!is_primary) {
-                    if (p > 3) continue;
-                    if (!stochastic && (best_p >= 0.78f || probs[k] < 0.20f)) continue;
+                    if (p > 4) continue;
+                    if (!stochastic && (best_p >= 0.84f || probs[k] < 0.11f)) continue;
                     if (stochastic && (k != gumbel_runner || probs[k] < 0.16f)) continue;
                 }
                 // Keep primary chain at full confidence (for deep chains + Suffix tip-grafting),
@@ -558,25 +555,26 @@ public:
                 fc.reach_prob  = parent_reach * q;
                 fc.source      = TokenSource::DFlash;
                 fc.df_pos      = static_cast<int8_t>(p);
-                fc.spine       = full_block && is_primary && parent_node == p;
+                fc.spine       = full_block && is_primary && on_chain;
                 fc.df_k        = static_cast<int8_t>(k);
                 push_frontier(fc);
             }
         };
 
         if (df2 != nullptr && df2->num_positions > 0) {
-            expand_dflash2_children(/*parent_node=*/0, /*parent_reach=*/1.0f, /*p=*/0, /*k_prev=*/0);
+            expand_dflash2_children(/*parent_node=*/0, /*parent_reach=*/1.0f, /*p=*/0, /*k_prev=*/0, true);
         }
 
-        // Track node metadata for Suffix lookahead grafting once DFlash2 chain reaches its horizon
-        bool grafted_after_df2 = false;
+        // Fixed-width chain mode keeps all seven proposals. Adaptive budgets
+        // may spend a late, unlikely row on a much stronger early alternative.
+        const bool pin_chain = full_block && budget == kDfBlockSize;
 
-        // 2. Greedy Best-First Matroid Expansion up to `budget` nodes
+        // 2. Best-first expansion up to the node budget
         while (plan.num_nodes < budget && frontier_n > 0) {
             int best_i = 0;
             for (int i = 1; i < frontier_n; ++i) {
                 // Keep the conditioned chain ahead of divergent branches.
-                if (frontier[i].spine != frontier[best_i].spine) {
+                if (pin_chain && frontier[i].spine != frontier[best_i].spine) {
                     if (frontier[i].spine) best_i = i;
                     continue;
                 }
@@ -607,13 +605,16 @@ public:
             // Expand children of node `m`
             if (pick.df_pos >= 0 && df2 != nullptr) {
                 const int next_p = static_cast<int>(pick.df_pos) + 1;
-                if (next_p < df2->num_positions) {
-                    expand_dflash2_children(m, plan.reach_prob[m], next_p, pick.df_k);
-                } else if (!grafted_after_df2 && suffix != nullptr && plan.reach_prob[m] >= 0.12f) {
-                    // Node `m` reached the tip of DFlash2's 7-token horizon!
-                    // Reconstruct `[anchor, d_1, ..., d_7]` and query `suffix->propose_after` to graft
-                    // zero-cost continuation tokens `+8..+24` directly onto node `m`!
-                    grafted_after_df2 = true;
+                // The second lattice is conditional on the first block's
+                // greedy path. A fork can still continue via suffix lookup.
+                const bool block_boundary = next_p == kDfBlockSize - 1;
+                if (next_p < df2->num_positions && (!block_boundary || pick.spine)) {
+                    expand_dflash2_children(m, plan.reach_prob[m], next_p, pick.df_k, pick.spine);
+                }
+                // Look up a continuation on each plausible path, including
+                // forks and partial matches that begin inside a neural block.
+                // A merged edge already carries the matching suffix.
+                if (suffix && pick.sfx_br < 0 && plan.reach_prob[m] >= 0.05f && plan.num_nodes < budget) {
                     int32_t chain_extra[kMaxSpecTreeNodes];
                     int chain_len = 0;
                     int cur = m;
@@ -628,7 +629,7 @@ public:
                     const int max_tail = std::min<int>({
                         SuffixBranchProposal::kMaxTokens,
                         max_depth_allowed - pick.depth,
-                        budget - plan.num_nodes + 4
+                        budget - plan.num_nodes
                     });
                     // Note: suffix->hist_ contains tokens PRIOR to `anchor_token` (or up to `anchor_token`).
                     // Check whether `suffix->data()[suffix->size()-1] == anchor_token` so we never duplicate `anchor_token`!
@@ -643,8 +644,7 @@ public:
                     // never push `M = 8 -> M = 16`, while exact code/JSON/formula spans extend linearly to `M = 16..24`!
                     if (n_tail > 0 && match_len >= 5) {
                         if (stochastic) sfx_p /= (1.0f + 0.55f * sampling.temperature);
-                        // Store into sfx_branches slot (capacity 3 reserves slot 2 even when 2 root branches exist!)
-                        if (n_sfx < 3) {
+                        if (n_sfx < static_cast<int>(sfx_branches.size())) {
                             SuffixBranchProposal& gb = sfx_branches[n_sfx];
                             gb = SuffixBranchProposal{};
                             gb.length = n_tail;
@@ -695,7 +695,8 @@ public:
             cum_ev[i + 1] = cum_ev[i] + static_cast<double>(plan.reach_prob[i]);
         }
 
-        const double draft_ms = has_neural_draft ? costs.draft_df2_ms : 0.01;
+        const int blocks = (df2 && df2->num_positions >= 2 * (kDfBlockSize - 1)) ? 2 : 1;
+        const double draft_ms = has_neural_draft ? blocks * costs.draft_df2_ms : 0.01;
         int best_nodes  = plan.num_nodes;
         int best_bucket = next_graph_bucket(plan.num_nodes);
         double best_tps = -1.0;
@@ -720,7 +721,6 @@ public:
         for (int b : kTreeBuckets) {
             if (b > next_graph_bucket(budget)) break;
             if (full_block && budget == kDfBlockSize && b < kDfBlockSize) continue;
-            if (has_neural_draft && b > 16 && plan.max_depth < kDfBlockSize) break;
             const int n_take = std::min(plan.num_nodes, b);
             if (n_take < 2) continue;
             const double ev_toks = cum_ev[n_take];

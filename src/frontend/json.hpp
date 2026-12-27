@@ -306,6 +306,7 @@ struct Parser {
     size_t           pos = 0;
     std::string*     err = nullptr;
     int              depth = 0;
+    bool             tool_literals = false;
 
     static constexpr int kMaxDepth = 256;
 
@@ -342,8 +343,9 @@ struct Parser {
     }
 
     bool parse_string(std::string& out) {
-        if (pos >= src.size() || src[pos] != '"') return fail("expected '\"'");
-        ++pos;
+        if (pos >= src.size() || (src[pos] != '"' && !(tool_literals && src[pos] == '\'')))
+            return fail("expected '\"'");
+        const auto quote = static_cast<uint8_t>(src[pos++]);
         out.clear();
         const char* data = src.data();
         const size_t n = src.size();
@@ -351,13 +353,13 @@ struct Parser {
             const size_t start = pos;
             while (pos < n) {
                 const uint8_t c = static_cast<uint8_t>(data[pos]);
-                if (c == '"' || c == '\\' || c < 0x20) break;
+                if (c == quote || c == '\\' || c < 0x20) break;
                 ++pos;
             }
             if (pos > start) out.append(data + start, pos - start);
             if (pos >= n) return fail("unterminated JSON string");
             const uint8_t c = static_cast<uint8_t>(data[pos]);
-            if (c == '"') {
+            if (c == quote) {
                 ++pos;
                 return true;
             }
@@ -367,6 +369,10 @@ struct Parser {
             if (pos >= n) return fail("unterminated escape in JSON string");
             const char esc = data[pos++];
             switch (esc) {
+                case '\'':
+                    if (!tool_literals) return fail("invalid JSON escape");
+                    out.push_back('\'');
+                    break;
                 case '"':  out.push_back('"');  break;
                 case '\\': out.push_back('\\'); break;
                 case '/':  out.push_back('/');  break;
@@ -457,6 +463,12 @@ struct Parser {
         if (pos >= src.size()) return fail("unexpected end of JSON");
         if (depth > kMaxDepth) return fail("JSON nesting too deep");
         const char c = src[pos];
+        if (tool_literals) {
+            const auto rest = src.substr(pos);
+            if (rest.starts_with("None"))  { pos += 4; out = Value(nullptr); return true; }
+            if (rest.starts_with("True"))  { pos += 4; out = Value(true);    return true; }
+            if (rest.starts_with("False")) { pos += 5; out = Value(false);   return true; }
+        }
         switch (c) {
             case 'n':
                 if (src.substr(pos, 4) == "null") {
@@ -479,6 +491,7 @@ struct Parser {
                     return true;
                 }
                 return fail("expected 'false'");
+            case '\'':
             case '"': {
                 std::string s;
                 if (!parse_string(s)) return false;
@@ -572,6 +585,17 @@ inline bool parse(std::string_view text, Value& out, std::string* err = nullptr)
         return p.fail("trailing characters after JSON value");
     }
     return true;
+}
+
+// Only for model-generated object and array fields. Keep HTTP JSON strict
+// and retain the normal nesting limit, escape checks and full-input check.
+inline bool parse_tool_container(std::string_view text, Value& out) {
+    detail::Parser p{text, 0, nullptr, 0, true};
+    p.skip_ws();
+    if (p.pos == text.size() || (text[p.pos] != '{' && text[p.pos] != '[')) return false;
+    if (!p.parse_value(out)) return false;
+    p.skip_ws();
+    return p.pos == text.size();
 }
 
 }  // namespace sf::json

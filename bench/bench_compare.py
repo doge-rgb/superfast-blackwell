@@ -15,7 +15,7 @@ Supports:
 Suites (`--suites all` or comma-separated `load,prefill,decode,concurrent,accuracy`):
   (a) Server ready time (s) & peak RAM/VRAM (GiB)
   (b) Prefill tok/s & TTFT across 512, 4096, 16384, 32768 tokens (cold & prefix-cached)
-  (c) Single-stream decode tok/s across 5 categories:
+  (c) Single-stream HTTP end-to-end and decode tok/s across 5 categories:
       - short_chat
       - long_code
       - structured_json_sql
@@ -320,6 +320,7 @@ class StreamResult:
     cached_tokens: int = 0
     completion_tokens: int = 0
     sse_token_events: int = 0
+    counted_tokens: bool = False
     ttft_ms: float = 0.0
     total_ms: float = 0.0
     decode_ms: float = 0.0
@@ -437,21 +438,24 @@ def stream_chat_completion(
             )
 
         while True:
-            raw_line = resp.fp.readline()
+            raw_line = resp.readline()
             if not raw_line:
-                break
+                return StreamResult(ok=False, status_code=status, error="Stream ended before [DONE]")
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line or line.startswith(":"):
                 continue
+            if line == "event: error":
+                return StreamResult(ok=False, status_code=status, error="Stream reported an error event")
             if not line.startswith("data:"):
                 continue
             data_str = line[5:].strip()
             if data_str == "[DONE]":
+                if not finish_reason or finish_reason == "error":
+                    return StreamResult(ok=False, status_code=status, error="Missing or invalid finish reason")
                 break
-            try:
-                chunk = json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
+            chunk = json.loads(data_str)
+            if chunk.get("error") is not None:
+                return StreamResult(ok=False, status_code=status, error="Stream returned an error")
 
             now = time.perf_counter()
             choices = chunk.get("choices") or []
@@ -504,7 +508,8 @@ def stream_chat_completion(
     full_content = "".join(content_parts)
     full_reasoning = "".join(reasoning_parts)
 
-    if completion_tokens <= 0:
+    counted_tokens = completion_tokens > 0
+    if not counted_tokens:
         if sse_events > 0:
             completion_tokens = sse_events
         else:
@@ -548,6 +553,7 @@ def stream_chat_completion(
         cached_tokens=cached_tokens,
         completion_tokens=completion_tokens,
         sse_token_events=sse_events,
+        counted_tokens=counted_tokens,
         ttft_ms=ttft_s * 1000.0,
         total_ms=total_s * 1000.0,
         decode_ms=decode_s * 1000.0,
@@ -774,21 +780,48 @@ def run_single_stream_decode_suite(
             {
                 "category": item["category"],
                 "reasoning_effort": item["reasoning_effort"],
-                "ok": res.ok,
+                "ok": res.ok and res.counted_tokens,
                 "prompt_tokens": res.prompt_tokens,
                 "cached_tokens": res.cached_tokens,
                 "completion_tokens": res.completion_tokens,
                 "ttft_ms": round(res.ttft_ms, 2),
                 "decode_tok_s": round(res.decode_tok_s, 2),
-                "e2e_tok_s": round(res.e2e_tok_s, 2),
+                "total_wall_s": res.total_ms / 1000.0,
+                "decode_ms": res.decode_ms,
+                "e2e_tok_s": round(res.e2e_tok_s, 2) if res.counted_tokens else None,
                 "itl_p50_ms": round(res.itl_p50_ms, 2),
                 "itl_p95_ms": round(res.itl_p95_ms, 2),
                 "finish_reason": res.finish_reason,
                 "server_timings": res.server_timings,
-                "error": res.error,
+                "error": res.error or ("" if res.counted_tokens else "Missing generated token count"),
             }
         )
     return results
+
+
+def single_stream_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Omit failed suites. Legacy reports have rates but no client wall times."""
+    if not rows or not all(r.get("ok") and r.get("e2e_tok_s") and r.get("decode_tok_s") for r in rows):
+        return {}
+    rates = [r["completion_tokens"] / r["total_wall_s"] if r.get("total_wall_s")
+             else r["e2e_tok_s"] for r in rows]
+    result = {
+        "geomean_e2e_tok_s": round(statistics.geometric_mean(rates), 2),
+        "geomean_decode_tok_s": round(statistics.geometric_mean(r["decode_tok_s"] for r in rows), 2),
+    }
+    if all(r.get("total_wall_s") for r in rows):
+        tokens = sum(r["completion_tokens"] for r in rows)
+        wall = sum(r["total_wall_s"] for r in rows)
+        result.update(completion_tokens=tokens, total_wall_s=wall, aggregate_e2e_tok_s=round(tokens / wall, 2))
+    return result
+
+
+def metric(value: float | None) -> str:
+    return f"{value:.2f}" if value is not None else "N/A"
+
+
+def speedup(candidate: float | None, baseline: float | None) -> str:
+    return f"{candidate / baseline:.2f}×" if candidate and baseline else "N/A"
 
 
 def run_concurrent_decode_suite(
@@ -834,7 +867,7 @@ def run_concurrent_decode_suite(
             res_list = [f.result() for f in futs]
         wall_s = max(time.perf_counter() - t0, 1e-6)
 
-        ok_res = [r for r in res_list if r.ok]
+        ok_res = [r for r in res_list if r.ok and r.counted_tokens]
         total_gen_tokens = sum(r.completion_tokens for r in ok_res)
         agg_e2e_tps = total_gen_tokens / wall_s
 
@@ -869,7 +902,8 @@ def run_concurrent_decode_suite(
                 "ttft_p50_ms": round(ttft_p50, 2),
                 "ttft_p95_ms": round(ttft_p95, 2),
                 "scaling_vs_c1": round(agg_e2e_tps / c1_agg, 2) if c1_agg else 1.0,
-                "errors": [r.error for r in res_list if not r.ok][:3],
+                "errors": [r.error or "Missing generated token count" for r in res_list
+                           if not r.ok or not r.counted_tokens][:3],
             }
         )
     return rows
@@ -1239,6 +1273,30 @@ def build_live_head_to_head_markdown(base_rep: dict[str, Any], cand_rep: dict[st
     lines.append("- Ready time ends at HTTP 200 with `/health` reporting `loaded=true`.")
     lines.append("- Peak memory is the largest of sampled RSS, GPU usage and system memory delta.")
     lines.append("- Cached throughput divides the entire prompt length by TTFT, including reused tokens.")
+    base = base_rep.get("single_stream_decode") or []
+    cand = cand_rep.get("single_stream_decode") or []
+    if cand:
+        lines.extend(["", "## Single-stream end-to-end and decode speed / 单流端到端出字速度与解码对比", "",
+                      "E2E divides generated tokens by HTTP wall time from request start through stream completion, including TTFT. "
+                      "Aggregate E2E divides total tokens by total wall time. Rates in tok/s, TTFT in ms.", "",
+                      f"| Workload | {c_lbl} E2E | {b_lbl} E2E | E2E ratio | {c_lbl} decode | {b_lbl} decode | Decode ratio | {c_lbl} TTFT | {b_lbl} TTFT |",
+                      "|---|---:|---:|---:|---:|---:|---:|---:|---:|"])
+
+        def compare(name, c, b, prefix=""):
+            ce, be = c.get(prefix + "e2e_tok_s"), b.get(prefix + "e2e_tok_s")
+            cd, bd = c.get(prefix + "decode_tok_s"), b.get(prefix + "decode_tok_s")
+            lines.append(f"| {name} | **{metric(ce)}** | {metric(be)} | {speedup(ce, be)} | "
+                         f"{metric(cd)} | {metric(bd)} | {speedup(cd, bd)} | "
+                         f"{metric(c.get('ttft_ms'))} | {metric(b.get('ttft_ms'))} |")
+
+        by_name = {r["category"]: r for r in base if r["ok"]}
+        for cr in cand:
+            compare(f"`{cr['category']}`", cr if cr["ok"] else {}, by_name.get(cr["category"], {}))
+        cs, bs = single_stream_summary(cand), single_stream_summary(base)
+        if cs and bs and sorted(r["category"] for r in cand) == sorted(r["category"] for r in base):
+            compare("Geometric mean", cs, bs, "geomean_")
+            if "aggregate_e2e_tok_s" in cs and "aggregate_e2e_tok_s" in bs:
+                compare("Aggregate", cs, bs, "aggregate_")
     if bl or cl:
         lines.append("")
         lines.append("## (a) Managed startup and peak memory estimate")
@@ -1268,22 +1326,6 @@ def build_live_head_to_head_markdown(base_rep: dict[str, Any], cand_rep: dict[st
             sp = f"**{ctps / btps:.2f}x**" if btps > 0 else "N/A"
             lines.append(
                 f"| {cr['target_tokens']} | `{cr['cache_mode']}` | {cr['ttft_ms']:.2f} | {br.get('ttft_ms', 0.0):.2f} | **{ctps:.1f}** | {btps:.1f} | {sp} |"
-            )
-
-    bd_map = {r["category"]: r for r in (base_rep.get("single_stream_decode") or [])}
-    cd_list = cand_rep.get("single_stream_decode") or []
-    if cd_list:
-        lines.append("")
-        lines.append("## (c) Single-Stream Pure Decode Throughput (5 Categories)")
-        lines.append(f"| Category | Effort | `{c_lbl}` TTFT (ms) | `{c_lbl}` Decode (tok/s) | `{b_lbl}` Decode (tok/s) | Speedup |")
-        lines.append("|---|---|---:|---:|---:|---:|")
-        for cr in cd_list:
-            br = bd_map.get(cr["category"], {})
-            ctps = cr.get("decode_tok_s", 0.0)
-            btps = br.get("decode_tok_s", 0.0)
-            sp = f"**{ctps / btps:.2f}x**" if btps > 0 else "N/A"
-            lines.append(
-                f"| `{cr['category']}` | `{cr['reasoning_effort']}` | {cr['ttft_ms']:.2f} | **{ctps:.2f}** | {btps:.2f} | {sp} |"
             )
 
     bc_map = {r["concurrency"]: r for r in (base_rep.get("concurrent_decode") or [])}
@@ -1362,12 +1404,24 @@ def build_comparison_markdown(report: dict[str, Any], baseline: dict[str, Any] |
                          f"| {r['cached_tokens']} | {r['ttft_ms']:.2f} | {tps:.1f} |")
 
     if report.get("single_stream_decode"):
-        lines.extend(["", "## Single-stream decode", "",
-                      "| Category | Effort | Prompt | Generated | TTFT (ms) | Decode tok/s |",
-                      "|---|---|---:|---:|---:|---:|"])
-        for r in report["single_stream_decode"]:
+        lines.extend(["", "## Single-stream HTTP end-to-end and decode speed", "",
+                      "| Category | Effort | Prompt | Generated | Wall (s) | E2E tok/s | Decode tok/s | TTFT (ms) |",
+                      "|---|---|---:|---:|---:|---:|---:|---:|"])
+        rows = report["single_stream_decode"]
+        for r in rows:
+            if not r["ok"]:
+                lines.append(f"| `{r['category']}` | Failed | — | — | — | — | — | — |")
+                continue
             lines.append(f"| `{r['category']}` | `{r['reasoning_effort']}` | {r['prompt_tokens']} "
-                         f"| {r['completion_tokens']} | {r['ttft_ms']:.2f} | {r['decode_tok_s']:.2f} |")
+                         f"| {r['completion_tokens']} | {metric(r.get('total_wall_s'))} | **{metric(r.get('e2e_tok_s'))}** "
+                         f"| {r['decode_tok_s']:.2f} | {r['ttft_ms']:.2f} |")
+        summary = single_stream_summary(rows)
+        if summary:
+            lines.append(f"| Geometric mean | — | — | — | — | **{summary['geomean_e2e_tok_s']:.2f}** "
+                         f"| {summary['geomean_decode_tok_s']:.2f} | — |")
+            if "aggregate_e2e_tok_s" in summary:
+                lines.append(f"| Aggregate | — | — | {summary['completion_tokens']} | {summary['total_wall_s']:.3f} "
+                             f"| **{summary['aggregate_e2e_tok_s']:.2f}** | — | — |")
 
     if report.get("concurrent_decode"):
         lines.extend(["", "## Simultaneous clients", "",
@@ -1511,6 +1565,10 @@ def run_ephemeral_self_test() -> int:
                     },
                 }
                 self.wfile.write(f"data: {json.dumps(uchunk)}\n\n".encode("utf-8"))
+            if req.get("test_partial"):
+                return
+            if req.get("test_error"):
+                self.wfile.write(b'data: {"error":{"message":"interrupted"}}\n\n')
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
 
@@ -1526,6 +1584,10 @@ def run_ephemeral_self_test() -> int:
         assert "--api-key=[redacted]" in report_command("example --api-key=fake")
         ready, _ = check_server_health(url)
         assert ready, "Mock server health check failed"
+        for failure in ("test_partial", "test_error"):
+            partial = stream_chat_completion(url, "mock", [{"role": "user", "content": "partial"}],
+                                             extra_body={failure: True})
+            assert not partial.ok and partial.error
         cpt = calibrate_chars_per_token(url, "qwen4-35b-a3b")
         pre = run_prefill_suite(url, "qwen4-35b-a3b", [512, 4096], cpt)
         assert len(pre) == 4 and all(r["ok"] for r in pre), f"Prefill suite failed: {pre}"
@@ -1533,6 +1595,13 @@ def run_ephemeral_self_test() -> int:
 
         dec = run_single_stream_decode_suite(url, "qwen4-35b-a3b", cpt, scale_tokens=0.05)
         assert len(dec) == 5 and all(r["ok"] for r in dec), f"Decode suite failed: {dec}"
+        assert all(round(r["completion_tokens"] / r["total_wall_s"], 2) == r["e2e_tok_s"] for r in dec)
+        sample = [dict(ok=True, completion_tokens=20, total_wall_s=t, e2e_tok_s=20/t, decode_tok_s=30)
+                  for t in (1, 4)]
+        means = single_stream_summary(sample)
+        assert means["geomean_e2e_tok_s"] == 10 and means["aggregate_e2e_tok_s"] == 8
+        assert not single_stream_summary(sample + [dict(ok=False)])
+        assert "aggregate_e2e_tok_s" not in single_stream_summary([dict(sample[0], total_wall_s=None)])
 
         conc = run_concurrent_decode_suite(url, "qwen4-35b-a3b", [1, 4, 8], max_tokens_per_stream=16)
         assert len(conc) == 3 and all(r["failed_streams"] == 0 for r in conc), f"Concurrent failed: {conc}"
@@ -1554,6 +1623,8 @@ def run_ephemeral_self_test() -> int:
         }
         md = build_comparison_markdown(rep, baseline)
         assert "5/5 Passed" in md
+        for table in (md, build_live_head_to_head_markdown(rep, rep)):
+            assert all(term in table for term in ("E2E", "Geometric mean", "Aggregate", "long_ctx_12k_decode"))
         assert "Historical context" not in build_comparison_markdown(rep, None)
         # Legacy /v1/models readiness was observed while the model was starting.
         # Its load time must not leak into the loaded-to-loaded comparison.
@@ -1693,6 +1764,7 @@ def main() -> int:
             report["single_stream_decode"] = run_single_stream_decode_suite(
                 args.url, args.model, cpt, scale_tokens=args.decode_scale
             )
+            report["single_stream_summary"] = single_stream_summary(report["single_stream_decode"])
 
         if "concurrent" in wanted:
             print(f"[bench] Running Suite (d) Multi-stream concurrency {conc_levels}...", flush=True)

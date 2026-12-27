@@ -543,6 +543,30 @@ int main() {
                 char lbl[96];
                 std::snprintf(lbl, sizeof(lbl), "NVFP4_PLANES sm_121a e2m1x2 M=%d [1024x2048]", M);
                 check_err(lbl, compare_tensors(got, ref), 8e-4f);
+                if (M == 8) {
+                    // Distinct multipliers expose routing errors, including a
+                    // mix of device and inline scales within a single grid.
+                    auto twice = Wp, half = Wp;
+                    twice.d_scale = half.d_scale = nullptr;
+                    twice.h_scale = gs * 2;
+                    half.h_scale = gs * 0.5f;
+                    auto compare = [&](float* device, float factor, const char* label) {
+                        auto expected = got;
+                        for (float& v : expected) v *= factor;
+                        std::vector<float> actual(got.size());
+                        CHECK_CUDA(cudaMemcpyAsync(actual.data(), device, actual.size() * sizeof(float),
+                                                   cudaMemcpyDeviceToHost, stream));
+                        CHECK_CUDA(cudaStreamSynchronize(stream));
+                        check_err(label, compare_tensors(actual, expected), 0.0f);
+                    };
+                    launch_linear_triple(Wp, dy0, twice, dy1, half, dy2, dx, M, nullptr, d_workspace, stream);
+                    compare(dy0, 1, "Grouped NVFP4 Q");
+                    compare(dy1, 2, "Grouped NVFP4 K");
+                    compare(dy2, 0.5f, "Grouped NVFP4 V");
+                    launch_linear_pair(half, dy0, Wp, dy1, dx, M, nullptr, d_workspace, stream);
+                    compare(dy0, 0.5f, "Grouped NVFP4 gate");
+                    compare(dy1, 1, "Grouped NVFP4 up");
+                }
             }
             CHECK_CUDA(cudaFree(d_planes));
             CHECK_CUDA(cudaFree(d_gs));
@@ -585,7 +609,7 @@ int main() {
     // -----------------------------------------------------------------------
     std::printf("\n[3/7] Q8_0 Embedding Gather + 4-Stream Gated Hyper-Connections (HC8 & BF16 + DFlash2 Tap)...\n");
     {
-    const int V_sub = 1024, M = 68; // M=68 exercises BM=64 Tensor Core HC8 Down & MTile=4 Tensor Core HC8 Up+Mix + partial tail!
+        const int V_sub = 1024, M = 68;
         std::vector<HostQ8_0> emb_q8;
         std::vector<float> emb_f32;
         make_q8_0_matrix(V_sub, kHiddenSize, rng, emb_q8, emb_f32);
@@ -724,9 +748,9 @@ int main() {
             std::memcpy(&got_tap2[m * kHiddenSize], &got_tap_all[m * kDfTapDim + 2 * kHiddenSize], kHiddenSize * 4);
         }
         check_err("launch_hc_read fused gr_write -> R_inout", compare_tensors(got_R, ref_R), 1e-6f);
-        check_err("launch_hc_read HC8 mixed [12, 2048]", compare_tensors(got_mix, ref_mixed), 2e-3f);
-        check_err("launch_hc_read BF16 inject [12, 4]", compare_tensors(got_inj, ref_inj), 2e-5f);
-        check_err("launch_hc_read strided DFlash2 tap [12, 10240]", compare_tensors(got_tap2, got_mix), 1e-6f);
+        check_err("launch_hc_read HC8 mixed [68, 2048]", compare_tensors(got_mix, ref_mixed), 2e-3f);
+        check_err("launch_hc_read BF16 inject [68, 4]", compare_tensors(got_inj, ref_inj), 2e-5f);
+        check_err("launch_hc_read strided DFlash2 tap [68, 10240]", compare_tensors(got_tap2, got_mix), 1e-6f);
 
         // Also test 0-ULP bit-exact determinism (duplicate batch rows, run-to-run, and M=8 vs M=16 vs M=24 bucket parity)
         // plus M_big = 68 (M >= 48 single-sweep hc_fused_write_norm_inj_f16_kernel + Split-K=8 Tensor Core path)!
@@ -790,6 +814,28 @@ int main() {
             check_err("launch_hc_read 0-ULP run-to-run determinism (M=24)", compare_tensors(got_mix24_a, got_mix24_b), 0.0f);
             check_err("launch_hc_read 0-ULP duplicate-row determinism (M=24)", compare_tensors(m24_r0_11, m24_r12_23), 0.0f);
             check_err("launch_hc_read 0-ULP M=8 (MTile=1) vs M=24 (MTile=2) parity", compare_tensors(got_mix8, m24_first8), 0.0f);
+
+            // Exercise every partially filled up-projection tile and verify
+            // that padding lanes cannot affect valid rows or their taps.
+            for (int rows : {7, 9, 17}) {
+                CHECK_CUDA(cudaMemcpyAsync(d_R68, h_R68.data(), rows * kHcDim * sizeof(float), cudaMemcpyHostToDevice, stream));
+                CHECK_CUDA(cudaMemsetAsync(d_tap, 0, rows * kDfTapDim * sizeof(float), stream));
+                launch_hc_read(hc, d_R68, d_bo68, d_pi68, d_mix68, d_inj68, rows, d_workspace, stream,
+                               d_tap + 2 * kHiddenSize, kDfTapDim);
+                CHECK_CUDA(cudaMemcpy2DAsync(got_tap2.data(), kHiddenSize * sizeof(float), d_tap + 2 * kHiddenSize,
+                                             kDfTapDim * sizeof(float), kHiddenSize * sizeof(float), rows,
+                                             cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                char label[96];
+                std::snprintf(label, sizeof(label), "HC8 partial tile M=%d tap vs M=24 bitwise", rows);
+                check_cond(label, std::memcmp(got_tap2.data(), got_mix24_a.data(), rows * kHiddenSize * sizeof(float)) == 0);
+            }
+
+            CHECK_CUDA(cudaMemsetAsync(d_R68, 0, 8 * kHcDim * sizeof(float), stream));
+            launch_hc_read(hc, d_R68, nullptr, nullptr, d_mix68, nullptr, 8, d_workspace, stream);
+            CHECK_CUDA(cudaMemcpyAsync(got_mix8.data(), d_mix68, got_mix8.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            check_cond("HC8 zero row with no injection", std::all_of(got_mix8.begin(), got_mix8.end(), [](float x) { return x == 0.0f; }));
 
             CHECK_CUDA(cudaFree(d_R68)); CHECK_CUDA(cudaFree(d_bo68)); CHECK_CUDA(cudaFree(d_pi68));
             CHECK_CUDA(cudaFree(d_mix68)); CHECK_CUDA(cudaFree(d_inj68));
@@ -876,8 +922,9 @@ int main() {
         CHECK_CUDA(cudaMalloc(&d_sg, q6_sg.size() * sizeof(HostQ6_K)));
         CHECK_CUDA(cudaMalloc(&d_su, q6_su.size() * sizeof(HostQ6_K)));
         CHECK_CUDA(cudaMalloc(&d_sd, q6_sd.size() * sizeof(HostQ6_K)));
-        CHECK_CUDA(cudaMalloc(&dx, 129 * kHiddenSize * sizeof(float)));
-        CHECK_CUDA(cudaMalloc(&dy, 129 * kHiddenSize * sizeof(float)));
+        constexpr int kRouteRows = 257;
+        CHECK_CUDA(cudaMalloc(&dx, kRouteRows * kHiddenSize * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&dy, kRouteRows * kHiddenSize * sizeof(float)));
 
         CHECK_CUDA(cudaMemcpyAsync(d_exp, h_experts.data(), h_experts.size(), cudaMemcpyHostToDevice, stream));
         CHECK_CUDA(cudaMemcpyAsync(d_router, h_router_bf16.data(), h_router_bf16.size() * 2, cudaMemcpyHostToDevice, stream));
@@ -992,11 +1039,11 @@ int main() {
         tied.experts_base = d_exp;
         tied.expert_stride = kExpertBlobBytes;
         const auto ws = gemm_internal::make_workspace_view(d_workspace);
-        std::vector<float> duplicate(129 * kHiddenSize);
-        for (int i = 0; i < 129; ++i)
+        std::vector<float> duplicate(kRouteRows * kHiddenSize);
+        for (int i = 0; i < kRouteRows; ++i)
             std::copy_n(hx.data(), kHiddenSize, duplicate.data() + i * kHiddenSize);
         CHECK_CUDA(cudaMemcpyAsync(dx, duplicate.data(), duplicate.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-        for (int rows : {24, 129}) {
+        for (int rows : {24, 129, kRouteRows}) {
             launch_moe_layer(tied, 0, dx, dy, rows, base_cache, d_workspace, stream);
             std::vector<float> out(rows * kHiddenSize);
             std::vector<int32_t> ids(rows * kNumExpertsUsed);
@@ -1011,9 +1058,62 @@ int main() {
             }
             for (int i = 1; i < rows; ++i)
                 exact &= std::memcmp(out.data(), out.data() + i * kHiddenSize, kHiddenSize * sizeof(float)) == 0;
-            check_cond(rows == 24 ? "MoE narrow ties and duplicate rows M=24" : "MoE wide ties and duplicate rows M=129",
-                       exact && nonzero);
+            char label[96];
+            std::snprintf(label, sizeof(label), "MoE ties and duplicate rows M=%d", rows);
+            check_cond(label, exact && nonzero);
         }
+
+        // Exact one-hot router logits keep the routing and mixing weights
+        // fixed when a batch changes size. Four experts see every token.
+        // The other four cycle among seven groups, including short tails.
+        std::fill(h_router_bf16.begin(), h_router_bf16.end(), 0);
+        for (int e = 0; e < kPopExperts; ++e) {
+            const int col = e < 8 ? 0 : 1 + (e - 8) / 4;
+            h_router_bf16[e * kHiddenSize + col] = host_f32_to_bf16(e < 4 ? 3.0f : e < 8 ? 1.0f : 2.0f);
+        }
+        for (int i = 0; i < kRouteRows; ++i) {
+            const int pattern = i % 16;
+            float* row = duplicate.data() + i * kHiddenSize;
+            std::copy_n(hx.data() + pattern * kHiddenSize, kHiddenSize, row);
+            std::fill_n(row, 7, 0.0f);
+            row[0] = row[pattern % 7] = 1.0f;
+        }
+        CHECK_CUDA(cudaMemcpyAsync(d_router, h_router_bf16.data(), h_router_bf16.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(dx, duplicate.data(), duplicate.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        auto routed = [&](int rows, const uint8_t* active = nullptr) {
+            launch_moe_layer(tied, 0, dx, dy, rows, base_cache, d_workspace, stream, active);
+            std::vector<float> y(rows * kHiddenSize);
+            CHECK_CUDA(cudaMemcpyAsync(y.data(), dy, y.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            return y;
+        };
+        const auto decode = routed(16);
+        uint8_t* d_mask = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_mask, 64));
+        std::vector<uint8_t> mask(64);
+        bool masked_exact = true;
+        for (int period : {5, 1}) {
+            for (int i = 0; i < 64; ++i) mask[i] = i % period != 0;
+            CHECK_CUDA(cudaMemcpyAsync(d_mask, mask.data(), mask.size(), cudaMemcpyHostToDevice, stream));
+            const auto y = routed(64, d_mask);
+            for (int i = 0; i < 64; ++i) {
+                const float* row = y.data() + i * kHiddenSize;
+                if (mask[i]) {
+                    masked_exact &= std::memcmp(row, decode.data() + (i % 16) * kHiddenSize, kHiddenSize * sizeof(float)) == 0;
+                } else {
+                    masked_exact &= std::all_of(row, row + kHiddenSize, [](float x) { return x == 0.0f; });
+                }
+            }
+        }
+        CHECK_CUDA(cudaFree(d_mask));
+        check_cond("MoE masked M=64 matches M=16 bitwise, including an empty route table", masked_exact);
+        const auto wide = routed(kRouteRows);
+        bool prefill_exact = true;
+        for (int rows : {25, 60, 128, 129, 256}) {
+            const auto y = routed(rows);
+            prefill_exact &= std::memcmp(y.data(), wide.data(), y.size() * sizeof(float)) == 0;
+        }
+        check_cond("MoE two-term NVFP4 mixed routes M=25..256 match M=257 bitwise", prefill_exact);
 
         CHECK_CUDA(cudaFree(d_exp)); CHECK_CUDA(cudaFree(d_router)); CHECK_CUDA(cudaFree(d_sh_inp));
         CHECK_CUDA(cudaFree(d_sg)); CHECK_CUDA(cudaFree(d_su)); CHECK_CUDA(cudaFree(d_sd));

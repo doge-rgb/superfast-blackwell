@@ -50,8 +50,8 @@ struct EngineConfig {
 
     DrafterMode drafter            = DrafterMode::Hybrid;
     int32_t     spec_tree_budget   = 24;      // Verify tree M-budget per C=1 step (0=off, 8, 16, 24, 32)
-    int32_t     spec_max_chain     = 16;      // Max speculative tree depth (DFlash2 + Suffix / 2-block chain)
-    bool        allow_two_block_df = true;    // Adaptive 2-block DFlash2 chaining on high-confidence chains
+    int32_t     spec_max_chain     = 24;      // Max speculative tree depth (DFlash2 + Suffix / 2-block chain)
+    bool        allow_two_block_df = false;    // Adaptive 2-block DFlash2 chaining on high-confidence chains
 
     bool        enable_cuda_graphs = true;    // Capture full 40-layer target & 5-layer DFlash2 CUDA graphs
     bool        warmup_graphs      = true;    // Pre-capture canonical M={1,8,16,24,32,64} graphs on load

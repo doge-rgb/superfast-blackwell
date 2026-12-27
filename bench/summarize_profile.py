@@ -5,6 +5,8 @@ A sync group can contain multiple prefill chunks, or a commit and the next
 forward pass. Use launch markers to split those groups. M is the embedding
 grid width (including decode padding), or the number of committed rows for
 tap_commit. Prefill tap projections stay in the prefill pass.
+Decode groups for concurrent fixtures include client count, e.g. decode_C16_M16.
+This keeps the bandwidth of independent recurrent states out of C=1 timings.
 """
 import argparse
 from collections import defaultdict
@@ -140,8 +142,6 @@ def summarize(lines):
     by_fixture = {}
     for kind, launches, fixture in segments(lines):
         label = phase(kind, launches)
-        group = stats[label]
-        group["passes"] += 1
         by_stage = None
         if fixture and label.startswith(("decode_", "draft_", "tap_commit_", "prefill_")):
             category, prompt = fixture
@@ -150,6 +150,10 @@ def summarize(lines):
             records = row["phases"].setdefault(phase_name, {"passes": 0, "stages": defaultdict(int)})
             records["passes"] += 1
             by_stage = records["stages"]
+            if phase_name == "decode" and category.startswith("C") and category[1:].isdigit() and int(category[1:]) > 1:
+                label = f"decode_{category}_{label.rsplit('_', 1)[1]}"
+        group = stats[label]
+        group["passes"] += 1
         for stage, (name, _, ns) in zip(stages(label, launches), launches):
             if by_stage is not None:
                 by_stage[stage] += ns
