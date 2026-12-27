@@ -1,7 +1,7 @@
 // kernels/gemm/sf_moe.cu — Fused 100% GPU-Resident Blackwell sm_121a NVFP4 MoE + Gated Q6_K Shared Expert
 // Three dispatch regimes use a deterministic reduction within each shape.
-//   1. M = 1      : Direct 8-expert warp-streaming without CSR grouping
-//   2. Decode M=2..64 and prefill M=2..24 stream weights with cp.async.bulk
+//   1. Unmasked M=1 and optional scalar-order decode stream FP32 activations.
+//   2. Masked decode M=1..64 and prefill M=2..24 stream weights with cp.async.bulk
 //      and use HMMA.16816 with eight-token tiles and register-held activations.
 //   3. Larger unmasked batches use native mxf4nvf4.block_scale.m16n8k64,
 //      two-term residual NVFP4 activations and asynchronous weight copies.
@@ -208,33 +208,30 @@ void moe_softmax_top8_and_shexp_gate_kernel(const float* __restrict__ logits_256
 }
 
 // ===========================================================================
-// 2. Ultra-Low-Latency M=1 Direct 8-Expert Streaming Kernels (Zero CSR overhead!)
+// 2. Scalar-order NVFP4 streaming. Each warp reduces one row as in M=1.
+// Grouping by expert improves cache reuse without changing a row's order.
+// Load four contiguous vectors and pair the low and high halves in registers.
 // ===========================================================================
 __global__ __launch_bounds__(128)
-void moe_m1_gate_up_swiglu_kernel(const uint8_t* __restrict__ experts_base,
-                                  uint64_t expert_stride,
-                                  const int32_t* __restrict__ topk_ids,
-                                  const float* __restrict__ mixed_x,
-                                  float* __restrict__ out_interm) {
-    __shared__ float smem_x_split8[kHiddenSize];
-
-    const int tid  = static_cast<int>(threadIdx.x);
+void moe_scalar_gate_up_swiglu_kernel(const uint8_t* __restrict__ experts_base,
+                                      uint64_t expert_stride,
+                                      const int32_t* __restrict__ topk_ids,
+                                      const float* __restrict__ mixed_x,
+                                      float* __restrict__ out_interm,
+                                      const int32_t* __restrict__ sorted_pairs,
+                                      const int32_t* __restrict__ valid) {
+    const int item = blockIdx.y;
+    if (sorted_pairs && item >= *valid) return;
+    const int pair = sorted_pairs ? sorted_pairs[item] : item;
+    mixed_x += (pair / kNumExpertsUsed) * kHiddenSize;
+    const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    for (int idx = tid; idx < (kHiddenSize >> 1); idx += 128) {
-        const int grp16 = idx >> 3;
-        const int j     = idx & 7;
-        smem_x_split8[grp16 * 16 + 2 * j]     = mixed_x[grp16 * 16 + j];
-        smem_x_split8[grp16 * 16 + 2 * j + 1] = mixed_x[grp16 * 16 + j + 8];
-    }
-    __syncthreads();
-
-    const int row  = static_cast<int>(blockIdx.x) * 4 + warp;
-    const int slot = static_cast<int>(blockIdx.y);
+    const int row  = (static_cast<int>(blockIdx.x) + blockIdx.z * 8) * 4 + warp;
     if (row >= kExpertFfSize) return;
 
-    const int e = topk_ids[slot];
+    const int e = topk_ids[pair];
     const uint8_t* exp_ptr = experts_base + static_cast<uint64_t>(e) * expert_stride;
     const float4 tail      = *reinterpret_cast<const float4*>(exp_ptr + 3 * kExpertMatrixBytes);
     const float s_gate     = tail.x;
@@ -255,7 +252,7 @@ void moe_m1_gate_up_swiglu_kernel(const uint8_t* __restrict__ experts_base,
     #pragma unroll
     for (int b_base = 0; b_base < kBlocksPerRow; b_base += 8) {
         const int b = b_base + blk_in_step;
-        const float* x16 = smem_x_split8 + (b * 4 + sub_s) * 16;
+        const float* x16 = mixed_x + (b * 4 + sub_s) * 16;
 
         const float4 x0 = *reinterpret_cast<const float4*>(x16 + 0);
         const float4 x1 = *reinterpret_cast<const float4*>(x16 + 4);
@@ -278,10 +275,10 @@ void moe_m1_gate_up_swiglu_kernel(const uint8_t* __restrict__ experts_base,
             const float2 p6 = __half22float2(*reinterpret_cast<const __half2*>(&f_hi[2]));
             const float2 p7 = __half22float2(*reinterpret_cast<const __half2*>(&f_hi[3]));
 
-            const float s = (p0.x * x0.x + p0.y * x0.y + p1.x * x0.z + p1.y * x0.w)
-                          + (p2.x * x1.x + p2.y * x1.y + p3.x * x1.z + p3.y * x1.w)
-                          + (p4.x * x2.x + p4.y * x2.y + p5.x * x2.z + p5.y * x2.w)
-                          + (p6.x * x3.x + p6.y * x3.y + p7.x * x3.z + p7.y * x3.w);
+            const float s = (p0.x * x0.x + p0.y * x2.x + p1.x * x0.y + p1.y * x2.y)
+                          + (p2.x * x0.z + p2.y * x2.z + p3.x * x0.w + p3.y * x2.w)
+                          + (p4.x * x1.x + p4.y * x3.x + p5.x * x1.y + p5.y * x3.y)
+                          + (p6.x * x1.z + p6.y * x3.z + p7.x * x1.w + p7.y * x3.w);
             return d_sub * s;
         };
 
@@ -293,19 +290,31 @@ void moe_m1_gate_up_swiglu_kernel(const uint8_t* __restrict__ experts_base,
     u_acc = warp_reduce_sum(u_acc);
 
     if (lane == 0) {
-        out_interm[slot * kExpertFfSize + row] = fast_silu(g_acc * s_gate) * (u_acc * s_up);
+        out_interm[pair * kExpertFfSize + row] = fast_silu(g_acc * s_gate) * (u_acc * s_up);
     }
 }
 
 __global__ __launch_bounds__(128)
-void moe_m1_down_and_combine_kernel(const uint8_t* __restrict__ experts_base,
-                                    uint64_t expert_stride,
-                                    const int32_t* __restrict__ topk_ids,
-                                    const float* __restrict__ topk_w,
-                                    const float* __restrict__ shexp_scale,
-                                    const float* __restrict__ interm_8x512,
-                                    float* __restrict__ inout_block_out) {
-    __shared__ float smem_interm_split8[kNumExpertsUsed][kExpertFfSize];
+void moe_scalar_down_and_combine_kernel(const uint8_t* __restrict__ experts_base,
+                                        uint64_t expert_stride,
+                                        const int32_t* __restrict__ topk_ids,
+                                        const float* __restrict__ topk_w,
+                                        const float* __restrict__ shexp_scale,
+                                        const float* __restrict__ interm_8x512,
+                                        float* __restrict__ inout_block_out,
+                                        const uint8_t* active) {
+    const int token = blockIdx.y;
+    const int group = blockIdx.x + blockIdx.z * 8;
+    inout_block_out += token * kHiddenSize;
+    if (active && !active[token]) {
+        if (threadIdx.x < 4) inout_block_out[4 * group + threadIdx.x] = 0.0f;
+        return;
+    }
+    topk_ids += token * kNumExpertsUsed;
+    topk_w += token * kNumExpertsUsed;
+    interm_8x512 += token * kNumExpertsUsed * kExpertFfSize;
+    shexp_scale += token;
+
     __shared__ int32_t smem_e[kNumExpertsUsed];
     __shared__ float   smem_w[kNumExpertsUsed];
     __shared__ float   smem_sdown[kNumExpertsUsed];
@@ -323,18 +332,9 @@ void moe_m1_down_and_combine_kernel(const uint8_t* __restrict__ experts_base,
         smem_sdown[tid] = tail.z;
     }
 
-    for (int idx = tid; idx < (kNumExpertsUsed * kExpertFfSize) / 2; idx += 128) {
-        const int slot  = idx / (kExpertFfSize / 2);
-        const int rem   = idx % (kExpertFfSize / 2);
-        const int grp16 = rem >> 3;
-        const int j     = rem & 7;
-        const float* src = interm_8x512 + slot * kExpertFfSize + grp16 * 16;
-        smem_interm_split8[slot][grp16 * 16 + 2 * j]     = src[j];
-        smem_interm_split8[slot][grp16 * 16 + 2 * j + 1] = src[j + 8];
-    }
     __syncthreads();
 
-    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int row = group * 4 + warp;
     if (row >= kHiddenSize) return;
 
     const int blk_idx = lane >> 2;
@@ -363,16 +363,16 @@ void moe_m1_down_and_combine_kernel(const uint8_t* __restrict__ experts_base,
         const float2 p6 = __half22float2(*reinterpret_cast<const __half2*>(&f_hi[2]));
         const float2 p7 = __half22float2(*reinterpret_cast<const __half2*>(&f_hi[3]));
 
-        const float* x16 = &smem_interm_split8[slot][(blk_idx * 4 + sub_s) * 16];
+        const float* x16 = interm_8x512 + slot * kExpertFfSize + (blk_idx * 4 + sub_s) * 16;
         const float4 x0 = *reinterpret_cast<const float4*>(x16 + 0);
         const float4 x1 = *reinterpret_cast<const float4*>(x16 + 4);
         const float4 x2 = *reinterpret_cast<const float4*>(x16 + 8);
         const float4 x3 = *reinterpret_cast<const float4*>(x16 + 12);
 
-        float dot = d_sub * ((p0.x * x0.x + p0.y * x0.y + p1.x * x0.z + p1.y * x0.w) +
-                             (p2.x * x1.x + p2.y * x1.y + p3.x * x1.z + p3.y * x1.w) +
-                             (p4.x * x2.x + p4.y * x2.y + p5.x * x2.z + p5.y * x2.w) +
-                             (p6.x * x3.x + p6.y * x3.y + p7.x * x3.z + p7.y * x3.w));
+        float dot = d_sub * ((p0.x * x0.x + p0.y * x2.x + p1.x * x0.y + p1.y * x2.y) +
+                             (p2.x * x0.z + p2.y * x2.z + p3.x * x0.w + p3.y * x2.w) +
+                             (p4.x * x1.x + p4.y * x3.x + p5.x * x1.y + p5.y * x3.y) +
+                             (p6.x * x1.z + p6.y * x3.z + p7.x * x1.w + p7.y * x3.w));
         dot = warp_reduce_sum(dot);
         if (lane == 0) {
             total_routed += (smem_w[slot] * smem_sdown[slot]) * dot;
@@ -512,7 +512,7 @@ void moe_build_csr_tiles_kernel(const int32_t* __restrict__ topk_ids,
 }
 
 // ===========================================================================
-// 4. Decode M=2..64 with persistent cp.async.bulk 16-row streaming and
+// 4. Masked decode with persistent cp.async.bulk 16-row streaming and
 //    Register-Held Activations on HMMA.16816 (tile_m = 8)
 // ===========================================================================
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -523,9 +523,19 @@ __device__ __forceinline__ void mb_expect_tx(uint64_t* bar, uint32_t bytes) {
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                  :: "r"(smem_u32_addr(bar)), "r"(bytes) : "memory");
 }
+// Decode streams complete rows once. Give the weight transfer a lower
+// L2 retention priority so activations remain available to other blocks.
+template<bool Stream = false>
 __device__ __forceinline__ void bulk_load_smem(void* dst, const void* src, uint32_t bytes, uint64_t* bar) {
-    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                 :: "r"(smem_u32_addr(dst)), "l"(src), "r"(bytes), "r"(smem_u32_addr(bar)) : "memory");
+    if constexpr (Stream) {
+        uint64_t policy;
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
+                     :: "r"(smem_u32_addr(dst)), "l"(src), "r"(bytes), "r"(smem_u32_addr(bar)), "l"(policy) : "memory");
+    } else {
+        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                     :: "r"(smem_u32_addr(dst)), "l"(src), "r"(bytes), "r"(smem_u32_addr(bar)) : "memory");
+    }
 }
 __device__ __forceinline__ void mb_wait_parity(uint64_t* bar, uint32_t phase) {
     asm volatile("{\n.reg .pred p;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, %2;\n@p bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
@@ -565,26 +575,9 @@ __device__ __forceinline__ void decode_nvfp4_2pairs_f16x2(uint16_t qs_pair_u16, 
 #endif
 }
 
-// Give each group of eight neighboring CTAs a contiguous range of
-// weights. Stripe that range across the CTAs so simultaneous requests
-// tend to cover adjacent rows of the same expert. All items have the
-// same number of MMAs irrespective of the number of valid tokens.
-constexpr int kWays = 8;
-static_assert(kBlackwellSms % kWays == 0);
-template<int SubTiles>
-__device__ __forceinline__ int2 moe_decode_range(int tiles) {
-    static_assert(SubTiles % kWays == 0);
-    const int stripes = tiles * (SubTiles / kWays);
-    const int parts = gridDim.x / kWays;
-    const int part = blockIdx.x / kWays;
-    const int lane = blockIdx.x % kWays;
-    return make_int2(part * stripes / parts * kWays + lane,
-                     (part + 1) * stripes / parts * kWays);
-}
-
-// Persistent Double-Buffered cp.async.bulk Gate+Up+SwiGLU kernel for eight-token tiles
-// Each work item streams 8 Gate rows (9,216 B) + 8 Up rows (9,216 B) = 18,432 B into 1 stage so ONE HMMA.16816
-// computes 8 Gate rows (top half g=0..7) and 8 Up rows (bottom half g+8=8..15) simultaneously across up to 8 tokens!
+// A single 18 KiB weight stage plus 4.5 KiB of split-K partials
+// leaves room for four resident blocks. Each block computes eight
+// gate and eight up rows, pairing them within the same HMMA.
 __global__ __launch_bounds__(256)
 void moe_narrow_bulk_gate_up_swiglu_kernel(const uint8_t* __restrict__ experts_base,
                                            uint64_t expert_stride,
@@ -602,103 +595,80 @@ void moe_narrow_bulk_gate_up_swiglu_kernel(const uint8_t* __restrict__ experts_b
     constexpr int kHalfBytes    = 8 * kRowBytes;                         // 9216 B
     constexpr int kStageBytes   = 2 * kHalfBytes;                        // 18432 B
     constexpr int kSubTiles     = kExpertFfSize / 8;                     // 64 subtiles per expert tile
-    constexpr int kStages       = 2;
 
     // Skew two-row chunks so the eight groups no longer all address
     // the same bank range at the 1152-byte row pitch.
     constexpr int kChunks = 4;
     constexpr int kChunkBytes = kHalfBytes / kChunks;
     constexpr int kPitch = kChunkBytes + 16;
-    __shared__ __align__(128) uint8_t smem_tile[kStages][2 * kChunks * kPitch];
-    __shared__ float partial[2][8][16][9];                            // 9.0 KiB
-    __shared__ __align__(8) uint64_t bar[kStages];
+    __shared__ __align__(128) uint8_t smem_tile[2 * kChunks * kPitch];
+    __shared__ float partial[8][16][9];
+    __shared__ __align__(8) uint64_t bar;
 
-    const int2 range = moe_decode_range<kSubTiles>(*d_num_tiles);
-    const int i0 = range.x, i1 = range.y;
-    if (i0 >= i1) return;
-
-    const int tid  = static_cast<int>(threadIdx.x); // 0..255
-    const int wp   = tid >> 5;                      // 0..7 (each warp owns 4 BlockNvfp4 blocks: kb = wp + 8*j!)
-    const int lane = tid & 31;
-    const int g    = lane >> 2;                     // 0..7
-    const int c    = lane & 3;                      // 0..3
-
-    // Avoid another global metadata read while streaming the same tile.
-    int held_ti = -1;
-    const uint8_t* held_ptr = nullptr;
-    auto request_item = [&](int item, int slot) {
-        const int ti = item >> 6;
-        const int r0 = (item & 63) << 3;
-        const uint8_t* exp_ptr = ti == held_ti ? held_ptr :
-            experts_base + static_cast<uint64_t>(tile_expert[ti]) * expert_stride;
-        const uint8_t* src_g   = exp_ptr + static_cast<size_t>(r0) * kRowBytes;
-        const uint8_t* src_u   = exp_ptr + kExpertMatrixBytes + static_cast<size_t>(r0) * kRowBytes;
-        if (lane == 0) mb_expect_tx(&bar[slot], kStageBytes);
-        __syncwarp();
-        if (lane < 2 * kChunks) {
-            const auto* src = (lane < kChunks ? src_g : src_u) + (lane % kChunks) * kChunkBytes;
-            bulk_load_smem(smem_tile[slot] + lane * kPitch, src, kChunkBytes, &bar[slot]);
-        }
-    };
-
-    if (tid == 0) {
-        #pragma unroll
-        for (int s = 0; s < kStages; ++s) mb_init_1(&bar[s]);
+    const int work = *d_num_tiles * kSubTiles;
+    if (static_cast<int>(blockIdx.x) >= work) return;
+    if (threadIdx.x == 0) {
+        mb_init_1(&bar);
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
-    if (tid < 32) {
-        __syncwarp();
-        for (int s = 0; s < kStages && (i0 + s * kWays) < i1; ++s) request_item(i0 + s * kWays, s);
-    }
-    __syncthreads();
+    // A bounded grid avoids launching blocks for every possible route.
+    uint32_t phase = 0;
+    for (int item = blockIdx.x; item < work; item += gridDim.x, phase ^= 1u) {
+        const int ti = item / kSubTiles;
+        const int r0 = (item % kSubTiles) * 8;
+        const int tid  = static_cast<int>(threadIdx.x); // 0..255
+        const int wp   = tid >> 5;                      // 0..7 (each warp owns 4 BlockNvfp4 blocks: kb = wp + 8*j!)
+        const int lane = tid & 31;
+        const int g    = lane >> 2;                     // 0..7
+        const int c    = lane & 3;                      // 0..3
 
-    uint2 xb[4][4];
-    int epilogue_pair = 0;
-    float epilogue_scale = 0.0f;
-    int t_off = 0, t_cnt = 0;
-    float s_gate = 1.0f, s_up = 1.0f;
-
-    for (int item = i0, step = 0; item < i1; item += kWays, ++step) {
-        const int ti = item >> 6;
-        const int r0 = (item & 63) << 3;
-
-        if (ti != held_ti) {
-            held_ti = ti;
-            t_off   = tile_off[ti];
-            t_cnt   = tile_cnt[ti];
-            held_ptr = experts_base + static_cast<uint64_t>(tile_expert[ti]) * expert_stride;
-            const float4 tail = *reinterpret_cast<const float4*>(held_ptr + 3 * kExpertMatrixBytes);
-            s_gate = tail.x;
-            s_up   = tail.y;
-            if (tid < t_cnt * 8) {
-                epilogue_pair = sorted_pairs[t_off + (tid >> 3)];
-                epilogue_scale = x_row_scale[epilogue_pair >> 3];
+        const uint8_t* exp_ptr = experts_base + static_cast<uint64_t>(tile_expert[ti]) * expert_stride;
+        if (tid < 32) {
+            __syncwarp();
+            const uint8_t* src_g   = exp_ptr + static_cast<size_t>(r0) * kRowBytes;
+            const uint8_t* src_u   = exp_ptr + kExpertMatrixBytes + static_cast<size_t>(r0) * kRowBytes;
+            if (lane == 0) mb_expect_tx(&bar, kStageBytes);
+            __syncwarp();
+            if (lane < 2 * kChunks) {
+                const auto* src = (lane < kChunks ? src_g : src_u) + (lane % kChunks) * kChunkBytes;
+                bulk_load_smem<true>(smem_tile + lane * kPitch, src, kChunkBytes, &bar);
             }
+        }
+        uint2 xb[4][4];
+        const int t_off = tile_off[ti];
+        const int t_cnt = tile_cnt[ti];
+        const float4 tail = *reinterpret_cast<const float4*>(exp_ptr + 3 * kExpertMatrixBytes);
+        int epilogue_pair = 0;
+        float epilogue_scale = 0.0f;
+        if (tid < t_cnt * 8) {
+            epilogue_pair = sorted_pairs[t_off + tid / 8];
+            epilogue_scale = x_row_scale[epilogue_pair >> 3];
+        }
 
-            const int pair_g = (g < t_cnt) ? sorted_pairs[t_off + g] : -1;
-            const uint32_t* xr = (pair_g >= 0)
-                ? (x_split8_f16x2 + static_cast<size_t>(pair_g >> 3) * (kHiddenSize >> 1))
-                : nullptr;
+        const int pair_g = (g < t_cnt) ? sorted_pairs[t_off + g] : -1;
+        const uint32_t* xr = (pair_g >= 0)
+            ? (x_split8_f16x2 + static_cast<size_t>(pair_g >> 3) * (kHiddenSize >> 1))
+            : nullptr;
 
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int kb = wp + 8 * j;
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int kb = wp + 8 * j;
-                #pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    if (xr != nullptr) {
-                        const int kp = kb * 32 + s * 8 + 2 * c;
-                        xb[j][s] = *reinterpret_cast<const uint2*>(xr + kp);
-                    } else {
-                        xb[j][s] = make_uint2(0, 0);
-                    }
+            for (int s = 0; s < 4; ++s) {
+                if (xr != nullptr) {
+                    const int kp = kb * 32 + s * 8 + 2 * c;
+                    xb[j][s] = *reinterpret_cast<const uint2*>(xr + kp);
+                } else {
+                    xb[j][s] = make_uint2(0, 0);
                 }
             }
         }
 
-        const int slot = step & 1;
-        mb_wait_parity(&bar[slot], static_cast<uint32_t>((step >> 1) & 1));
+        // All prior readers of the partial sums have finished here.
+        __syncthreads();
+        mb_wait_parity(&bar, phase);
 
-        const auto* gate_row = smem_tile[slot] + g * kRowBytes + (g / 2) * 16;
+        const auto* gate_row = smem_tile + g * kRowBytes + (g / 2) * 16;
         const auto* w_gate = reinterpret_cast<const BlockNvfp4*>(gate_row);
         const auto* w_up = reinterpret_cast<const BlockNvfp4*>(gate_row + kChunks * kPitch);
 
@@ -721,42 +691,37 @@ void moe_narrow_bulk_gate_up_swiglu_kernel(const uint8_t* __restrict__ experts_b
             }
         }
 
-        // The barrier that publishes the next tile's partials also
-        // protects this buffer from reuse two iterations later.
-        auto& s_part = partial[step & 1];
+        // Keep the eight-way FP32 reduction tree independent of routing.
         const int c0 = 2 * c;
         const int c1 = c0 + 1;
         if (c0 < t_cnt) {
-            s_part[c0][g][wp]     = acc[0];
-            s_part[c0][g + 8][wp] = acc[2];
+            partial[c0][g][wp]     = acc[0];
+            partial[c0][g + 8][wp] = acc[2];
         }
         if (c1 < t_cnt) {
-            s_part[c1][g][wp]     = acc[1];
-            s_part[c1][g + 8][wp] = acc[3];
+            partial[c1][g][wp]     = acc[1];
+            partial[c1][g + 8][wp] = acc[3];
         }
+        // Publish the sums and permit the next weight transfer.
         __syncthreads();
-
-        if (wp == 7 && (item + kStages * kWays) < i1) {
-            request_item(item + kStages * kWays, slot);
-        }
 
         if (tid < t_cnt * 8) {
             const int col = tid >> 3;
             const int rl  = tid & 7;
-            const float* pg = s_part[col][rl];
-            const float* pu = s_part[col][rl + 8];
+            const float* pg = partial[col][rl];
+            const float* pu = partial[col][rl + 8];
             const float g_sum = ((pg[0] + pg[4]) + (pg[2] + pg[6])) + ((pg[1] + pg[5]) + (pg[3] + pg[7]));
             const float u_sum = ((pu[0] + pu[4]) + (pu[2] + pu[6])) + ((pu[1] + pu[5]) + (pu[3] + pu[7]));
             const int pair_idx = epilogue_pair;
             const float sx     = epilogue_scale;
             out_routed_interm[static_cast<size_t>(pair_idx) * kExpertFfSize + r0 + rl] =
-                fast_silu(g_sum * (sx * s_gate)) * (u_sum * (sx * s_up));
+                fast_silu(g_sum * (sx * tail.x)) * (u_sum * (sx * tail.y));
         }
     }
 #endif
 }
 
-// Persistent Triple-Buffered cp.async.bulk Down kernel for eight-token tiles (4,608 B/stage)
+// Each block streams 16 down rows and scatters by original token and expert slot.
 __global__ __launch_bounds__(256)
 void moe_narrow_bulk_down_kernel(const uint8_t* __restrict__ experts_base,
                                  uint64_t expert_stride,
@@ -773,85 +738,65 @@ void moe_narrow_bulk_down_kernel(const uint8_t* __restrict__ experts_base,
     constexpr int kRowBytes     = kBlocksPerRow * sizeof(BlockNvfp4);    // 288 B (16B aligned!)
     constexpr int kStageBytes   = 16 * kRowBytes;                        // 4608 B
     constexpr int kSubTiles     = kHiddenSize / 16;                      // 128 subtiles per expert tile
-    constexpr int kStages       = 3;
 
-    __shared__ __align__(128) uint8_t smem_tile[kStages][kStageBytes];   // 13.5 KiB
-    __shared__ float partial[2][8][16][9];                            // 9.0 KiB
-    __shared__ __align__(8) uint64_t bar[kStages];
+    __shared__ __align__(128) uint8_t smem_tile[kStageBytes];
+    __shared__ float partial[8][16][9];
+    __shared__ __align__(8) uint64_t bar;
 
-    const int2 range = moe_decode_range<kSubTiles>(*d_num_tiles);
-    const int i0 = range.x, i1 = range.y;
-    if (i0 >= i1) return;
-
-    const int tid  = static_cast<int>(threadIdx.x); // 0..255
-    const int wp   = tid >> 5;                      // 0..7 (each warp owns 1 BlockNvfp4 block: kb = wp!)
-    const int lane = tid & 31;
-    const int g    = lane >> 2;
-    const int c    = lane & 3;
-
-    // Avoid another global metadata read while streaming the same tile.
-    int held_ti = -1;
-    const uint8_t* held_ptr = nullptr;
-    auto request_item = [&](int item, int slot) {
-        const int ti = item >> 7;
-        const int r0 = (item & 127) << 4;
-        const uint8_t* exp_ptr = ti == held_ti ? held_ptr :
-            experts_base + static_cast<uint64_t>(tile_expert[ti]) * expert_stride;
-        const uint8_t* src_d   = exp_ptr + 2 * kExpertMatrixBytes + static_cast<size_t>(r0) * kRowBytes;
-        mb_expect_tx(&bar[slot], kStageBytes);
-        bulk_load_smem(smem_tile[slot], src_d, kStageBytes, &bar[slot]);
-    };
-
-    if (tid == 0) {
-        #pragma unroll
-        for (int s = 0; s < kStages; ++s) mb_init_1(&bar[s]);
+    const int work = *d_num_tiles * kSubTiles;
+    if (static_cast<int>(blockIdx.x) >= work) return;
+    if (threadIdx.x == 0) {
+        mb_init_1(&bar);
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-        for (int s = 0; s < kStages && (i0 + s * kWays) < i1; ++s) request_item(i0 + s * kWays, s);
     }
-    __syncthreads();
+    // A bounded grid avoids launching blocks for every possible route.
+    uint32_t phase = 0;
+    for (int item = blockIdx.x; item < work; item += gridDim.x, phase ^= 1u) {
+        const int ti = item / kSubTiles;
+        const int r0 = (item % kSubTiles) * 16;
+        const int tid  = static_cast<int>(threadIdx.x); // 0..255
+        const int wp   = tid >> 5;                      // 0..7 (each warp owns 1 BlockNvfp4 block: kb = wp!)
+        const int lane = tid & 31;
+        const int g    = lane >> 2;
+        const int c    = lane & 3;
 
-    uint2 xb[4];
-    int epilogue_pair = 0;
-    float epilogue_scale = 0.0f;
-    int t_off = 0, t_cnt = 0;
-    float s_down = 1.0f;
+        const uint8_t* exp_ptr = experts_base + static_cast<uint64_t>(tile_expert[ti]) * expert_stride;
+        if (tid == 0) {
+            const uint8_t* src_d   = exp_ptr + 2 * kExpertMatrixBytes + static_cast<size_t>(r0) * kRowBytes;
+            mb_expect_tx(&bar, kStageBytes);
+            bulk_load_smem<true>(smem_tile, src_d, kStageBytes, &bar);
+        }
+        uint2 xb[4];
+        const int t_off = tile_off[ti];
+        const int t_cnt = tile_cnt[ti];
+        const float4 tail = *reinterpret_cast<const float4*>(exp_ptr + 3 * kExpertMatrixBytes);
+        int epilogue_pair = 0;
+        float epilogue_scale = 0.0f;
+        if (tid < t_cnt * 16) {
+            epilogue_pair = sorted_pairs[t_off + tid / 16];
+            epilogue_scale = interm_row_scale[epilogue_pair];
+        }
 
-    for (int item = i0, step = 0; item < i1; item += kWays, ++step) {
-        const int ti = item >> 7;
-        const int r0 = (item & 127) << 4;
+        const int pair_g = (g < t_cnt) ? sorted_pairs[t_off + g] : -1;
+        const uint32_t* xr = (pair_g >= 0)
+            ? (interm_split8_f16x2 + static_cast<size_t>(pair_g) * (kExpertFfSize >> 1) + wp * 32)
+            : nullptr;
 
-        if (ti != held_ti) {
-            held_ti = ti;
-            t_off   = tile_off[ti];
-            t_cnt   = tile_cnt[ti];
-            held_ptr = experts_base + static_cast<uint64_t>(tile_expert[ti]) * expert_stride;
-            const float4 tail = *reinterpret_cast<const float4*>(held_ptr + 3 * kExpertMatrixBytes);
-            s_down = tail.z;
-            if (tid < t_cnt * 16) {
-                epilogue_pair = sorted_pairs[t_off + (tid >> 4)];
-                epilogue_scale = interm_row_scale[epilogue_pair];
-            }
-
-            const int pair_g = (g < t_cnt) ? sorted_pairs[t_off + g] : -1;
-            const uint32_t* xr = (pair_g >= 0)
-                ? (interm_split8_f16x2 + static_cast<size_t>(pair_g) * (kExpertFfSize >> 1) + wp * 32)
-                : nullptr;
-
-            #pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                if (xr != nullptr) {
-                    xb[s] = *reinterpret_cast<const uint2*>(xr + s * 8 + 2 * c);
-                } else {
-                    xb[s] = make_uint2(0, 0);
-                }
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (xr != nullptr) {
+                xb[s] = *reinterpret_cast<const uint2*>(xr + s * 8 + 2 * c);
+            } else {
+                xb[s] = make_uint2(0, 0);
             }
         }
 
-        const int slot = step % kStages;
-        mb_wait_parity(&bar[slot], static_cast<uint32_t>((step / kStages) & 1));
+        // All prior readers of the partial sums have finished here.
+        __syncthreads();
+        mb_wait_parity(&bar, phase);
 
-        const BlockNvfp4& bd0 = reinterpret_cast<const BlockNvfp4*>(smem_tile[slot] + g * kRowBytes)[wp];
-        const BlockNvfp4& bd1 = reinterpret_cast<const BlockNvfp4*>(smem_tile[slot] + (g + 8) * kRowBytes)[wp];
+        const BlockNvfp4& bd0 = reinterpret_cast<const BlockNvfp4*>(smem_tile + g * kRowBytes)[wp];
+        const BlockNvfp4& bd1 = reinterpret_cast<const BlockNvfp4*>(smem_tile + (g + 8) * kRowBytes)[wp];
 
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll
@@ -866,33 +811,28 @@ void moe_narrow_bulk_down_kernel(const uint8_t* __restrict__ experts_base,
             mma_f16_m16n8k16(acc, a0, a1, a2, a3, xb[s].x, xb[s].y);
         }
 
-        // The barrier that publishes the next tile's partials also
-        // protects this buffer from reuse two iterations later.
-        auto& s_part = partial[step & 1];
+        // Keep the eight-way FP32 reduction tree independent of routing.
         const int c0 = 2 * c;
         const int c1 = c0 + 1;
         if (c0 < t_cnt) {
-            s_part[c0][g][wp]     = acc[0];
-            s_part[c0][g + 8][wp] = acc[2];
+            partial[c0][g][wp]     = acc[0];
+            partial[c0][g + 8][wp] = acc[2];
         }
         if (c1 < t_cnt) {
-            s_part[c1][g][wp]     = acc[1];
-            s_part[c1][g + 8][wp] = acc[3];
+            partial[c1][g][wp]     = acc[1];
+            partial[c1][g + 8][wp] = acc[3];
         }
+        // Publish the sums and permit the next weight transfer.
         __syncthreads();
-
-        if (tid == 224 && (item + kStages * kWays) < i1) {
-            request_item(item + kStages * kWays, slot);
-        }
 
         if (tid < t_cnt * 16) {
             const int col = tid >> 4;
             const int rl  = tid & 15;
-            const float* pd = s_part[col][rl];
+            const float* pd = partial[col][rl];
             const float d_sum = ((pd[0] + pd[4]) + (pd[2] + pd[6])) + ((pd[1] + pd[5]) + (pd[3] + pd[7]));
             const int pair_idx = epilogue_pair;
             const float sx     = epilogue_scale;
-            out_routed_down[static_cast<size_t>(pair_idx) * kHiddenSize + r0 + rl] = d_sum * (sx * s_down);
+            out_routed_down[static_cast<size_t>(pair_idx) * kHiddenSize + r0 + rl] = d_sum * (sx * tail.z);
         }
     }
 #endif
@@ -1377,7 +1317,7 @@ void moe_deterministic_combine_kernel(const float* __restrict__ routed_down,
 // ===========================================================================
 void launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const float* d_mixed, float* d_block_out,
                       int M, const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
-                      const uint8_t* active_rows) {
+                      const uint8_t* active_rows, bool scalar_order) {
     using namespace gemm_internal;
     (void)layer_idx;
     if (M <= 0 || !d_mixed || !d_block_out || !workspace) return;
@@ -1390,10 +1330,10 @@ void launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const float* d_
         const float* x_chunk = d_mixed     + static_cast<size_t>(m0) * kHiddenSize;
         float* out_chunk     = d_block_out + static_cast<size_t>(m0) * kHiddenSize;
 
-        // 1-2. Preserve the FP32 reduction path for M <= 4. For M=5..64
-        // the specialised router also evaluates the scalar shared gate.
+        // Scalar order fixes the BF16 reduction to the single-row GEMV
+        // while still processing all rows in one grid.
         const auto* gate_w = static_cast<const uint16_t*>(moe.shexp_gate_inp.data);
-        if (cur_m >= 5 && cur_m <= 64 && moe.router.dtype == TensorDType::BF16 &&
+        if (!scalar_order && (active || cur_m >= 5) && cur_m <= 64 && moe.router.dtype == TensorDType::BF16 &&
             moe.router.rows == kNumExperts && moe.router.cols == kHiddenSize && moe.router.data) {
             const dim3 grid(kNumExperts / 16 + 1, (cur_m + 7) / 8);
             const auto* w = static_cast<const uint16_t*>(moe.router.data);
@@ -1408,7 +1348,11 @@ void launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const float* d_
                 ws.moe_logits, gate_w, x_chunk, ws.moe_topk_ids,
                 ws.moe_topk_w, ws.moe_shexp_scale, cur_m);
         } else {
-            launch_linear(moe.router, x_chunk, ws.moe_logits, cur_m, cache, workspace, stream);
+            if (scalar_order && moe.router.dtype == TensorDType::BF16 && moe.router.data) {
+                launch_bf16_linear(moe.router, x_chunk, ws.moe_logits, cur_m, stream, 1);
+            } else {
+                launch_linear(moe.router, x_chunk, ws.moe_logits, cur_m, cache, workspace, stream);
+            }
             moe_softmax_top8_and_shexp_gate_kernel<true><<<(cur_m + 3) / 4, 128, 0, stream>>>(
                 ws.moe_logits, gate_w, x_chunk, ws.moe_topk_ids,
                 ws.moe_topk_w, ws.moe_shexp_scale, cur_m);
@@ -1429,27 +1373,35 @@ void launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const float* d_
         // 4. Routed Experts (18.12 GiB 100% GPU-resident NVFP4_BLOCKS)
         if (!moe.experts_base) continue;
 
-        if (cur_m == 1) {
-            dim3 gu_grid(kExpertFfSize / 4, kNumExpertsUsed);
-            moe_m1_gate_up_swiglu_kernel<<<gu_grid, 128, 0, stream>>>(
-                moe.experts_base, moe.expert_stride, ws.moe_topk_ids, x_chunk, ws.moe_routed_interm);
+        if (scalar_order || (cur_m == 1 && !active)) {
+            const int32_t* pairs = nullptr;
+            if (cur_m > 1 || active) {
+                moe_build_csr_tiles_kernel<<<1, 256, 0, stream>>>(
+                    ws.moe_topk_ids, ws.moe_offsets, ws.moe_sorted_pairs, ws.moe_tile_expert,
+                    ws.moe_tile_off, ws.moe_tile_cnt, ws.moe_num_tiles, cur_m, 8, active,
+                    nullptr, nullptr, nullptr);
+                pairs = ws.moe_sorted_pairs;
+            }
+            const dim3 gu_grid(8, kNumExpertsUsed * cur_m, kExpertFfSize / 32);
+            moe_scalar_gate_up_swiglu_kernel<<<gu_grid, 128, 0, stream>>>(
+                moe.experts_base, moe.expert_stride, ws.moe_topk_ids, x_chunk,
+                ws.moe_routed_interm, pairs, ws.moe_offsets + kNumExperts);
 
-            moe_m1_down_and_combine_kernel<<<kHiddenSize / 4, 128, 0, stream>>>(
+            const dim3 down_grid(8, cur_m, kHiddenSize / 32);
+            moe_scalar_down_and_combine_kernel<<<down_grid, 128, 0, stream>>>(
                 moe.experts_base, moe.expert_stride, ws.moe_topk_ids, ws.moe_topk_w,
-                ws.moe_shexp_scale, ws.moe_routed_interm, out_chunk);
+                ws.moe_shexp_scale, ws.moe_routed_interm, out_chunk, active);
         } else if (cur_m <= 24 || (active && cur_m <= 64)) {
             // A decode mask identifies a tree or batch of independent slots.
             // Keep these on the same FP16 activation path through M=64. The
             // sparse expert groups make an eight-row tile cheaper here.
-            // Persistent cp.async.bulk 16-row streaming + register-held activations on HMMA.16816 (tile_m = 8!)
             uint32_t* d_xf16 = reinterpret_cast<uint32_t*>(ws.f16_act);
             moe_build_csr_tiles_kernel<<<1 + cur_m, 256, 0, stream>>>(
                 ws.moe_topk_ids, ws.moe_offsets, ws.moe_sorted_pairs, ws.moe_tile_expert,
                 ws.moe_tile_off, ws.moe_tile_cnt, ws.moe_num_tiles, cur_m, 8, active,
                 x_chunk, d_xf16, ws.f16_row_scale);
 
-            // 96 persistent CTAs (2 CTAs/SM across all 48 Blackwell SMs) stream 18.4 KB Gate+Up tiles.
-            moe_narrow_bulk_gate_up_swiglu_kernel<<<2 * kBlackwellSms, 256, 0, stream>>>(
+            moe_narrow_bulk_gate_up_swiglu_kernel<<<4 * kBlackwellSms, 256, 0, stream>>>(
                 moe.experts_base, moe.expert_stride, ws.moe_sorted_pairs,
                 ws.moe_tile_expert, ws.moe_tile_off, ws.moe_tile_cnt, ws.moe_num_tiles,
                 d_xf16, ws.f16_row_scale, ws.moe_routed_interm);
@@ -1458,8 +1410,7 @@ void launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const float* d_
             moe_prep_split8_f16_kernel<<<n_pairs, kExpertFfSize / 8, 0, stream>>>(
                 ws.moe_routed_interm, d_xf16, ws.f16_row_scale, active);
 
-            // 192 persistent CTAs (4 CTAs/SM across all 48 SMs) stream 4.6 KB Down tiles.
-            moe_narrow_bulk_down_kernel<<<4 * kBlackwellSms, 256, 0, stream>>>(
+            moe_narrow_bulk_down_kernel<<<5 * kBlackwellSms, 256, 0, stream>>>(
                 moe.experts_base, moe.expert_stride, ws.moe_sorted_pairs,
                 ws.moe_tile_expert, ws.moe_tile_off, ws.moe_tile_cnt, ws.moe_num_tiles,
                 d_xf16, ws.f16_row_scale, ws.moe_routed_down);

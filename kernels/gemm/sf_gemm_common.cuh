@@ -570,7 +570,10 @@ __device__ __forceinline__ void quantize_block32_subwarp8(const float* __restric
     }
 }
 
-// Cross-TU declaration for Q8_1 quantization launcher (defined in sf_dense_linear.cu)
+// Dense projection and activation quantization launchers (sf_dense_linear.cu)
+void launch_bf16_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
+                        cudaStream_t stream, int reference_rows = 0);
+
 void launch_quantize_q8_1(const float* d_x, SfQ8_1* d_q8, int M, int cols, cudaStream_t stream);
 
 // Cross-TU declarations for cached/direct Q8_0 & Q6_K GEMMs (defined in sf_dense_linear.cu)

@@ -1031,6 +1031,57 @@ int main() {
         CHECK_CUDA(cudaGraphExecDestroy(graph_exec));
         CHECK_CUDA(cudaGraphDestroy(graph));
 
+        // Move a fixed token among active and padded rows. Nontrivial
+        // logits exercise the mixing weights as well as expert selection.
+        {
+            const auto view = gemm_internal::make_workspace_view(d_workspace);
+            struct Probe {
+                float logits[kNumExperts];
+                int32_t ids[kNumExpertsUsed];
+                float weights[kNumExpertsUsed];
+                float hidden[kNumExpertsUsed * kExpertFfSize];
+                float routed[kNumExpertsUsed * kHiddenSize];
+                float output[kHiddenSize];
+            };
+            uint8_t* mask = nullptr;
+            CHECK_CUDA(cudaMalloc(&mask, M_max));
+            auto probe = [&](int rows, int row, bool scalar, bool masked = true) {
+                CHECK_CUDA(cudaMemcpyAsync(dx + row * kHiddenSize, hx.data(), kHiddenSize * sizeof(float),
+                                           cudaMemcpyHostToDevice, stream));
+                CHECK_CUDA(cudaMemsetAsync(mask, 1, rows, stream));
+                if (row > 1) CHECK_CUDA(cudaMemsetAsync(mask, 0, row / 2, stream));
+                launch_moe_layer(moe, 0, dx, dy, rows, base_cache, d_workspace, stream,
+                                 masked ? mask : nullptr, scalar);
+                Probe p{};
+                auto read = [&](auto& dst, const auto* src) {
+                    CHECK_CUDA(cudaMemcpyAsync(dst, src, sizeof(dst), cudaMemcpyDeviceToHost, stream));
+                };
+                read(p.logits, view.moe_logits + row * kNumExperts);
+                read(p.ids, view.moe_topk_ids + row * kNumExpertsUsed);
+                read(p.weights, view.moe_topk_w + row * kNumExpertsUsed);
+                // Scalar order fuses the down projection and the final sum.
+                if (scalar || !masked) {
+                    read(p.hidden, view.moe_routed_interm + row * kNumExpertsUsed * kExpertFfSize);
+                } else {
+                    read(p.routed, view.moe_routed_down + row * kNumExpertsUsed * kHiddenSize);
+                }
+                read(p.output, dy + row * kHiddenSize);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                return p;
+            };
+            for (bool scalar : {false, true}) {
+                const Probe reference = scalar ? probe(1, 0, false, false) : probe(8, 0, false);
+                bool equal = true;
+                for (int rows : {1, 2, 4, 5, 8, 12, 16, 24, 32, 48, 64}) {
+                    const Probe p = probe(rows, rows - 1, scalar);
+                    equal &= std::memcmp(&reference, &p, sizeof(p)) == 0;
+                }
+                check_cond(scalar ? "MoE scalar order matches unmasked M=1 bitwise across widths"
+                                  : "MoE masked router, routes and output match M=8 bitwise across widths", equal);
+            }
+            CHECK_CUDA(cudaFree(mask));
+        }
+
         // Tied logits force all rows through the same eight experts.
         // Exercise partial-sum buffer reuse and a one-row final wide tile.
         CHECK_CUDA(cudaMemsetAsync(d_router, 0, h_router_bf16.size() * 2, stream));

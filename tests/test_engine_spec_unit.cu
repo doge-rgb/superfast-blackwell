@@ -124,6 +124,62 @@ void test_tree_planner() {
     sp.temperature = 0.0f;
     sf::AdaptiveBucketCosts costs{};
 
+    // The six likely alternatives cover only 60% of the vocabulary mass.
+    // A verifier must still reject a target outside this shortlist.
+    {
+        sf::DFlash2Lattice uncertain{};
+        uncertain.num_positions = 1;
+        uncertain.top_k = 6;
+        for (int k = 0; k < 6; ++k) {
+            uncertain.cand_id[0][k] = 201 + k;
+            uncertain.cand_lp[0][k] = std::log(0.1f);
+        }
+        const auto wide = sf::TreePlanner::build_hybrid_tree(
+            101, 42, 8, 10, sp, &uncertain, nullptr, costs, true);
+        assert(wide.num_nodes == 7 && wide.bucket_m == 8);
+        assert(std::abs(wide.expected_tokens - 1.60) < 1e-5);
+        int32_t picks[8]{};
+        for (int k = 0; k < 7; ++k) {
+            picks[0] = 201 + k;
+            const auto result = sf::TreePlanner::verify_tree_picks(wide, picks);
+            assert(result.num_accepted_tokens == (k == 6 ? 1 : 2));
+            assert(result.emitted_tokens[0] == picks[0]);
+        }
+    }
+
+    // Two interleaved branches and a leaf at the root. The children
+    // moved by DFS must retain their positions, masks and source labels.
+    {
+        sf::SpecTreePlan tree{};
+        constexpr int parent[] = {-1, 0, 0, 1, 0, 2, 3, 2};
+        tree.num_nodes = tree.bucket_m = 8;
+        tree.max_depth = 3;
+        for (int m = 0; m < 8; ++m) {
+            tree.active_row[m] = 1;
+            tree.tokens[m] = 501 + m;
+            tree.parent_row[m] = parent[m];
+            tree.depth[m] = m ? tree.depth[parent[m]] + 1 : 0;
+            tree.positions[m] = 100 + tree.depth[m];
+            tree.source[m] = m % 2 ? sf::TokenSource::Suffix : sf::TokenSource::DFlash;
+            tree.reach_prob[m] = 1.0f / (m + 1);
+            tree.tree_anc_mask[m] = (m ? tree.tree_anc_mask[parent[m]] : 0) | (1ULL << m);
+        }
+        const auto before = tree;
+        sf::TreePlanner::order_for_replay(tree);
+        assert(tree.tokens[1] == 505);
+        unsigned seen = 1;
+        for (int m = 1; m < tree.num_nodes; ++m) {
+            const int i = tree.tokens[m] - 501, p = tree.parent_row[m];
+            assert(0 < i && i < 8 && 0 <= p && p < m);
+            assert(tree.tokens[p] == before.tokens[parent[i]]);
+            assert(tree.positions[m] == before.positions[i] && tree.depth[m] == before.depth[i]);
+            assert(tree.source[m] == before.source[i] && tree.reach_prob[m] == before.reach_prob[i]);
+            assert(tree.tree_anc_mask[m] == (tree.tree_anc_mask[p] | (1ULL << m)));
+            seen |= 1u << i;
+        }
+        assert(seen == 255);
+    }
+
     // GPU scores include the unary term. Adding it a second time would
     // promote candidate 0. A diffuse posterior must still fill budget 8
     // with seven conditioned positions, including a sub-0.002 tail.

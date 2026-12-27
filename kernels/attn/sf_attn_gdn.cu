@@ -3,7 +3,7 @@
 // 30-Layer Gated DeltaNet (GDN) Sequence Mixing Kernels (Blackwell sm_121a):
 //   1. `launch_gdn_recurrent`:
 //      - Single-token (M=1), Multi-Branch Speculative Tree Verify (M=8..64)
-//        with exact factorized tree recurrence (ZERO state corruption, O(1) rollback!),
+//        with ordered FP32 state replay on branches,
 //        and Multi-Slot Continuous Batching (C=1..64), 100% CUDA-Graph safe!
 //   2. `launch_gdn_prefill`:
 //      - Chunk-16 2xBF16 Tensor Core (`mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`)
@@ -250,9 +250,8 @@ __global__ void __launch_bounds__(128) gdn_tree_conv_l2_kernel(
     }
 }
 
-// A short verify tree can share all its key products and decay factors across
-// column stripes. The diagonal contains the row update. Off-diagonal entries
-// are needed only on the row's path back to the committed state.
+// Each live row needs only its own self dot, in M=1 order.
+// Fork replay uses rounded FP32 updates, never products of ancestor decays.
 struct GdnVerifyRow {
     int slot;
     unsigned ancestors;
@@ -261,11 +260,11 @@ struct GdnVerifyRow {
 template<int Rows>
 struct GdnVerifyTerms {
     GdnVerifyRow rows[Rows];
-    float4 coeff[kGdnVHeads][Rows][Rows];
+    float4 coeff[kGdnVHeads][Rows];
 };
 
 template<int Rows>
-__global__ void __launch_bounds__(128) gdn_verify_terms_kernel(
+__global__ void __launch_bounds__(32) gdn_verify_terms_kernel(
     AttnPoolDeviceView pv, VerifyTreeMeta meta,
     const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ gate, const float* __restrict__ beta,
@@ -273,50 +272,24 @@ __global__ void __launch_bounds__(128) gdn_verify_terms_kernel(
 ) {
     const int vh = blockIdx.x;
     const int m = blockIdx.y;
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x;
     int slot, pos, parent, past;
     uint64_t path;
     const bool active = resolve_tree_row(meta, pv, m, slot, pos, path, parent, past);
-    const unsigned self = 1u << m;
-    const unsigned ancestors = active ? static_cast<unsigned>(path) & (self - 1) : 0u;
-    if (vh == 0 && threadIdx.x == 0) terms->rows[m] = {active ? slot : -1, ancestors};
+    if (vh == 0 && !lane) {
+        terms->rows[m].slot = active ? slot : -1;
+        terms->rows[m].ancestors = active ? static_cast<unsigned>(path) & ((1u << m) - 1) : 0u;
+    }
     if (!active) return;
 
-    // Sum the log gates in path order. Keep the decay separate from the
-    // two dots so that decay * delta rounds before the two fused adds.
-    const float g = (lane <= m) ? gate[lane * kGdnVHeads + vh] : 0.0f;
-    float prefix = 0.0f, total = 0.0f;
-    for (unsigned a = ancestors; a; a &= a - 1) {
-        const int u = __ffs(a) - 1;
-        prefix += __shfl_sync(0xffffffffu, g, u);
-        if (lane == u) total = prefix;
-    }
-    const float dec = expf(prefix - total);
-    const float eg = expf(__shfl_sync(0xffffffffu, g, m));
-    const float ep = expf(prefix);
-    const float b = beta[m * kGdnVHeads + vh];
-
-    const int qh = vh % kGdnKHeads;
-    const int offset = qh * kGdnStateSize + lane;
-    constexpr int stride = kGdnKHeads * kGdnStateSize;
-    const unsigned assigned = (ancestors | self) & (0x11111111u << warp);
-    for (unsigned a = assigned; a; a &= a - 1) {
-        const int u = __ffs(a) - 1;
-        float kk = 0.0f, kq = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int i = offset + j * 32;
-            const float ku = k[u * stride + i];
-            kk = fmaf(ku, k[m * stride + i], kk);
-            kq = fmaf(ku, q[m * stride + i], kq);
-        }
-        kk = warp_sum_f32(kk);
-        kq = warp_sum_f32(kq);
-        const float du = __shfl_sync(0xffffffffu, dec, u);
-        if (!lane) terms->coeff[vh][m][u] = u == m ? make_float4(ep, eg, b, kq)
-                                                    : make_float4(kk, kq, du, 0.0f);
-    }
+    const int off = (m * kGdnKHeads + vh % kGdnKHeads) * kGdnStateSize + lane;
+    float kq = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        kq = fmaf(k[off + j * 32], q[off + j * 32], kq);
+    kq = warp_sum_f32(kq);
+    const int idx = m * kGdnVHeads + vh;
+    if (!lane) terms->coeff[vh][m] = make_float4(0, expf(gate[idx]), beta[idx], kq);
 }
 
 // Each warp owns eight adjacent columns. Its four groups of eight lanes
@@ -341,10 +314,9 @@ __global__ void __launch_bounds__(128) gdn_verify_stripe_kernel(
     const float* __restrict__ v, const GdnVerifyTerms<Rows>* __restrict__ terms,
     float* __restrict__ out
 ) {
-    constexpr int Tile = Rows < 16 ? Rows : 16;
-    __shared__ float4 keys[Tile][32], queries[Tile][32];
-    __shared__ float4 coeff[Tile][Rows];
-    __shared__ float values[Tile][32];
+    __shared__ float4 keys[Rows][32], queries[Rows][32];
+    __shared__ float4 coeff[Rows];
+    __shared__ float values[Rows][32];
     __shared__ float delta[Rows][32];
 
     const int vh = blockIdx.x >> 2;
@@ -362,6 +334,19 @@ __global__ void __launch_bounds__(128) gdn_verify_stripe_kernel(
     const auto row = lane < M ? terms->rows[lane] : GdnVerifyRow{-1, 0};
     unsigned remaining = __ballot_sync(0xffffffffu, row.slot >= 0);
     const unsigned peers = __match_any_sync(0xffffffffu, row.slot);
+    const unsigned internal = __reduce_or_sync(0xffffffffu, row.ancestors);
+    #pragma unroll
+    for (int m = warp; m < Rows; m += 4) {
+        if (remaining & (1u << m)) {
+            const int i = (m * kGdnKHeads + qh) * kGdnStateSize + lane * 4;
+            gdn_copy_vector(&keys[m][lane], k + i);
+            gdn_copy_vector(&queries[m][lane], q + i);
+            values[m][lane] = v[(m * kGdnVHeads + vh) * kGdnStateSize + col0 + lane];
+        }
+    }
+    if (tid < M && (remaining & (1u << tid))) gdn_copy_vector(&coeff[tid], &terms->coeff[vh][tid]);
+    asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
     while (remaining) {
         const int lead = __ffs(remaining) - 1;
         const int slot = __shfl_sync(0xffffffffu, row.slot, lead);
@@ -370,84 +355,63 @@ __global__ void __launch_bounds__(128) gdn_verify_stripe_kernel(
         float* state = states + (((static_cast<size_t>(slot) * kNumGdnLayers + layer)
             * kGdnVHeads + vh) * kGdnStateSize + r0) * kGdnStateSize + col;
 
-        // Keep the committed FP32 matrix resident across siblings and tile
-        // boundaries. The compact delta table represents every branch.
-        float s[32];
+        float s[32], base[32];
         #pragma unroll
-        for (int j = 0; j < 32; ++j) s[j] = state[j * kGdnStateSize];
-
-        for (int base = 0; base < M; base += Tile) {
-            unsigned pending = (group >> base) & ((1u << Tile) - 1);
-            if (!pending) continue;
-            #pragma unroll
-            for (int t = warp; t < Tile; t += 4) {
-                const int m = base + t;
-                if (m < M) {
-                    const int i = (m * kGdnKHeads + qh) * kGdnStateSize + lane * 4;
-                    gdn_copy_vector(&keys[t][lane], k + i);
-                    gdn_copy_vector(&queries[t][lane], q + i);
-                    values[t][lane] = v[(m * kGdnVHeads + vh) * kGdnStateSize + col0 + lane];
-                }
-            }
-            #pragma unroll
-            for (int i = tid; i < Tile * Rows; i += 128) {
-                const int t = i / Rows;
-                const int u = i % Rows;
-                // The terms kernel only writes visible entries.
-                const int step = base + t;
-                const unsigned path = __shfl_sync(0xffffffffu, row.ancestors, step);
-                if ((group & (1u << step)) && (u == step || ((path >> u) & 1u))) {
-                    gdn_copy_vector(&coeff[t][u], &terms->coeff[vh][step][u]);
-                }
-            }
-            asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
-            __syncthreads();
-
-            for (; pending; pending &= pending - 1) {
-                const int t = __ffs(pending) - 1;
-                const int m = base + t;
-                const float4 diag = coeff[t][m];
-                float kv = 0.0f, o = 0.0f;
+        for (int j = 0; j < 32; ++j) s[j] = base[j] = state[j * kGdnStateSize];
+        unsigned current = 0;
+        for (unsigned pending = group; pending; pending &= pending - 1) {
+            const int m = __ffs(pending) - 1;
+            const unsigned path = __shfl_sync(0xffffffffu, row.ancestors, m) & group;
+            // Linear runs reuse their parent's register image directly.
+            // On a fork replay the path from the original checkpoint.
+            if (path != current) {
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const float4 km = keys[t][r0 / 4 + i];
-                    const float4 qm = queries[t][r0 / 4 + i];
-                    kv = fmaf(s[i * 4],     km.x, kv);
-                    o  = fmaf(s[i * 4],     qm.x, o);
-                    kv = fmaf(s[i * 4 + 1], km.y, kv);
-                    o  = fmaf(s[i * 4 + 1], qm.y, o);
-                    kv = fmaf(s[i * 4 + 2], km.z, kv);
-                    o  = fmaf(s[i * 4 + 2], qm.z, o);
-                    kv = fmaf(s[i * 4 + 3], km.w, kv);
-                    o  = fmaf(s[i * 4 + 3], qm.w, o);
-                }
-                kv = diag.x * gdn_stripe_sum(kv, lane & 7);
-                o  = diag.x * gdn_stripe_sum(o, lane & 7);
-                unsigned ancestors = __shfl_sync(0xffffffffu, row.ancestors, m) & group;
-                for (; ancestors; ancestors &= ancestors - 1) {
-                    const int u = __ffs(ancestors) - 1;
-                    const float4 a = coeff[t][u];
-                    const float du = a.z * delta[u][c];
-                    kv = fmaf(a.x, du, kv);
-                    o  = fmaf(a.y, du, o);
-                }
-                const float d = (values[t][c] - diag.y * kv) * diag.z;
-                if (r0 == 0) {
-                    delta[m][c] = d;
-                    const float scale = rsqrtf(static_cast<float>(kGdnStateSize));
-                    out[(m * kGdnVHeads + vh) * kGdnStateSize + col] =
-                        fmaf(diag.w, d, diag.y * o) * scale;
-                }
-                __syncwarp();
-                if (commit_root && m == lead) {
-                    const float* km = reinterpret_cast<const float*>(&keys[t][r0 / 4]);
+                for (int j = 0; j < 32; ++j) s[j] = base[j];
+                for (unsigned a = path; a; a &= a - 1) {
+                    const int u = __ffs(a) - 1;
+                    const float* ku = reinterpret_cast<const float*>(&keys[u][r0 / 4]);
+                    const float du = delta[u][c];
+                    const float gu = coeff[u].y;
                     #pragma unroll
-                    for (int j = 0; j < 32; ++j) {
-                        state[j * kGdnStateSize] = fmaf(diag.y, s[j], km[j] * d);
-                    }
+                    for (int j = 0; j < 32; ++j) s[j] = fmaf(gu, s[j], ku[j] * du);
+                }
+                current = path;
+            }
+            const float4 diag = coeff[m];
+            float kv = 0.0f, o = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float4 km = keys[m][r0 / 4 + i];
+                const float4 qm = queries[m][r0 / 4 + i];
+                kv = fmaf(s[i * 4],     km.x, kv);
+                o  = fmaf(s[i * 4],     qm.x, o);
+                kv = fmaf(s[i * 4 + 1], km.y, kv);
+                o  = fmaf(s[i * 4 + 1], qm.y, o);
+                kv = fmaf(s[i * 4 + 2], km.z, kv);
+                o  = fmaf(s[i * 4 + 2], qm.z, o);
+                kv = fmaf(s[i * 4 + 3], km.w, kv);
+                o  = fmaf(s[i * 4 + 3], qm.w, o);
+            }
+            kv = gdn_stripe_sum(kv, lane & 7);
+            o  = gdn_stripe_sum(o, lane & 7);
+            const float d = (values[m][c] - diag.y * kv) * diag.z;
+            if (r0 == 0) {
+                delta[m][c] = d;
+                const float scale = rsqrtf(static_cast<float>(kGdnStateSize));
+                out[(m * kGdnVHeads + vh) * kGdnStateSize + col] =
+                    fmaf(diag.w, d, diag.y * o) * scale;
+            }
+            __syncwarp();
+            if ((internal & (1u << m)) || (commit_root && m == lead)) {
+                const float* km = reinterpret_cast<const float*>(&keys[m][r0 / 4]);
+                #pragma unroll
+                for (int j = 0; j < 32; ++j) s[j] = fmaf(diag.y, s[j], km[j] * d);
+                current = path | (1u << m);
+                if (commit_root && m == lead) {
+                    #pragma unroll
+                    for (int j = 0; j < 32; ++j) state[j * kGdnStateSize] = s[j];
                 }
             }
-            __syncthreads();
         }
     }
 }
@@ -481,7 +445,7 @@ void gdn_verify_short(const AttnPoolDeviceView& pv, int layer, const VerifyTreeM
                       const float* z, const float* norm, float* out, cudaStream_t stream) {
     auto* terms = static_cast<GdnVerifyTerms<Rows>*>(pv.d_scratch_gdn_chunk);
     const dim3 grid(kGdnVHeads, meta.M);
-    gdn_verify_terms_kernel<<<grid, 128, 0, stream>>>(pv, meta, q, k, gate, beta, terms);
+    gdn_verify_terms_kernel<<<grid, 32, 0, stream>>>(pv, meta, q, k, gate, beta, terms);
     gdn_verify_stripe_kernel<<<4 * kGdnVHeads, 128, 0, stream>>>(
         pv.d_gdn_state, layer, meta.M, meta.commit_gdn_root, q, k, v, terms, out);
     gdn_verify_norm_kernel<<<grid, 128, 0, stream>>>(terms, z, norm, out);
@@ -494,7 +458,7 @@ void gdn_verify_short(const AttnPoolDeviceView& pv, int layer, const VerifyTreeM
 //     - All 128 columns of `vh` reside in the same CTA -> zero SM90 cluster restriction, single-kernel fused RMSNorm+Gate!
 //     - Supports:
 //       * M=1 single-token decode (in-place state update)
-//       * M=2..64 arbitrary multi-branch speculative tree verify (`meta.speculative == true`: exact factorized tree
+//       * M=2..64 arbitrary multi-branch speculative tree verify (`meta.speculative == true`: ordered tree
 //         recurrence in `sm_delta[64][128]`. Only an irrevocable root may advance the committed state.)
 //       * C=1..64 multi-slot continuous batching (`meta.d_slots != nullptr`: `blockIdx.y = lead_row` processes all
 //         rows sharing `slot == slot(lead_row)` in one pass over `S(slot)`!)
@@ -513,7 +477,7 @@ __global__ void __launch_bounds__(512, 1) gdn_tree_recurrence_norm_kernel(
     VerifyTreeMeta meta
 ) {
     const int vh       = blockIdx.x;  // 0..31
-    const int lead_idx = blockIdx.y;  // 0 (when d_slots == nullptr) or 0..M-1 (when d_slots != nullptr)
+    int lead_idx = blockIdx.y;  // 0 (when d_slots == nullptr) or 0..M-1 (when d_slots != nullptr)
     const int qh       = vh % kGdnKHeads; // CRITICAL: modulo-16 head pairing!
     const int col      = threadIdx.x; // 0..127
     const int rg       = threadIdx.y; // 0..3
@@ -521,14 +485,12 @@ __global__ void __launch_bounds__(512, 1) gdn_tree_recurrence_norm_kernel(
     const int M        = min(meta.M, kMaxTreeNodes);
 
     __shared__ int      sm_slot[kMaxTreeNodes];
-    __shared__ int      sm_par[kMaxTreeNodes];
     __shared__ uint64_t sm_mask[kMaxTreeNodes];
     __shared__ uint8_t  sm_act[kMaxTreeNodes];
-    __shared__ float    sm_gt[kMaxTreeNodes];
     __shared__ float    sm_red[4][128];       // 2 KiB
     __shared__ float    sm_ro[4][128];        // 2 KiB
     __shared__ float    sm_wsum[4];
-    __shared__ float    sm_dots[2][kMaxTreeNodes]; // kk & kq dot products with ancestors
+    __shared__ float    sm_kq;
     __shared__ float    sm_delta[Roots ? 1 : kMaxTreeNodes][128]; // 32 KiB: delta_u[col] for tree ancestors!
 
     int target_slot = meta.slot;
@@ -546,7 +508,6 @@ __global__ void __launch_bounds__(512, 1) gdn_tree_recurrence_norm_kernel(
             const bool act = resolve_tree_row(meta, pv, tid, slot_m, pos_m, tmask, parent_m, past_len_m);
             sm_act[tid]  = act ? 1 : 0;
             sm_slot[tid] = act ? slot_m : -1;
-            sm_par[tid]  = act ? parent_m : -1;
             sm_mask[tid] = act ? tmask : 0ULL;
         }
         __syncthreads();
@@ -571,6 +532,7 @@ __global__ void __launch_bounds__(512, 1) gdn_tree_recurrence_norm_kernel(
                 if (sm_act[m]) {
                     if (!any_active) {
                         target_slot = sm_slot[m];
+                        lead_idx = m;
                         any_active = true;
                     }
                 } else if (rg == 0) {
@@ -596,9 +558,9 @@ __global__ void __launch_bounds__(512, 1) gdn_tree_recurrence_norm_kernel(
     const float inv_sqrt_s = rsqrtf(static_cast<float>(kGdnStateSize)); // 1 / sqrt(128)
 
     // Check if the rows for `target_slot` form a branching tree or speculative pass vs simple sequential chain
-    const bool use_tree_factorized = Roots || meta.speculative || (meta.d_parent_idx != nullptr) || (meta.d_tree_mask != nullptr);
+    const bool use_tree = Roots || meta.speculative || (meta.d_parent_idx != nullptr) || (meta.d_tree_mask != nullptr);
 
-    if (!use_tree_factorized) {
+    if (!use_tree) {
         // Sequential in-place update across active rows of `target_slot`
         for (int m = 0; m < M; ++m) {
             if (!sm_act[m] || sm_slot[m] != target_slot) continue;
@@ -654,7 +616,14 @@ __global__ void __launch_bounds__(512, 1) gdn_tree_recurrence_norm_kernel(
             S_base[(rg * 32 + r) * kGdnStateSize + col] = s_reg[r];
         }
     } else {
-        // Retain the same ordered dot products for both specializations.
+        // Use the same FP32 operations for an independent root, a tree with
+        // no scratch space, and large batches. Keep the seed until commit.
+        float parent_state[32];
+        uint64_t current = 0;
+        if constexpr (!Roots) {
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) parent_state[r] = s_reg[r];
+        }
         // Independent roots need a single delta and no ancestry metadata.
         for (int m = Roots ? lead_idx : 0; m < (Roots ? lead_idx + 1 : M); ++m) {
             if (!Roots && (!sm_act[m] || sm_slot[m] != target_slot)) continue;
@@ -665,72 +634,57 @@ __global__ void __launch_bounds__(512, 1) gdn_tree_recurrence_norm_kernel(
             const float g_log = d_gate[static_cast<size_t>(m) * kGdnVHeads + vh];
             const float b_val = d_beta[static_cast<size_t>(m) * kGdnVHeads + vh];
 
-            // 1. Base projections against S_0: kv_base = S_0^T km, o_base = S_0^T qm
+            if constexpr (!Roots) {
+                const uint64_t path = sm_mask[m] & ((1ULL << m) - 1);
+                if (current & ~path) {
+                    #pragma unroll
+                    for (int r = 0; r < 32; ++r) parent_state[r] = s_reg[r];
+                    current = 0;
+                }
+                // Apply the path in forward order using each previously
+                // rounded delta. Leaves never require their own checkpoint.
+                for (uint64_t a = path & ~current; a; a &= a - 1) {
+                    const int u = __ffsll(a) - 1;
+                    const float* ku = d_kn + (u * kGdnKHeads + qh) * kGdnStateSize;
+                    const float gu = expf(d_gate[u * kGdnVHeads + vh]);
+                    const float du = sm_delta[u][col];
+                    #pragma unroll
+                    for (int r = 0; r < 32; ++r) {
+                        parent_state[r] = fmaf(gu, parent_state[r], ku[rg * 32 + r] * du);
+                    }
+                }
+                current = path;
+            }
             float kv_part = 0.0f, o_part = 0.0f;
             #pragma unroll
             for (int r = 0; r < 32; ++r) {
-                const float sr = s_reg[r];
+                const float sr = Roots ? s_reg[r] : parent_state[r];
                 kv_part = fmaf(sr, km[rg * 32 + r], kv_part);
                 o_part  = fmaf(sr, qm[rg * 32 + r], o_part);
             }
             sm_red[rg][col] = kv_part;
             sm_ro[rg][col]  = o_part;
 
-            // 2. In parallel across warps (16 warps in 512 threads!), compute 128-dim dot products
-            //    `kk = dot(kn_u, km)` and `kq = dot(kn_u, qm)` for all ancestors `u <= m`!
-            const uint64_t tmask = Roots ? (1ULL << m) : sm_mask[m];
-            const int warp_id = tid >> 5;  // 0..15
-            const int lane_id = tid & 31;  // 0..31
-            for (int u = (Roots ? m : 0) + warp_id; u <= m; u += 16) {
-                if (((tmask >> u) & 1ULL) != 0ULL) {
-                    const float* ku = d_kn + (static_cast<size_t>(u) * kGdnKHeads + qh) * kGdnStateSize;
-                    float kk = 0.0f, kq = 0.0f;
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        const int idx = c * 32 + lane_id;
-                        const float kuv = ku[idx];
-                        kk = fmaf(kuv, km[idx], kk);
-                        kq = fmaf(kuv, qm[idx], kq);
-                    }
-                    if (!Roots) kk = warp_sum_f32(kk);
-                    kq = warp_sum_f32(kq);
-                    if (lane_id == 0) {
-                        if (!Roots) sm_dots[0][u] = kk;
-                        sm_dots[1][u] = kq;
-                    }
+            if (tid < 32) {
+                float kq = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const int idx = c * 32 + tid;
+                    kq = fmaf(km[idx], qm[idx], kq);
                 }
+                kq = warp_sum_f32(kq);
+                if (!tid) sm_kq = kq;
             }
             __syncthreads();
 
             float oc = 0.0f;
             if (rg == 0) {
-                const int p     = Roots ? -1 : sm_par[m];
-                const float gp  = (p >= 0 && p < M) ? sm_gt[p] : 0.0f;
-                const float gt  = gp + g_log;
-                if (!Roots && col == 0) sm_gt[m] = gt;
-
-                const float exp_g  = expf(g_log);
-                const float exp_gp = (p >= 0 && p < M) ? expf(gp) : 1.0f;
-                const float kv_base = sm_red[0][col] + sm_red[1][col] + sm_red[2][col] + sm_red[3][col];
-                const float o_base  = sm_ro[0][col]  + sm_ro[1][col]  + sm_ro[2][col]  + sm_ro[3][col];
-
-                float kv_col = exp_gp * kv_base;
-                float o_col  = exp_gp * o_base;
-
-                // Accumulate strictly over strict ancestors u of m in topological order!
-                uint64_t strict_anc = (!Roots && m > 0) ? (tmask & ((1ULL << m) - 1ULL)) : 0ULL;
-                while (strict_anc != 0ULL) {
-                    const int u = __ffsll(strict_anc) - 1;
-                    strict_anc &= (strict_anc - 1ULL);
-                    const float dec = expf(gp - sm_gt[u]);
-                    const float du  = dec * sm_delta[u][col];
-                    kv_col = fmaf(sm_dots[0][u], du, kv_col);
-                    o_col  = fmaf(sm_dots[1][u], du, o_col);
-                }
-
-                const float delta = (vm[col] - exp_g * kv_col) * b_val;
+                const float exp_g = expf(g_log);
+                const float kv = sm_red[0][col] + sm_red[1][col] + sm_red[2][col] + sm_red[3][col];
+                const float o = sm_ro[0][col] + sm_ro[1][col] + sm_ro[2][col] + sm_ro[3][col];
+                const float delta = (vm[col] - exp_g * kv) * b_val;
                 sm_delta[Roots ? 0 : m][col] = delta;
-                o_col = fmaf(sm_dots[1][m], delta, exp_g * o_col);
+                const float o_col = fmaf(sm_kq, delta, exp_g * o);
                 oc = o_col * inv_sqrt_s;
 
                 float sq = warp_sum_f32(oc * oc);
@@ -776,23 +730,12 @@ __global__ void __launch_bounds__(512, 1) gdn_tree_recurrence_norm_kernel(
                 }
             }
             if (last_m >= 0) {
-                const float gt_last = sm_gt[last_m];
-                const float tot_dec = expf(gt_last);
+                const float g = expf(d_gate[last_m * kGdnVHeads + vh]);
+                const float* k = d_kn + (last_m * kGdnKHeads + qh) * kGdnStateSize;
+                const float delta = sm_delta[last_m][col];
                 #pragma unroll
-                for (int r = 0; r < 32; ++r) s_reg[r] *= tot_dec;
-
-                uint64_t path_mask = sm_mask[last_m];
-                while (path_mask != 0ULL) {
-                    const int u = __ffsll(path_mask) - 1;
-                    path_mask &= (path_mask - 1ULL);
-                    const float sfx = expf(gt_last - sm_gt[u]);
-                    const float du  = sfx * sm_delta[u][col];
-                    const float* ku = d_kn + (static_cast<size_t>(u) * kGdnKHeads + qh) * kGdnStateSize;
-                    #pragma unroll
-                    for (int r = 0; r < 32; ++r) {
-                        s_reg[r] = fmaf(ku[rg * 32 + r], du, s_reg[r]);
-                    }
-                }
+                for (int r = 0; r < 32; ++r)
+                    s_reg[r] = fmaf(g, parent_state[r], k[rg * 32 + r] * delta);
                 #pragma unroll
                 for (int r = 0; r < 32; ++r) {
                     S_base[(rg * 32 + r) * kGdnStateSize + col] = s_reg[r];
@@ -1627,7 +1570,7 @@ void launch_gdn_recurrent(
         pv, gdn_layer_idx, w.ssm_conv1d, d_qkv, d_qn, d_kn, d_v, meta);
 
     // 3. Short speculative trees share per-row coefficients across stripes.
-    if (meta.speculative && !meta.independent_roots && meta.M >= 8 && meta.M <= 32 &&
+    if (meta.speculative && !meta.independent_roots && meta.M >= 2 && meta.M <= 32 &&
         pv.d_scratch_gdn_chunk && pv.gdn_chunk_bytes >= sizeof(GdnVerifyTerms<32>)) {
         const auto run = meta.M <= 8 ? gdn_verify_short<8> :
                          meta.M <= 16 ? gdn_verify_short<16> : gdn_verify_short<32>;

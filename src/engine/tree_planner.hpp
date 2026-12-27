@@ -433,6 +433,9 @@ public:
         const bool stochastic = std::isfinite(sampling.temperature) && sampling.temperature > 0.0f;
         const float inv_temp  = stochastic ? (1.0f / std::max(sampling.temperature, 1e-4f)) : 1.0f;
 
+        // The selector normalizes over only 16 tokens. Preserve the head's
+        // estimate of how much probability lies outside that shortlist.
+        float shortlist_mass[DFlash2Lattice::kMaxPositions]{};
         auto expand_dflash2_children = [&](int parent_node, float parent_reach, int p, int k_prev, bool on_chain) noexcept {
             if (!df2 || p < 0 || p >= df2->num_positions) return;
             const int K = std::min(df2->top_k, DFlash2Lattice::kMaxTopK);
@@ -508,45 +511,42 @@ public:
                 }
             }
 
-            // Push at most 2 children per node (primary winner + at most 1 high-value uncertain fork)
-            // and calibrate conditional hit rate for 256-expert sparse-MoE bandwidth ROI!
-            int best_k = -1;
-            float best_p = -1.0f;
-            for (int k = 0; k < K; ++k) {
-                if (df2->cand_id[p][k] >= 0 && probs[k] > best_p) {
-                    best_p = probs[k];
-                    best_k = k;
+            // Give uncertain rows several alternatives. The shared frontier
+            // allocates the same total node budget across all parents.
+            int choices[DFlash2Lattice::kMaxTopK]{gumbel_winner, gumbel_runner};
+            int count = 2;
+            float mass = 1.0f;
+            if (!stochastic) {
+                if (shortlist_mass[p] == 0.0f) {
+                    float total = 0.0f;
+                    for (int k = 0; k < K; ++k) {
+                        if (df2->cand_id[p][k] >= 0 && std::isfinite(df2->cand_lp[p][k])) {
+                            total += std::exp(df2->cand_lp[p][k]);
+                        }
+                    }
+                    shortlist_mass[p] = std::clamp(total, 1.0e-5f, 1.0f);
                 }
+                mass = shortlist_mass[p];
+                for (int k = 0; k < K; ++k) choices[k] = k;
+                count = std::min(K, 6);
+                std::partial_sort(choices, choices + count, choices + K, [&](int a, int b) {
+                    return probs[a] != probs[b] ? probs[a] > probs[b] : a < b;
+                });
             }
-
-            // Pair corrections can reorder the lattice. Rank before enforcing the two-child cap.
-            int next_k = -1;
-            for (int k = 0; k < K; ++k) {
-                if (k != best_k && (next_k < 0 || probs[k] > probs[next_k])) next_k = k;
-            }
-            for (int pass = 0; pass < 2; ++pass) {
-                const int k = stochastic ? (pass == 0 ? gumbel_winner : gumbel_runner)
-                                         : (pass == 0 ? best_k : next_k);
+            for (int pass = 0; pass < count; ++pass) {
+                const int k = choices[pass];
                 if (k < 0) continue;
                 const int32_t cid = df2->cand_id[p][k];
                 if (cid < 0 || probs[k] <= 0.0f) continue;
-                const bool is_primary = stochastic ? (k == gumbel_winner) : (k == best_k);
-                // Sparse-MoE Fork Discipline:
-                // Off-spine sibling forks activate disjoint routed experts across all 40 layers.
-                // Only fork a 2nd sibling branch at early depths (`p <= 4`, where rescuing a miss
-                // recovers a multi-token subtree!) when the primary pick is genuinely uncertain!
+                const bool is_primary = pass == 0;
                 if (!is_primary) {
-                    if (p > 4) continue;
-                    if (!stochastic && (best_p >= 0.84f || probs[k] < 0.11f)) continue;
-                    if (stochastic && (k != gumbel_runner || probs[k] < 0.16f)) continue;
+                    if (stochastic && (p > 4 || probs[k] < 0.16f)) continue;
+                    if (!stochastic && (p >= kDfBlockSize - 1 || probs[choices[0]] >= 0.84f || probs[k] < 0.03f)) break;
                 }
-                // Keep primary chain at full confidence (for deep chains + Suffix tip-grafting),
-                // while mildly calibrating side-branches (sparse-MoE fork cost is accounted in Renewal-Rate)!
-                float q = is_primary ? probs[k] : (0.86f * probs[k]);
+                float q = mass * probs[k];
                 if (stochastic) {
-                    if (k == gumbel_winner)      q = std::min(0.94f, 0.52f + 0.44f * probs[k]);
-                    else if (k == gumbel_runner) q = std::min(0.45f, 0.20f + 0.34f * probs[k]);
-                    else                         q = 0.22f * probs[k];
+                    q = is_primary ? std::min(0.94f, 0.52f + 0.44f * probs[k])
+                                   : std::min(0.45f, 0.20f + 0.34f * probs[k]);
                 }
                 FrontierCand fc{};
                 fc.parent_node = parent_node;
@@ -781,7 +781,44 @@ public:
             plan.source[m]        = TokenSource::Target;
             plan.reach_prob[m]    = 0.0f;
         }
+        order_for_replay(plan);
         return plan;
+    }
+
+    // A leaf can reuse its parent's register state without updating it.
+    // Visit those siblings before descending into a child that writes state.
+    // Finish each subtree before restoring the checkpoint for the next fork.
+    static void order_for_replay(SpecTreePlan& plan) noexcept {
+        const int n = plan.num_nodes;
+        if (plan.max_depth <= 1 || n == plan.max_depth + 1) return;
+
+        bool internal[kMaxSpecTreeNodes]{};
+        for (int i = 1; i < n; ++i) internal[plan.parent_row[i]] = true;
+        const SpecTreePlan old = plan;
+        int stack[kMaxSpecTreeNodes]{};
+        int index[kMaxSpecTreeNodes]{};
+        int sp = 1;
+        int next = 0;
+        while (sp) {
+            const int i = stack[--sp];
+            const int m = index[i] = next++;
+            if (i != 0) {
+                const int par = index[old.parent_row[i]];
+                plan.parent_row[m] = par;
+                plan.tree_anc_mask[m] = plan.tree_anc_mask[par] | (1ULL << m);
+                plan.tokens[m] = old.tokens[i];
+                plan.positions[m] = old.positions[i];
+                plan.depth[m] = old.depth[i];
+                plan.source[m] = old.source[i];
+                plan.reach_prob[m] = old.reach_prob[i];
+            }
+            if (!internal[i]) continue;
+            for (int pass = 1; pass >= 0; --pass) {
+                for (int child = n - 1; child > i; --child) {
+                    if (old.parent_row[child] == i && internal[child] == pass) stack[sp++] = child;
+                }
+            }
+        }
     }
 
     // Exact Lossless Multi-Branch Tree Acceptance Walk!

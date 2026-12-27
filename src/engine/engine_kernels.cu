@@ -330,11 +330,12 @@ void emit_target_decode_forward(
     bool full_logits,
     bool record_df2_taps,
     cudaStream_t stream,
-    bool independent_roots
+    bool independent_roots,
+    bool scalar_order
 ) {
-    // Use the narrow injection reduction for every decode graph. Letting
-    // the slot count select the wide prefill dot changes a stream's logits.
-    const int hc_reference_rows = std::min(M, 32);
+    // The reference width selects arithmetic only. Storage and launches
+    // always use the actual row count, including for unpadded M=1.
+    const int hc_reference_rows = scalar_order ? 1 : 8;
     kernels::VerifyTreeMeta tree_meta{};
     tree_meta.M            = M;
     tree_meta.slot         = 0;
@@ -376,7 +377,7 @@ void emit_target_decode_forward(
                 buf.d_ple_hist,
                 buf.d_ple_norm_out,
                 M, gemm_ws, stream,
-                buf.d_meta->active_row);
+                buf.d_meta->active_row, scalar_order);
         }
 
         // Check if this layer's `hc_attn` read output `mixed [M, 2048]` is one of DFlash2's 5 taps ({20,24,28,32,36})
@@ -439,7 +440,7 @@ void emit_target_decode_forward(
 
         kernels::launch_moe_layer(
             lw.moe, l, buf.d_mixed, buf.d_block_out,
-            M, gemm_cache, gemm_ws, stream, tree_meta.d_active_row);
+            M, gemm_cache, gemm_ws, stream, tree_meta.d_active_row, scalar_order);
         pending_ffn_write = true;
     }
 

@@ -1373,16 +1373,18 @@ void bf16_small_rows_fused_m_kernel(const uint16_t* __restrict__ w_bf16,
     }
 }
 
-static void launch_bf16_linear(const LinearWeight& W, const float* d_x, float* d_y, int M, cudaStream_t stream) {
+void launch_bf16_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
+                        cudaStream_t stream, int reference_rows) {
+    const int shape = reference_rows > 0 ? reference_rows : M;
     if (M <= 0 || W.rows <= 0 || W.cols <= 0) return;
-    if (W.rows <= 8 && (W.cols % 4) == 0 && M >= 4) {
+    if (W.rows <= 8 && (W.cols % 4) == 0 && shape >= 4) {
         bf16_small_rows_fused_m_kernel<<<M, 256, 0, stream>>>(
             static_cast<const uint16_t*>(W.data), d_x, d_y, W.rows, W.cols, M);
         return;
     }
-    if (M >= 5 && W.rows >= 64 && (W.rows % 16) == 0 && (W.cols % 16) == 0) {
+    if (shape >= 5 && W.rows >= 64 && (W.rows % 16) == 0 && (W.cols % 16) == 0) {
         const int num_rt = W.rows >> 4;
-        if ((W.cols % 256) == 0 && (M <= 32 || (M <= 256 && W.rows <= 512))) {
+        if ((W.cols % 256) == 0 && (shape <= 32 || (shape <= 256 && W.rows <= 512))) {
             dim3 grid(num_rt, (M + 7) / 8);
             bf16_mma_hilo_kernel<1><<<grid, 32, 0, stream>>>(
                 static_cast<const uint16_t*>(W.data), d_x, d_y, W.rows, W.cols, M);

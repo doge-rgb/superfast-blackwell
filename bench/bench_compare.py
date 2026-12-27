@@ -1251,6 +1251,26 @@ def run_cli_benchmark(cli_cmd: str, timeout_s: float = 900.0) -> dict[str, Any]:
 # Comparison Table Formatter vs Basalt v0.10.0 Baseline
 # ---------------------------------------------------------------------------
 
+def step_budget(candidate: dict[str, Any], baseline: dict[str, Any]) -> dict[str, float] | None:
+    """Compute the per-step time available for twice the measured baseline E2E rate."""
+    if not (candidate.get("ok") and baseline.get("ok")):
+        return None
+    steps = (candidate.get("server_timings") or {}).get("decode_steps")
+    n, ref_n = candidate.get("completion_tokens"), baseline.get("completion_tokens")
+    wall, ref_wall = candidate.get("total_wall_s"), baseline.get("total_wall_s")
+    decode = candidate.get("decode_ms")
+    if not all(isinstance(x, (int, float)) and 0 < x < float("inf")
+               for x in (steps, n, ref_n, wall, ref_wall, decode)) or n <= 1:
+        return None
+    # Use the two raw durations, including HTTP stream teardown. An early
+    # stop may produce different completion lengths on the two servers.
+    target_ms = 1000 * ref_wall * n / (2 * ref_n)
+    fixed_ms = max(0.0, 1000 * wall - decode)
+    return {"tokens_per_step": (n - 1) / steps, "ms_per_step": decode / steps,
+            "target_ms": target_ms, "fixed_ms": fixed_ms,
+            "target_ms_per_step": max(0.0, target_ms - fixed_ms) / steps}
+
+
 def build_live_head_to_head_markdown(base_rep: dict[str, Any], cand_rep: dict[str, Any]) -> str:
     lines: list[str] = []
     b_lbl = base_rep.get("label", "basalt-v0.10.0")
@@ -1297,6 +1317,19 @@ def build_live_head_to_head_markdown(base_rep: dict[str, Any], cand_rep: dict[st
             compare("Geometric mean", cs, bs, "geomean_")
             if "aggregate_e2e_tok_s" in cs and "aggregate_e2e_tok_s" in bs:
                 compare("Aggregate", cs, bs, "aggregate_")
+        budgets = [(r["category"], step_budget(r, by_name.get(r["category"], {}))) for r in cand]
+        if any(b for _, b in budgets):
+            lines.extend(["", "### Time available at 2× baseline E2E / 两倍端到端速度的耗时预算", "",
+                          "The projection holds candidate output length, step count and time outside decode "
+                          "(TTFT and HTTP overhead) fixed. Tokens per step exclude the first token. "
+                          "A dash means the fixed time alone consumes the whole budget.", "",
+                          "| Workload | Tokens/step | Measured ms/step | Fixed ms | Target total ms | Target ms/step |",
+                          "|---|---:|---:|---:|---:|---:|"])
+            for name, b in budgets:
+                if b:
+                    limit = metric(b["target_ms_per_step"]) if b["target_ms_per_step"] else "—"
+                    lines.append(f"| `{name}` | {b['tokens_per_step']:.2f} | {b['ms_per_step']:.2f} | "
+                                 f"{b['fixed_ms']:.2f} | {b['target_ms']:.2f} | {limit} |")
     if bl or cl:
         lines.append("")
         lines.append("## (a) Managed startup and peak memory estimate")
@@ -1602,6 +1635,12 @@ def run_ephemeral_self_test() -> int:
         assert means["geomean_e2e_tok_s"] == 10 and means["aggregate_e2e_tok_s"] == 8
         assert not single_stream_summary(sample + [dict(ok=False)])
         assert "aggregate_e2e_tok_s" not in single_stream_summary([dict(sample[0], total_wall_s=None)])
+        cand = dict(sample[0], completion_tokens=11, decode_ms=900, server_timings={"decode_steps": 5})
+        assert step_budget(cand, sample[0]) == dict(tokens_per_step=2, ms_per_step=180,
+                                                   target_ms=275, fixed_ms=100, target_ms_per_step=35)
+        assert step_budget(dict(cand, decode_ms=700), sample[0])["target_ms_per_step"] == 0
+        assert step_budget(cand, dict(sample[0], ok=False)) is None
+        assert step_budget(sample[0], sample[1]) is None
 
         conc = run_concurrent_decode_suite(url, "qwen4-35b-a3b", [1, 4, 8], max_tokens_per_stream=16)
         assert len(conc) == 3 and all(r["failed_streams"] == 0 for r in conc), f"Concurrent failed: {conc}"

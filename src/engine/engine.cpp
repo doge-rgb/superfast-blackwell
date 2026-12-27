@@ -476,7 +476,7 @@ struct Engine::Impl {
         }
         emit_target_decode_forward(
             weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
-            M, full_logits, weights_.dflash2.loaded, stream_, roots);
+            M, full_logits, weights_.dflash2.loaded, stream_, roots, cfg_.scalar_order);
         const cudaError_t ce = cudaStreamEndCapture(stream_, &graph);
         if (ce != cudaSuccess || graph == nullptr) {
             if (graph) cudaGraphDestroy(graph);
@@ -543,8 +543,8 @@ struct Engine::Impl {
         // 1. Run eager dry-run passes first so any kernel-level `cudaFuncSetAttribute`
         //    (e.g. dynamic shared memory opt-in) happens outside stream capture!
         prepare_dummy_decode_meta(24);
-        emit_target_decode_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, 1,  false, weights_.dflash2.loaded, stream_);
-        emit_target_decode_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, 16, true,  weights_.dflash2.loaded, stream_);
+        emit_target_decode_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, 1,  false, weights_.dflash2.loaded, stream_, false, cfg_.scalar_order);
+        emit_target_decode_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, 16, true,  weights_.dflash2.loaded, stream_, false, cfg_.scalar_order);
         if (weights_.dflash2.loaded) {
             gpu_buf_.h_df2_stage_pin[0] = kTokImStart;
             gpu_buf_.h_df2_stage_pin[1] = 0;
@@ -580,7 +580,7 @@ struct Engine::Impl {
         }
         emit_target_decode_forward(
             weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
-            M_bucket, full_logits, weights_.dflash2.loaded, stream_, roots);
+            M_bucket, full_logits, weights_.dflash2.loaded, stream_, roots, cfg_.scalar_order);
     }
 
     // On ATS the GPU would otherwise block on Linux faults for hundreds of
@@ -1043,7 +1043,10 @@ struct Engine::Impl {
                     }
                 }
             }
-            const int32_t df2_win_start = std::max<int32_t>(0, N_p - kDfWindow);
+            // A later request can replace the saved prompt tail with a
+            // shorter one. Keep a full ring at the earliest checkpoint.
+            const int32_t first_end = mid_cut > 0 ? mid_cut : N_p;
+            const int32_t df2_win_start = std::max<int32_t>(0, first_end - kDfWindow);
 
             std::vector<int32_t> chunk_prev2;
             int32_t cur_pos = L_0;
@@ -1512,10 +1515,8 @@ struct Engine::Impl {
             else              per_slot_budget = 1;
         }
 
-        const bool use_neural_df2 =
-            weights_.dflash2.loaded &&
-            (eff_drafter == DrafterMode::Hybrid || eff_drafter == DrafterMode::DFlash2 || eff_drafter == DrafterMode::Mtp) &&
-            (C == 1) && (per_slot_budget > 1);
+        const bool save_checkpoints = cfg_.enable_prefix_cache && prefix_cache_.enabled();
+        bool needs_df2_history[kMaxTreeNodes]{};
         const bool use_suffix =
             (eff_drafter == DrafterMode::Hybrid || eff_drafter == DrafterMode::Suffix) &&
             (per_slot_budget > 1);
@@ -1541,11 +1542,14 @@ struct Engine::Impl {
             }
 
             DrafterMode slot_mode = eff_drafter;
-            int slot_b = per_slot_budget;
+            // A slot can resume neural drafting when the rest of its batch
+            // retires. Determine that eligibility before the batch row cap.
+            int slot_b = std::max(1, eff_budget);
             if (!scoring) (void)parse_req_spec_tag(st.req.session_id, slot_mode, slot_b);
-            slot_b = std::min({slot_b, per_slot_budget, rem_gen});
-            const bool slot_df2 = use_neural_df2 &&
+            needs_df2_history[i] = slot_b > 1 &&
                 (slot_mode == DrafterMode::Hybrid || slot_mode == DrafterMode::DFlash2 || slot_mode == DrafterMode::Mtp);
+            slot_b = std::min({slot_b, per_slot_budget, rem_gen});
+            const bool slot_df2 = C == 1 && weights_.dflash2.loaded && needs_df2_history[i];
             bool slot_sfx = use_suffix &&
                 (slot_mode == DrafterMode::Hybrid || slot_mode == DrafterMode::Suffix);
 
@@ -1781,9 +1785,6 @@ struct Engine::Impl {
             total_decode_accepted_toks_.fetch_add(
                 static_cast<uint64_t>(n_keep), std::memory_order_relaxed);
 
-            const bool skip_df2_commit =
-                (st.req.session_id.rfind("__spec:none", 0) == 0 ||
-                 st.req.session_id.rfind("__spec:sfx", 0) == 0);
             const int pre_len = st.committed_len;
 
             if (n_keep > 0) {
@@ -1807,8 +1808,10 @@ struct Engine::Impl {
             cinfo[i].n_keep     = n_keep;
             cinfo[i].pre_len    = pre_len;
             cinfo[i].slot_alive = slot_alive;
-            cinfo[i].commit_df2 = (n_keep > 0) && weights_.dflash2.loaded && !skip_df2_commit &&
-                                  ((slot_alive && use_neural_df2) || cfg_.enable_prefix_cache);
+            // Checkpoints are shared by token prefix, even across requests
+            // that select different drafters.
+            cinfo[i].commit_df2 = n_keep > 0 && weights_.dflash2.loaded &&
+                                  (save_checkpoints || (slot_alive && needs_df2_history[i]));
         }
 
         if (total_keep > 0) {

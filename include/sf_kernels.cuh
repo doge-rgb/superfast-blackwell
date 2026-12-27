@@ -62,7 +62,7 @@ void launch_ple_layer1(const PleLayerWeights& ple, const int32_t* d_token_ids, c
                        const int32_t* d_parent_idx, const int32_t* d_seq_slots,
                        float* d_R_inout, const float* d_ple_hist, float* d_ple_norm_out,
                        int M, void* workspace, cudaStream_t stream,
-                       const uint8_t* d_active_row = nullptr);
+                       const uint8_t* d_active_row = nullptr, bool scalar_order = false);
 
 // Commit accepted path's normalized PLE vectors `d_ple_norm_out[accepted_indices[0..n_acc-1]]` into `d_ple_hist[slot]`
 // (`d_n_accepted` is a device int32 pointer so commit is 100% CUDA-Graph / zero-sync compatible; if `n_accepted_host >= 0`, uses host count)
@@ -92,7 +92,7 @@ void launch_linear_triple(const LinearWeight& W0, float* d_y0,
 //    100% GPU-resident, zero host sync, 100% CUDA-Graph capturable for M=1, M=8..64 tree verify, and large-M prefill!
 void launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const float* d_mixed, float* d_block_out,
                       int M, const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
-                      const uint8_t* active_rows = nullptr);
+                      const uint8_t* active_rows = nullptr, bool scalar_order = false);
 
 // 6. Plain RMSNorm (`y[m, i] = x[m, i] * rsqrt(mean(x[m]^2) + eps) * w[i]`; supports F32 or BF16 `w`)
 void launch_rms_norm_f32w(const float* d_x, const float* d_w_f32, float* d_y, int M, int cols, float eps, cudaStream_t stream);

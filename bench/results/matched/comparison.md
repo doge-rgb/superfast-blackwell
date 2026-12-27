@@ -1,7 +1,7 @@
 # Live HTTP comparison of `superfast-blackwell` and `basalt-v0.10.0`
 
-- **Candidate** `superfast-blackwell` (`2026-12-27T04:21:07Z`)
-- **Baseline** `basalt-v0.10.0` (`2026-12-27T04:18:04Z`)
+- **Candidate** `superfast-blackwell` (`2026-12-27T05:08:46Z`)
+- **Baseline** `basalt-v0.10.0` (`2026-12-27T05:05:34Z`)
 - `superfast-blackwell` used `--max-running 32` and reported 32 active slots.
 - `basalt-v0.10.0` used `--max-running 32` and reported 32 active slots.
 - Concurrency counts simultaneous clients. Server admission limits may differ.
@@ -15,46 +15,58 @@ E2E divides generated tokens by HTTP wall time from request start through stream
 
 | Workload | superfast-blackwell E2E | basalt-v0.10.0 E2E | E2E ratio | superfast-blackwell decode | basalt-v0.10.0 decode | Decode ratio | superfast-blackwell TTFT | basalt-v0.10.0 TTFT |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `short_chat` | **81.47** | 84.34 | 0.97× | 83.27 | 91.44 | 0.91× | 78.03 | 246.45 |
-| `long_code` | **106.45** | 111.95 | 0.95× | 107.84 | 115.71 | 0.93× | 99.99 | 231.00 |
-| `structured_json_sql` | **98.18** | 107.49 | 0.91× | 99.72 | 111.57 | 0.89× | 108.37 | 226.05 |
-| `reasoning` | **172.81** | 185.77 | 0.93× | 176.34 | 195.16 | 0.90× | 93.17 | 203.50 |
-| `long_ctx_12k_decode` | **39.51** | 52.50 | 0.75× | 65.44 | 81.11 | 0.81× | 5147.35 | 3451.15 |
-| Geometric mean | **89.72** | 99.80 | 0.90× | 100.66 | 113.32 | 0.89× | N/A | N/A |
-| Aggregate | **85.89** | 99.00 | 0.87× | N/A | N/A | N/A | N/A | N/A |
+| `short_chat` | **81.14** | 81.99 | 0.99× | 83.19 | 88.83 | 0.94× | 87.63 | 251.21 |
+| `long_code` | **103.32** | 108.88 | 0.95× | 104.76 | 112.45 | 0.93× | 109.63 | 230.30 |
+| `structured_json_sql` | **105.68** | 103.79 | 1.02× | 107.56 | 107.77 | 1.00× | 113.04 | 236.65 |
+| `reasoning` | **162.31** | 178.51 | 0.91× | 165.52 | 188.23 | 0.88× | 96.45 | 226.72 |
+| `long_ctx_12k_decode` | **40.53** | 50.24 | 0.81× | 72.13 | 78.44 | 0.92× | 5546.70 | 3674.45 |
+| Geometric mean | **89.76** | 96.36 | 0.93× | 102.28 | 109.71 | 0.93× | N/A | N/A |
+| Aggregate | **86.56** | 95.47 | 0.91× | N/A | N/A | N/A | N/A | N/A |
+
+### Time available at 2× baseline E2E / 两倍端到端速度的耗时预算
+
+The projection holds candidate output length, step count and time outside decode (TTFT and HTTP overhead) fixed. Tokens per step exclude the first token. A dash means the fixed time alone consumes the whole budget.
+
+| Workload | Tokens/step | Measured ms/step | Fixed ms | Target total ms | Target ms/step |
+|---|---:|---:|---:|---:|---:|
+| `short_chat` | 2.77 | 33.32 | 90.07 | 1561.16 | 15.99 |
+| `long_code` | 3.60 | 34.37 | 111.93 | 3526.84 | 16.03 |
+| `structured_json_sql` | 3.94 | 36.67 | 115.00 | 3083.24 | 18.32 |
+| `reasoning` | 5.99 | 36.20 | 97.63 | 2151.09 | 16.04 |
+| `long_ctx_12k_decode` | 2.37 | 32.80 | 5548.98 | 5095.58 | — |
 
 ## (a) Managed startup and peak memory estimate
 | Metric | `superfast-blackwell` | `basalt-v0.10.0` | Ratio / Delta |
 |---|---:|---:|---:|
-| Ready Load Time (s) | **8.49 s** | 22.86 s | **2.69x** |
-| Peak Memory (GiB) | **38.10 GiB** (RSS 38.10 / GPU 30.74) | 63.35 GiB (RSS 61.69 / GPU 27.27) | **-25.25 GiB** |
+| Ready Load Time (s) | **8.57 s** | 22.89 s | **2.67x** |
+| Peak Memory (GiB) | **37.99 GiB** (RSS 37.99 / GPU 30.74) | 63.07 GiB (RSS 61.64 / GPU 27.25) | **-25.08 GiB** |
 
 ## (b) Prefill Throughput & TTFT (512 .. 32K, Cold & Prefix-Cached)
 | Target | Mode | `superfast-blackwell` TTFT (ms) | `basalt-v0.10.0` TTFT (ms) | `superfast-blackwell` tok/s | `basalt-v0.10.0` tok/s | Speedup |
 |---:|---|---:|---:|---:|---:|---:|
-| 512 | `cold` | 311.62 | 425.08 | **1774.6** | 1300.9 | **1.36x** |
-| 512 | `prefix_cached` | 51.53 | 396.57 | **10480.2** | 1361.7 | **7.70x** |
-| 4096 | `cold` | 1458.93 | 1044.28 | **2808.9** | 3924.2 | **0.72x** |
-| 4096 | `prefix_cached` | 52.93 | 1184.72 | **77160.5** | 3447.2 | **22.38x** |
-| 16384 | `cold` | 6493.69 | 4536.35 | **2501.5** | 3580.9 | **0.70x** |
-| 16384 | `prefix_cached` | 52.63 | 4510.73 | **308472.6** | 3599.0 | **85.71x** |
-| 32768 | `cold` | 13917.77 | 9228.16 | **2329.7** | 3513.6 | **0.66x** |
-| 32768 | `prefix_cached` | 60.17 | 9238.86 | **538718.9** | 3508.4 | **153.55x** |
+| 512 | `cold` | 317.88 | 446.16 | **1739.7** | 1239.5 | **1.40x** |
+| 512 | `prefix_cached` | 51.34 | 428.21 | **10518.9** | 1261.1 | **8.34x** |
+| 4096 | `cold` | 1517.34 | 1210.98 | **2700.8** | 3384.0 | **0.80x** |
+| 4096 | `prefix_cached` | 55.54 | 1280.29 | **73533.2** | 3189.9 | **23.05x** |
+| 16384 | `cold` | 6749.85 | 4779.73 | **2406.6** | 3398.5 | **0.71x** |
+| 16384 | `prefix_cached` | 56.39 | 4736.45 | **287893.0** | 3427.5 | **84.00x** |
+| 32768 | `cold` | 15027.99 | 9761.26 | **2157.6** | 3321.7 | **0.65x** |
+| 32768 | `prefix_cached` | 61.02 | 9865.49 | **531237.0** | 3285.6 | **161.69x** |
 
 ## (d) Concurrent Multi-Stream Aggregate Throughput (`C = 1..32`)
 | `C` | `superfast-blackwell` E2E (tok/s) | `superfast-blackwell` Pure Decode (tok/s) | `basalt-v0.10.0` E2E (tok/s) | `basalt-v0.10.0` Pure Decode (tok/s) | E2E Speedup |
 |---:|---:|---:|---:|---:|---:|
-| **1** | **112.84** | 116.66 | 118.08 | 130.89 | **0.96x** |
-| **4** | **134.74** | 136.71 | 172.90 | 187.34 | **0.78x** |
-| **8** | **197.58** | 199.33 | 201.91 | 217.68 | **0.98x** |
-| **16** | **264.53** | 265.31 | 232.02 | 250.42 | **1.14x** |
-| **32** | **368.78** | 369.00 | 260.34 | 261.64 | **1.42x** |
+| **1** | **123.22** | 127.73 | 113.41 | 125.78 | **1.09x** |
+| **4** | **133.56** | 134.62 | 165.18 | 178.12 | **0.81x** |
+| **8** | **188.08** | 188.82 | 181.53 | 184.89 | **1.04x** |
+| **16** | **251.67** | 252.29 | 214.29 | 216.45 | **1.17x** |
+| **32** | **357.73** | 360.17 | 240.17 | 241.23 | **1.49x** |
 
 ## (e) Deterministic Accuracy (`temperature=0`): `superfast-blackwell` **5/5** vs `basalt-v0.10.0` **5/5**
 | Check | `superfast-blackwell` | `basalt-v0.10.0` | `superfast-blackwell` Detail |
 |---|---|---|---|
 | `arithmetic_sanity_17_plus_25` | **PASS** | PASS | found 42 in '42' |
-| `arithmetic_multistep` | **PASS** | PASS | expected 9676, got '*\n\n1848 ÷ 14 = **132**\n\n**Step 3: Combine**\n\n10,063 + 132 − 519 = 10,195 − 519 = **9,676**\n\n**9676**' |
+| `arithmetic_multistep` | **PASS** | PASS | expected 9676, got '14**\n\n1848 ÷ 14 = **132**\n\n**Step 3: Combine**\n\n10063 + 132 − 519 = 10195 − 519 = **9676**\n\n**9676**' |
 | `coding_python_algorithm` | **PASS** | PASS | All 6 test vectors exact |
-| `logic_seating_deduction` | **PASS** | PASS | expected ANSWER: Bob, got ' to Alice(3). ✗\n\nRe-examining CA in 3-4: Dave=1, Bob=2, Carol=3, Alice=4. Seat 2 = Bob.\n\nANSWER: Bob' |
+| `logic_seating_deduction` | **PASS** | PASS | expected ANSWER: Bob, got 'seat 4) — satisfies (3). ✅\n\nFinal arrangement: **Dave(1), Bob(2), Carol(3), Alice(4)**.\n\nANSWER: Bob' |
 | `needle_in_haystack_16k` | **PASS** | PASS | expected BLACKWELL-SPARK-73941-OMEGA, got 'BLACKWELL-SPARK-73941-OMEGA' |

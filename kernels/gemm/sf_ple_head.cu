@@ -1300,7 +1300,7 @@ void launch_ple_layer1(const PleLayerWeights& ple, const int32_t* d_token_ids, c
                        const int32_t* d_parent_idx, const int32_t* d_seq_slots,
                        float* d_R_inout, const float* d_ple_hist, float* d_ple_norm_out,
                        int M, void* workspace, cudaStream_t stream,
-                       const uint8_t* d_active_row) {
+                       const uint8_t* d_active_row, bool scalar_order) {
     using namespace gemm_internal;
     if (M <= 0 || !ple.table_iq4nl || !d_token_ids || !d_R_inout || !workspace) return;
 
@@ -1315,8 +1315,15 @@ void launch_ple_layer1(const PleLayerWeights& ple, const int32_t* d_token_ids, c
             d_parent_idx, d_seq_slots, d_active_row, ws.ple_emb, m0, cur_m);
 
         // 2. BF16 Key [cur_m, 8192] (in ws.hc_xn) and Value [cur_m, 2048] (in ws.ple_val) projections
-        launch_linear(ple.ple_key,   ws.ple_emb, ws.hc_xn,   cur_m, nullptr, workspace, stream);
-        launch_linear(ple.ple_value, ws.ple_emb, ws.ple_val, cur_m, nullptr, workspace, stream);
+        // Keep the key/value reduction order fixed across decode graph sizes.
+        if (d_active_row && ple.ple_key.data && ple.ple_value.data &&
+            ple.ple_key.dtype == TensorDType::BF16 && ple.ple_value.dtype == TensorDType::BF16) {
+            launch_bf16_linear(ple.ple_key, ws.ple_emb, ws.hc_xn, cur_m, stream, scalar_order ? 1 : 8);
+            launch_bf16_linear(ple.ple_value, ws.ple_emb, ws.ple_val, cur_m, stream, scalar_order ? 1 : 8);
+        } else {
+            launch_linear(ple.ple_key, ws.ple_emb, ws.hc_xn, cur_m, nullptr, workspace, stream);
+            launch_linear(ple.ple_value, ws.ple_emb, ws.ple_val, cur_m, nullptr, workspace, stream);
+        }
 
         // 3. Per-stream Key/Query RMSNorm + Signed-Sqrt Gate + Broadcast + Conv RMSNorm
         float* chunk_norm_dst = d_ple_norm_out

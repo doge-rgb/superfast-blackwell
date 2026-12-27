@@ -213,6 +213,94 @@ __global__ void hc_silu_div4_kernel(float* __restrict__ lo_inout, int M) {
     *reinterpret_cast<float4*>(row + tid * 4) = v;
 }
 
+// FP32 HC8 projections preserve each of the two 4-element dots before
+// applying their common scale. The workspace contains full 32-byte sectors.
+struct HcEight {
+    float4 a, b;
+    __device__ __forceinline__ static HcEight values(const float* p) {
+        HcEight x;
+        asm("ld.global.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+            : "=f"(x.a.x), "=f"(x.a.y), "=f"(x.a.z), "=f"(x.a.w),
+              "=f"(x.b.x), "=f"(x.b.y), "=f"(x.b.z), "=f"(x.b.w)
+            : "l"(p));
+        return x;
+    }
+    __device__ __forceinline__ static HcEight codes(const int8_t* p) {
+        const uint2 q = *reinterpret_cast<const uint2*>(p);
+        auto expand = [](uint32_t v) {
+            return make_float4(float(int8_t(v)), float(int8_t(v >> 8)),
+                               float(int8_t(v >> 16)), float(int8_t(v >> 24)));
+        };
+        return {expand(q.x), expand(q.y)};
+    }
+    __device__ __forceinline__ float dot(HcEight x) const {
+        return (a.x*x.a.x + a.y*x.a.y + a.z*x.a.z + a.w*x.a.w)
+             + (b.x*x.b.x + b.y*x.b.y + b.z*x.b.z + b.w*x.b.w);
+    }
+};
+
+template<int Tokens>
+__global__ void hc_down_f32_kernel(
+        const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales, int srow,
+        const float* __restrict__ xn, float* __restrict__ lo, int M) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int m0 = blockIdx.y * Tokens;
+    float sum[Tokens] = {};
+    #pragma unroll 4
+    for (int k = lane * 8; k < kHcDim; k += 256) {
+        const auto w = HcEight::codes(codes + row * kHcDim + k);
+        const float scale = fp16_bits_to_f32(scales[row * srow + k / 32]);
+        #pragma unroll
+        for (int i = 0; i < Tokens; ++i) {
+            const int m = min(m0 + i, M - 1);
+            sum[i] += scale * w.dot(HcEight::values(xn + m * kHcDim + k));
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < Tokens; ++i) {
+        const float v = warp_reduce_sum(sum[i]);
+        if (lane == 0 && m0 + i < M) lo[(m0+i) * kHcLowRank + row] = fast_silu(v * 0.25f);
+    }
+}
+
+template<int Tokens>
+__global__ void hc_up_f32_kernel(
+        const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales, int srow,
+        const float* __restrict__ lo, const float* __restrict__ xn, float* __restrict__ mixed,
+        float* __restrict__ tap, int tap_stride, int M) {
+    const int lane = threadIdx.x & 31;
+    const int d = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int m0 = blockIdx.y * Tokens;
+    HcEight x[Tokens];
+    #pragma unroll
+    for (int i = 0; i < Tokens; ++i) {
+        const int m = min(m0 + i, M - 1);
+        x[i] = HcEight::values(lo + m * kHcLowRank + lane * 8);
+    }
+    float mix = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < kHcCount; ++c) {
+        const int row = d + kHiddenSize * c;
+        const auto w = HcEight::codes(codes + row * kHcLowRank + lane * 8);
+        const float scale = fp16_bits_to_f32(scales[row * srow + lane / 4]);
+        float gate = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < Tokens; ++i) {
+            const float v = warp_reduce_sum(scale * w.dot(x[i]));
+            if (lane == i) gate = v;
+        }
+        if (lane < Tokens && m0 + lane < M) {
+            mix += xn[(m0 + lane) * kHcDim + row] * fast_sigmoid(gate);
+        }
+    }
+    if (lane < Tokens && m0 + lane < M) {
+        const int m = m0 + lane;
+        mixed[m * kHiddenSize + d] = mix * 0.25f;
+        if (tap) tap[static_cast<size_t>(m) * tap_stride + d] = mix * 0.25f;
+    }
+}
+
 // Exact FP32-Activation x HC8 (INT8 + FP16 block-32 scale) Up-Projection + Sigmoid + 4-Stream Mix!
 // Zero activation quantization loss on sensitive Hyper-Connection sigmoid gates!
 __global__ void hc_fused_up_mix_hc8_f32act_kernel(const int8_t* __restrict__ up_codes,
@@ -1358,7 +1446,7 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
                 r_chunk, bo_chk, inj_chk, hc.norm_f32, ws.hc_xn, nullptr, false, cur_m);
 
             if (out_inj_chk && use_bf16_inj) {
-                launch_linear(hc.inj_bf16, ws.hc_xn, out_inj_chk, cur_m, nullptr, workspace, stream);
+                launch_bf16_linear(hc.inj_bf16, ws.hc_xn, out_inj_chk, cur_m, stream, shape);
             }
         }
         if (out_inj_chk && !use_bf16_inj && hc.inj_hc8.data) {
@@ -1388,6 +1476,11 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
             hc8_down_tc_hmma_kernel<64><<<down_grid, 128, 0, stream>>>(
                 static_cast<const int8_t*>(hc.down_hc8.data), hc.down_hc8.hc8_scale, hc.down_hc8.srow,
                 d_xn_f16, ws.f16_row_scale, ws.hc_lo, cur_m);
+        } else if (shape == 1 && use_hc8_down && use_hc8_up) {
+            dim3 down_grid(kHcLowRank / 4, (cur_m + 1) / 2);
+            hc_down_f32_kernel<2><<<down_grid, 128, 0, stream>>>(
+                static_cast<const int8_t*>(hc.down_hc8.data), hc.down_hc8.hc8_scale, hc.down_hc8.srow,
+                ws.hc_xn, ws.hc_lo, cur_m);
         } else {
             if (use_hc8_down) {
                 dim3 down_grid(kHcLowRank / 4, (cur_m + 1) / 2);
@@ -1431,6 +1524,11 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
                     packed, ws.f16_row_scale, ws.hc_xn,
                     save_rms_only ? r_chunk : nullptr, hc.norm_f32, mix_chunk, tap_chunk, eff_tap_stride, cur_m);
             }
+        } else if (shape == 1 && use_hc8_down && use_hc8_up) {
+            dim3 up_grid(kHiddenSize / 4, (cur_m + 3) / 4);
+            hc_up_f32_kernel<4><<<up_grid, 128, 0, stream>>>(
+                static_cast<const int8_t*>(hc.up_hc8.data), hc.up_hc8.hc8_scale, hc.up_hc8.srow,
+                ws.hc_lo, ws.hc_xn, mix_chunk, tap_chunk, eff_tap_stride, cur_m);
         } else if (use_hc8_up) {
             dim3 up_grid(kHiddenSize / 4, (cur_m + 1) / 2);
             hc_fused_up_mix_hc8_f32act_kernel<<<up_grid, 128, 0, stream>>>(

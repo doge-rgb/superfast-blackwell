@@ -445,12 +445,14 @@ void print_usage(const char* prog) {
         "  --http <url>                Benchmark a live HTTP server instead of loading in-process\n"
         "  --alias <name>              Model alias for HTTP mode (default: qwen4-35b-a3b)\n"
         "  --suites <csv>              all or subset of prefill,decode,concurrent (default: all)\n"
+        "  --check-parity              Compare local greedy decode to unpadded one-row generation\n"
         "  --prefill-lengths <csv>     Prefill token lengths (default: 512,4096,16384,32768)\n"
         "  --concurrencies <csv>       Multi-stream C levels (default: 1,4,8,16,32,64)\n"
         "  --concurrent-tokens <n>     Tokens generated per stream in concurrent suite (default: 256)\n"
         "  --decode-scale <factor>     Scale max_tokens of single-stream fixtures (default: 1.0)\n"
         "  --drafter <mode>            hybrid|dflash2|suffix|mtp|none (default: hybrid)\n"
         "  --spec <nodes>              Speculative tree M-budget (default: 24)\n"
+        "  --scalar-order              Use the original single-row FP32 decode reductions\n"
         "  --two-block-df              Try a second block on confident greedy drafts (opt-in)\n"
         "  --no-two-block-df           Disable adaptive second draft block\n"
         "  --spec-chain <depth>        Max speculative chain depth (default: 24)\n"
@@ -477,6 +479,8 @@ int main(int argc, char** argv) {
     std::string json_out_path;
     int32_t concurrent_tokens = 256;
     double decode_scale = 1.0;
+    bool check_parity = false;
+    bool parity_ok = true;
 
     auto require_arg = [&](int& idx, const char* flag) -> const char* {
         if (idx + 1 >= argc) {
@@ -497,6 +501,8 @@ int main(int argc, char** argv) {
             http_url = require_arg(i, "--http");
         } else if (arg == "--alias") {
             ecfg.model_alias = require_arg(i, "--alias");
+        } else if (arg == "--check-parity") {
+            check_parity = true;
         } else if (arg == "--suites") {
             suites_csv = require_arg(i, "--suites");
         } else if (arg == "--prefill-lengths") {
@@ -511,6 +517,8 @@ int main(int argc, char** argv) {
             drafter_str = require_arg(i, "--drafter");
         } else if (arg == "--spec") {
             ecfg.spec_tree_budget = std::max(0, std::atoi(require_arg(i, "--spec")));
+        } else if (arg == "--scalar-order") {
+            ecfg.scalar_order = true;
         } else if (arg == "--two-block-df") {
             ecfg.allow_two_block_df = true;
         } else if (arg == "--no-two-block-df") {
@@ -548,6 +556,10 @@ int main(int argc, char** argv) {
     const bool want_decode = run_all || (suites_csv.find("decode") != std::string::npos);
     const bool want_conc = run_all || (suites_csv.find("concurrent") != std::string::npos);
 
+    if (check_parity && (!want_decode || !http_url.empty())) {
+        std::fprintf(stderr, "--check-parity requires the in-process decode suite\n");
+        return 2;
+    }
     const std::vector<int32_t> prefill_lengths = parse_csv_ints(prefill_csv);
     const std::vector<int32_t> concurrencies = parse_csv_ints(conc_csv);
     const std::vector<DecodeFixture> fixtures = build_decode_fixtures(decode_scale);
@@ -785,6 +797,7 @@ int main(int argc, char** argv) {
     report.set("model_path", pack_name);
     report.set("drafter", drafter_str);
     report.set("allow_two_block_df", ecfg.allow_two_block_df);
+    report.set("scalar_order", ecfg.scalar_order);
     report.set("spec_tree_budget", static_cast<int64_t>(ecfg.spec_tree_budget));
     report.set("kv_dtype", ecfg.kv_dtype);
 
@@ -929,6 +942,26 @@ int main(int argc, char** argv) {
             row.set("dflash2_accepted", static_cast<int64_t>(res.dflash2_accepted));
             row.set("suffix_accepted", static_cast<int64_t>(res.suffix_accepted));
             row.set("finish_reason", res.finish_reason);
+            if (check_parity) {
+                // Avoid reusing a checkpoint from the candidate run.
+                engine.clear_prefix_cache();
+                greq.session_id = "__spec:none:1";
+                const sf::GenerateResult ref = engine.generate(greq);
+                const auto& a = res.output_tokens;
+                const auto& b = ref.output_tokens;
+                size_t n = 0;
+                while (n < a.size() && n < b.size() && a[n] == b[n]) ++n;
+                const bool same = res.ok && ref.ok && !a.empty() && n == a.size() &&
+                    n == b.size() && ref.finish_reason == res.finish_reason &&
+                    ref.draft_tree_nodes_verified == 0;
+                parity_ok &= same;
+                row.set("matches_one_row", same);
+                row.set("matching_prefix_tokens", static_cast<int64_t>(n));
+                row.set("reference_tokens", static_cast<int64_t>(b.size()));
+                std::printf("parity_%s: %s (prefix=%zu, candidate=%zu, reference=%zu)\n",
+                            fx.category.c_str(), same ? "PASS" : "FAIL", n, a.size(), b.size());
+                std::fflush(stdout);
+            }
             dec_arr.push_back(std::move(row));
         }
         report.set("single_stream_decode", std::move(dec_arr));
@@ -1026,6 +1059,8 @@ int main(int argc, char** argv) {
         report.set("concurrent_decode", std::move(conc_arr));
     }
 
+    if (check_parity) report.set("parity_ok", parity_ok);
+
     // Update peak RSS after running all suites
     report.find_mut("load_and_memory")->set("peak_rss_gib", std::round(read_process_rss_gib() * 100.0) / 100.0);
 
@@ -1037,5 +1072,5 @@ int main(int argc, char** argv) {
         ofs << final_json << "\n";
     }
     std::printf("%s\n", final_json.c_str());
-    return 0;
+    return parity_ok ? 0 : 1;
 }

@@ -133,7 +133,8 @@ void emit_target_decode_forward(
     bool full_logits,
     bool record_df2_taps,
     cudaStream_t stream,
-    bool independent_roots = false
+    bool independent_roots = false,
+    bool scalar_order = false
 );
 
 // Emit full 40-layer `qwen4exp` chunked prefill forward pass (`chunk_len` contiguous tokens of `slot` at `pos0`).

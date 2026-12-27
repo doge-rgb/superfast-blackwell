@@ -855,6 +855,12 @@ void run_suite_gdn(AttnStatePool* pool, cudaStream_t stream) {
                 active[i] = 1;
                 int p = tail[slot];
                 if ((i == 6 || i == 16 || i == 31) && p >= 0) p = parents[p];
+                // Jump to an early fork and descend again. The 64-row
+                // path must restore its seed before applying this branch.
+                if (i == 23 || i == 47) {
+                    for (int j = 0; j < 4 && p >= 0 && parents[p] >= 0; ++j)
+                        p = parents[p];
+                }
                 parents[i] = p;
                 path[i] = (p >= 0 ? path[p] : 0ULL) | (1ULL << i);
                 pos[i] = 11 + __builtin_popcountll(path[i]);
@@ -900,6 +906,54 @@ void run_suite_gdn(AttnStatePool* pool, cudaStream_t stream) {
             };
             const auto expected = run(&reference);
             const auto actual = run(pool);
+            // Independently replay each branch from its seed as a sequence
+            // of one-row launches. Every step commits the FP32 matrix and
+            // convolution history before its child runs. Factorizing the
+            // decays can match a tree reference but change these outputs.
+            std::vector<float> serial(output_n);
+            for (int i = 0; i < rows; ++i) {
+                if (!active[i]) continue;
+                const int s = slots[i];
+                const size_t index = s * kNumGdnLayers + layer;
+                const float* seed = d_pqkv + s * slot_n;
+                CUDA_CHECK(cudaMemcpyAsync(state0 + index * state_n, seed, state_n * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(conv0 + index * conv_n, seed + state_n, conv_n * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream));
+                VerifyTreeMeta one{};
+                one.slot = s;
+                one.speculative = one.commit_gdn_root = one.independent_roots = true;
+                for (uint64_t bits = path[i]; bits; bits &= bits - 1) {
+                    const int m = __builtin_ctzll(bits);
+                    one.d_pos = d_pos + m;
+                    launch_gdn_sequence(gw, layer, pool, d_px + m * kHiddenSize,
+                                        d_pqkv + m * kGdnConvChannels, d_pz + m * kGdnValueDim,
+                                        d_py + i * kGdnValueDim, one, stream);
+                }
+                CUDA_CHECK(cudaMemcpyAsync(serial.data() + i * kGdnValueDim, d_py + i * kGdnValueDim,
+                                           kGdnValueDim * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                if (parents[i] < 0) {
+                    std::vector<float> root(state_n);
+                    const float* one_state = commit ? state0 + index * state_n : seed;
+                    CUDA_CHECK(cudaMemcpyAsync(root.data(), one_state, state_n * sizeof(float),
+                                               cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    if (std::memcmp(root.data(), actual.data() + output_n + s * state_n,
+                                    state_n * sizeof(float))) {
+                        std::fprintf(stderr, "FAIL: GDN root state M=%d slot=%d commit=%d\n",
+                                     rows, s, int(commit));
+                        std::exit(1);
+                    }
+                }
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            for (size_t i = 0; i < output_n; ++i) {
+                if (std::memcmp(&serial[i], &actual[i], sizeof(float))) {
+                    std::fprintf(stderr, "FAIL: GDN M=%d index %zu got %.9g one-row %.9g\n",
+                                 rows, i, actual[i], serial[i]);
+                    std::exit(1);
+                }
+            }
             for (size_t i = 0; i < expected.size(); ++i) {
                 if (!std::isfinite(expected[i]) || std::memcmp(&actual[i], &expected[i], sizeof(float)) ||
                     (i < output_n && !active[i / kGdnValueDim] && actual[i] != 0.0f)) {
@@ -914,12 +968,15 @@ void run_suite_gdn(AttnStatePool* pool, cudaStream_t stream) {
             CUDA_CHECK(cudaFree(d_pos));
             CUDA_CHECK(cudaFree(d_active));
         };
+        check_tree(2, false, true);
+        check_tree(4, false, false);
         check_tree(8, false, false);
         check_tree(12, false, true);
         check_tree(16, true, true);
         check_tree(capacity, false, true);
         check_tree(capacity, true, false);
-        std::printf("[PASS] GDN short trees match full verify bitwise across forks, padding, slots and commits\n");
+        check_tree(kMaxTreeNodes, true, true);
+        std::printf("[PASS] GDN trees match one-row replay and full verify bitwise across forks, padding, slots and commits\n");
     }
 
     // Compare two successive independent batches against staged tree commits.
@@ -1602,7 +1659,7 @@ int main() {
     AttnPoolConfig cfg{};
     cfg.max_slots      = 3;
     cfg.max_context    = 2560;
-    cfg.max_tree_nodes = 32;
+    cfg.max_tree_nodes = kMaxTreeNodes;
     cfg.kv_precision   = KvPrecision::INT8;
 
     AttnStatePool* pool = nullptr;

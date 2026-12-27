@@ -1,7 +1,7 @@
 {
   "tests": {
     "pack": "pass",
-    "gemm": 71,
+    "gemm": 73,
     "attention": "pass",
     "spec_unit": "pass",
     "wide_batch_engine": 211,
@@ -23,6 +23,56 @@
       "tokens_per_request": 48,
       "max_chosen_logprob_delta": 0,
       "mixed_batch_top_three": "pass"
+    },
+    "greedy_parity": {
+      "normal": {
+        "scalar_order": false,
+        "spec_tree_budget": 24,
+        "drafter": "hybrid",
+        "check": "In-process greedy generation vs one unpadded target row, same arithmetic, cold start per request.",
+        "matches": {
+          "short_chat": 256,
+          "long_code": 768,
+          "structured_json_sql": 640,
+          "reasoning": 768,
+          "long_ctx_12k_decode": 512
+        },
+        "in_process_steps": {
+          "short_chat": 93,
+          "long_code": 216,
+          "structured_json_sql": 164,
+          "reasoning": 113,
+          "long_ctx_12k_decode": 214
+        },
+        "in_process_aggregate_tok_s_including_ttft": 88.38
+      },
+      "scalar": {
+        "scalar_order": true,
+        "spec_tree_budget": 24,
+        "drafter": "hybrid",
+        "check": "In-process greedy generation vs one unpadded target row, same arithmetic, cold start per request.",
+        "matches": {
+          "short_chat": 256,
+          "long_code": 768,
+          "structured_json_sql": 640,
+          "reasoning": 768,
+          "long_ctx_12k_decode": 512
+        },
+        "in_process_steps": {
+          "short_chat": 105,
+          "long_code": 245,
+          "structured_json_sql": 175,
+          "reasoning": 123,
+          "long_ctx_12k_decode": 214
+        },
+        "in_process_aggregate_tok_s_including_ttft": 77.56
+      },
+      "previous_revision": {
+        "commit": "7d13a91180e9dee9cb5b6dc8e485e9e3bb41f164",
+        "historical_unpadded_matches_scalar_order": 2944,
+        "historical_padded_eight_matches_default": 2944,
+        "workloads_matching_across_arithmetic_modes": 0
+      }
     },
     "live_http": {
       "default": {
@@ -53,7 +103,7 @@
   },
   "static_audit": {
     "superfast": {
-      "functions": 152,
+      "functions": 154,
       "arch": "sm_121a",
       "mma_instructions": {
         "OMMA.SF.16864": 200,
@@ -78,7 +128,7 @@
       ]
     },
     "superfast-bench": {
-      "functions": 152,
+      "functions": 154,
       "arch": "sm_121a",
       "mma_instructions": {
         "OMMA.SF.16864": 200,
