@@ -1157,7 +1157,7 @@ __global__ void __launch_bounds__(256) qsa_prefill_prepare_qk_kv_kernel(
     const float* __restrict__ d_v       // [T, 512]
 ) {
     const int t  = blockIdx.x;
-    const int hj = blockIdx.y;
+    const int hj = blockIdx.y + (d_q_full ? 0 : kQsaHeads);
     const int d  = threadIdx.x;
     if (t >= T) return;
 
@@ -2281,22 +2281,22 @@ void launch_qsa_prefill(
         const int T_valid = std::min(T, pv.max_context - c_pos0);
 
         const float* x_chunk     = d_mixed + static_cast<size_t>(off) * kHiddenSize;
-        const float* qfull_chunk = d_q_full + static_cast<size_t>(off) * kQsaQFullDim;
+        const float* qfull_chunk = d_gated_out ? d_q_full + static_cast<size_t>(off) * kQsaQFullDim : nullptr;
         const float* k_chunk     = d_k + static_cast<size_t>(off) * kQsaKvDim;
         const float* v_chunk     = d_v + static_cast<size_t>(off) * kQsaKvDim;
-        float*       out_chunk   = d_gated_out + static_cast<size_t>(off) * kQsaOutInDim;
 
         // Only queries past the selection threshold use indexer Q. Every
         // key is still projected and pooled for future sparse positions.
         const int dense_limit = std::min(T_valid, std::max(0, kQsaSelectionMaxCells - c_pos0));
-        const bool sparse = dense_limit < T_valid;
+        const bool sparse = d_gated_out && dense_limit < T_valid;
         const unsigned m_tiles = static_cast<unsigned>((T_valid + 63) / 64);
         const unsigned n_tiles = 1 + (sparse ? kQsaIdxHeads : 0);
         qsa_prefill_idx_proj_tc_kernel<<<dim3(m_tiles, n_tiles), 128, 0, stream>>>(
             pv, qsa_layer_idx, T_valid, dense_limit, w_idx_k, w_idx_q, w.idx_k_norm, x_chunk);
 
         // 2. Parallel Q / K / Idx-Q RMSNorm + NeoX-64 RoPE + Paged Quantized KV Store
-        qsa_prefill_prepare_qk_kv_kernel<<<dim3(static_cast<unsigned>(T_valid), sparse ? 19u : 18u), 256, 0, stream>>>(
+        const unsigned heads = kQsaKvHeads + (d_gated_out ? kQsaHeads : 0) + (sparse ? 1 : 0);
+        qsa_prefill_prepare_qk_kv_kernel<<<dim3(static_cast<unsigned>(T_valid), heads), 256, 0, stream>>>(
             pv, qsa_layer_idx, slot, c_pos0, T_valid,
             w.attn_q_norm, w.attn_k_norm, w.idx_q_norm,
             qfull_chunk, k_chunk, v_chunk);
@@ -2311,6 +2311,8 @@ void launch_qsa_prefill(
         qsa_prefill_indexer_tail_kernel<<<1, 128, 0, stream>>>(
             pv, qsa_layer_idx, slot, c_pos0, T_valid);
 
+        if (!d_gated_out) continue;
+        float* out_chunk = d_gated_out + static_cast<size_t>(off) * kQsaOutInDim;
         if (sparse) {
             const int t_sparse_start = dense_limit;
             const int batch_rows = std::max(1, pv.score_batch_rows);

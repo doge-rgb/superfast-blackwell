@@ -270,6 +270,14 @@ struct AdaptiveBucketCosts {
 
 class TreePlanner {
 public:
+    // Short repeats often diverge inside a block. Require two matched
+    // blocks to skip a full adaptive greedy draft. Other modes keep their
+    // original six-token threshold.
+    static constexpr int suffix_skip_threshold(int budget, int max_chain, float temperature) noexcept {
+        const bool adaptive = budget > kDfBlockSize && max_chain >= kDfBlockSize - 1;
+        return adaptive && temperature <= 0.0f ? 2 * kDfBlockSize : 6;
+    }
+
     // Build target-only M=1 plan (`spec=0` or `max_new_tokens == 1`)
     static SpecTreePlan build_single_token(int32_t anchor_token, int32_t base_pos) noexcept {
         SpecTreePlan plan{};
@@ -318,6 +326,11 @@ public:
 
         const bool full_block = df2 && df2->num_positions >= kDfBlockSize - 1 &&
                                 budget >= kDfBlockSize && max_depth_allowed >= kDfBlockSize - 1;
+        // Only calibrate full greedy joint-score lattices. The fixed-width
+        // chain, sampled proposals and suffix-only paths retain their policy.
+        const bool calibrated = full_block && budget > kDfBlockSize &&
+                                df2->has_pairs && df2->pairs_include_unary &&
+                                sampling.temperature <= 0.0f;
         // Fixed-capacity stack frontier (zero heap allocation!)
         struct FrontierCand {
             int         parent_node = 0;
@@ -544,6 +557,9 @@ public:
                     if (!stochastic && (p >= kDfBlockSize - 1 || probs[choices[0]] >= 0.84f || probs[k] < 0.03f)) break;
                 }
                 float q = mass * probs[k];
+                // Later rows condition on speculative predecessors. Account
+                // for residual uncertainty beyond the 16-way selector.
+                if (calibrated && p > 0) q *= 0.90f;
                 if (stochastic) {
                     q = is_primary ? std::min(0.94f, 0.52f + 0.44f * probs[k])
                                    : std::min(0.45f, 0.20f + 0.34f * probs[k]);
@@ -602,6 +618,8 @@ public:
 
             if (pick.depth >= max_depth_allowed) continue;
 
+            float suffix_reach = plan.reach_prob[m];
+
             // Expand children of node `m`
             if (pick.df_pos >= 0 && df2 != nullptr) {
                 const int next_p = static_cast<int>(pick.df_pos) + 1;
@@ -610,6 +628,9 @@ public:
                 const bool block_boundary = next_p == kDfBlockSize - 1;
                 if (next_p < df2->num_positions && (!block_boundary || pick.spine)) {
                     expand_dflash2_children(m, plan.reach_prob[m], next_p, pick.df_k, pick.spine);
+                    // Discount a competing suffix only when a neural
+                    // continuation is available on this path.
+                    if (calibrated) suffix_reach *= 0.20f;
                 }
                 // Look up a continuation on each plausible path, including
                 // forks and partial matches that begin inside a neural block.
@@ -655,7 +676,7 @@ public:
                             fc.parent_node = m;
                             fc.token_id    = gb.tokens[0];
                             fc.depth       = pick.depth + 1;
-                            fc.reach_prob  = plan.reach_prob[m] * sfx_p;
+                            fc.reach_prob  = suffix_reach * sfx_p;
                             fc.source      = TokenSource::Suffix;
                             fc.sfx_br      = static_cast<int8_t>(n_sfx);
                             fc.sfx_idx     = 0;
@@ -674,7 +695,7 @@ public:
                     fc.parent_node = m;
                     fc.token_id    = br.tokens[next_idx];
                     fc.depth       = pick.depth + 1;
-                    fc.reach_prob  = plan.reach_prob[m] * br.step_prob;
+                    fc.reach_prob  = suffix_reach * br.step_prob;
                     fc.source      = TokenSource::Suffix;
                     fc.sfx_br      = pick.sfx_br;
                     fc.sfx_idx     = static_cast<int8_t>(next_idx);
@@ -687,12 +708,18 @@ public:
             return build_single_token(anchor_token, base_pos);
         }
 
-        // 3. Renewal-Rate Optimal Bucket Pruning (`B* in {4, 8, 12, 16, 20, 24, 32}`)
-        // Each prefix is topologically valid. Compare marginal yield
-        // of side branches and suffix continuations against verify time.
+        // Compare expected output per millisecond for topological prefixes.
+        // The original whole-bucket policy also counts off-chain nodes.
         double cum_ev[kMaxSpecTreeNodes + 1]{};
+        int cum_forks[kMaxSpecTreeNodes + 1]{};
+        int spine_tip = 0;
         for (int i = 0; i < plan.num_nodes; ++i) {
             cum_ev[i + 1] = cum_ev[i] + static_cast<double>(plan.reach_prob[i]);
+            if (!calibrated && i != 0) {
+                const bool on_spine = plan.parent_row[i] == spine_tip;
+                if (on_spine) spine_tip = i;
+                cum_forks[i + 1] = cum_forks[i] + (on_spine ? 0 : 1);
+            }
         }
 
         const int blocks = (df2 && df2->num_positions >= 2 * (kDfBlockSize - 1)) ? 2 : 1;
@@ -701,42 +728,29 @@ public:
         int best_bucket = next_graph_bucket(plan.num_nodes);
         double best_tps = -1.0;
 
-        // Precompute which nodes belong to the primary linear spine (zero sibling-fork MoE inflation)
-        // vs divergent off-spine sibling forks (which activate disjoint routed experts across 40 layers!).
-        bool on_primary_spine[kMaxSpecTreeNodes]{};
-        on_primary_spine[0] = true;
-        int spine_tip = 0;
-        for (int m = 1; m < plan.num_nodes; ++m) {
-            if (plan.parent_row[m] == spine_tip) {
-                on_primary_spine[m] = true;
-                spine_tip = m;
-            }
-        }
-        int cum_forks[kMaxSpecTreeNodes + 1]{};
-        for (int m = 0; m < plan.num_nodes; ++m) {
-            cum_forks[m + 1] = cum_forks[m] + (on_primary_spine[m] ? 0 : 1);
-        }
-
-        constexpr std::array<int, 7> kTreeBuckets = {4, 8, 12, 16, 20, 24, 32};
-        for (int b : kTreeBuckets) {
+        for (int n_take = 2; n_take <= plan.num_nodes; ++n_take) {
+            const int b = next_graph_bucket(calibrated ? n_take : std::max(4, n_take));
             if (b > next_graph_bucket(budget)) break;
-            if (full_block && budget == kDfBlockSize && b < kDfBlockSize) continue;
-            const int n_take = std::min(plan.num_nodes, b);
-            if (n_take < 2) continue;
+            if (!calibrated && n_take != std::min(plan.num_nodes, b)) continue;
+            if (pin_chain && b < kDfBlockSize) continue;
             const double ev_toks = cum_ev[n_take];
-            double v_cost = costs.verify_cost_ms(b);
-            if (b > 8) {
+            double v_cost = costs.verify_cost_ms(calibrated ? 8 : b);
+            if (calibrated) {
+                // Price every topological prefix. Padded rows skip routed
+                // expert work but still run bucket-wide kernels. Anchor the
+                // slopes to M8 so a rare bucket's stale timing cannot dominate.
+                const double live = b <= 8 ? 0.04 : 0.05;
+                const double ratio = 1.0 + live * (n_take - 8) + 0.015 * (b - n_take);
+                v_cost *= ratio;
+            } else if (b > 8) {
                 const double base8      = costs.verify_cost_ms(8);
                 const double raw_delta  = std::max(0.0, v_cost - base8);
                 const double per_node   = raw_delta / static_cast<double>(b - 8);
                 const int    n_forks    = cum_forks[n_take];
                 const int    n_spine_ex = std::max(0, (n_take - n_forks) - 8);
                 const int    n_pad      = std::max(0, b - n_take);
-                // Additive Sparse-MoE node cost model:
-                //   - Coherent linear spine extensions (`n_spine_ex`, e.g. Suffix superblocks or tip-grafts)
-                //     share routed experts along one phrase (`0.45..0.55x` per-node delta).
-                //   - Off-spine sibling forks (`n_forks`) activate disjoint routed experts (`1.15x` per-node delta),
-                //     pruning low-gain forks back to `M = 8` while preserving high-ROI early rescue subtrees!
+                // Retain the original relative costs for chain extensions,
+                // alternative branches and inactive rows in other modes.
                 const double coh_w      = has_neural_draft ? 0.55 : 0.45;
                 const double fork_w     = 1.15;
                 v_cost = base8 + per_node * (coh_w * n_spine_ex + fork_w * n_forks + 0.20 * n_pad);
@@ -748,7 +762,6 @@ public:
                 best_nodes  = n_take;
                 best_bucket = b;
             }
-            if (b >= plan.num_nodes) break;
         }
 
         plan.num_nodes       = best_nodes;

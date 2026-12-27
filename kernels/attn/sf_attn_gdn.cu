@@ -12,6 +12,7 @@
 // ============================================================================
 
 #include "sf_attn_internal.cuh"
+#include "../gemm/sf_q6_prefill.cuh"
 #include "../../src/engine/engine_kernels.cuh"
 
 #include <algorithm>
@@ -1491,13 +1492,15 @@ __global__ void __launch_bounds__(256) gdn_prefill_out_norm_kernel(
     float* __restrict__ d_y_inout,      // [T, 32, 128]
     const float* __restrict__ d_z,      // [T, 32, 128]
     const float* __restrict__ ssm_norm, // [128]
-    int T
+    int T,
+    gemm_internal::Q6ActSlab<64>* slabs = nullptr
 ) {
-    const int t    = blockIdx.x;
+    const int row  = blockIdx.x;
+    const int t    = min(row, T - 1);
     const int warp = threadIdx.x >> 5;  // 0..7
     const int lane = threadIdx.x & 31;  // 0..31
     const int vh   = blockIdx.y * 8 + warp;
-    if (t >= T || vh >= kGdnVHeads) return;
+    if (vh >= kGdnVHeads) return;
 
     const size_t base = (static_cast<size_t>(t) * kGdnVHeads + vh) * kGdnStateSize;
     float4 o4 = *reinterpret_cast<const float4*>(d_y_inout + base + lane * 4);
@@ -1514,7 +1517,26 @@ __global__ void __launch_bounds__(256) gdn_prefill_out_norm_kernel(
     out4.y = o4.y * rscale * g4.y * (1.0f / (1.0f + expf(-z4.y)));
     out4.z = o4.z * rscale * g4.z * (1.0f / (1.0f + expf(-z4.z)));
     out4.w = o4.w * rscale * g4.w * (1.0f / (1.0f + expf(-z4.w)));
-    *reinterpret_cast<float4*>(d_y_inout + base + lane * 4) = out4;
+    if (!slabs) {
+        *reinterpret_cast<float4*>(d_y_inout + base + lane * 4) = out4;
+        return;
+    }
+
+    // The two 16-value halves of a quantization group occupy adjacent
+    // four-lane groups. Match quantize_q6_prefill_kernel's max and packing.
+    float mx = fmaxf(fmaxf(fabsf(out4.x), fabsf(out4.y)), fmaxf(fabsf(out4.z), fabsf(out4.w)));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4, 8));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1, 8));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2, 8));
+    const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+    auto q = [&](float v) { return unsigned(max(-127, min(127, __float2int_rn(v * inv)))) & 255u; };
+    const unsigned lo = q(out4.x) | (q(out4.y) << 8) | (q(out4.z) << 16) | (q(out4.w) << 24);
+    const unsigned hi = __shfl_xor_sync(0xffffffffu, lo, 4);
+    static_assert(kGdnStateSize == 128);
+    auto& slab = slabs[(row / 64) * (kGdnValueDim / 256) + vh / 2];
+    const int p = (vh & 1) * 4 + lane / 8;
+    if (!(lane & 4)) slab.q[p][(row / 8) & 7][(row & 7) * 4 + (lane & 3)] = make_uint2(lo, hi);
+    if (!(lane & 7)) slab.d[p][row & 63] = mx * (1.0f / 127.0f);
 }
 
 } // namespace
@@ -1600,7 +1622,8 @@ void launch_gdn_prefill(
     const float* d_qkv,
     const float* d_z,
     float* d_y_out,
-    cudaStream_t stream
+    cudaStream_t stream,
+    gemm_internal::Q6ActSlab<64>* slabs
 ) {
     (void)pos0;
     if (!pool || M <= 0 || gdn_layer_idx < 0 || gdn_layer_idx >= kNumGdnLayers ||
@@ -1658,8 +1681,16 @@ void launch_gdn_prefill(
             d_conv, sub_qkv, T, GdnSingle{});
 
         // 5. Output RMSNorm * ssm_norm * sigmoid(z)
-        gdn_prefill_out_norm_kernel<<<dim3(static_cast<unsigned>(T), kGdnVHeads / 8), 256, 0, stream>>>(
-            sub_y, sub_z, w.ssm_norm, T);
+        if (!slabs) {
+            gdn_prefill_out_norm_kernel<<<dim3(T, kGdnVHeads / 8), 256, 0, stream>>>(
+                sub_y, sub_z, w.ssm_norm, T);
+        }
+    }
+    if (slabs) {
+        // Pack once across sub-batches so only the final 64-row tile is padded.
+        const int padded = ((M + 63) / 64) * 64;
+        gdn_prefill_out_norm_kernel<<<dim3(padded, kGdnVHeads / 8), 256, 0, stream>>>(
+            d_y_out, d_z, w.ssm_norm, M, slabs);
     }
 }
 

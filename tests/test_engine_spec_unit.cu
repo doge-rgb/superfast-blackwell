@@ -147,6 +147,52 @@ void test_tree_planner() {
         }
     }
 
+    // Calibrated greedy plans can stop inside a bucket. Use a single
+    // confident prefix followed by uniformly weak proposals.
+    {
+        using Planner = sf::TreePlanner;
+        static_assert(Planner::suffix_skip_threshold(24, 24, 0.0f) == 16);
+        static_assert(Planner::suffix_skip_threshold(8, 24, 0.0f) == 6);
+        static_assert(Planner::suffix_skip_threshold(24, 4, 0.0f) == 6);
+        static_assert(Planner::suffix_skip_threshold(24, 24, 0.2f) == 6);
+
+        auto joint = lat;
+        joint.pairs_include_unary = true;
+        auto set_prefix = [&](int length) {
+            for (int p = 0; p < joint.num_positions; ++p) {
+                for (int k = 0; k < joint.top_k; ++k) {
+                    const float prob = p >= length ? 0.01f : (k == 0 ? 0.99f : 0.0001f);
+                    const float lp = std::log(prob);
+                    joint.cand_lp[p][k] = lp;
+                    for (int prev = 0; prev < joint.top_k; ++prev) joint.pairs[p][prev][k] = lp;
+                }
+            }
+        };
+        set_prefix(5);
+        const auto masked = Planner::build_hybrid_tree(999, 100, 24, 32, sp, &joint, nullptr);
+        assert(masked.bucket_m == 8 && masked.num_nodes == 6 && masked.primary_depth == 5);
+        for (int i = masked.num_nodes; i < masked.bucket_m; ++i) {
+            assert(!masked.active_row[i] && masked.positions[i] == -1 && masked.parent_row[i] == -1);
+        }
+
+        set_prefix(1);
+        const auto small = Planner::build_hybrid_tree(999, 100, 24, 32, sp, &joint, nullptr);
+        assert(small.bucket_m == 2 && small.num_nodes == 2 && small.tokens[1] == 501);
+        const int32_t picks[] = {501, 777};
+        const auto outcome = Planner::verify_tree_picks(small, picks);
+        assert(outcome.num_accepted_tokens == 2 && outcome.emitted_tokens[1] == 777);
+        const auto fixed = Planner::build_hybrid_tree(999, 100, 8, 32, sp, &joint, nullptr);
+        assert(fixed.bucket_m == 8 && fixed.primary_depth == 7);
+
+        // top_k=1 makes the sampled tree deterministic. Its budget selection
+        // still compares whole buckets starting at four rows.
+        auto sampled = sp;
+        sampled.temperature = 0.2f;
+        sampled.top_k = 1;
+        const auto legacy = Planner::build_hybrid_tree(999, 100, 24, 32, sampled, &joint, nullptr);
+        assert(legacy.bucket_m == 4 && legacy.num_nodes == 4 && legacy.primary_depth == 3);
+    }
+
     // Two interleaved branches and a leaf at the root. The children
     // moved by DFS must retain their positions, masks and source labels.
     {

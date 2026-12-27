@@ -15,6 +15,7 @@
 // ============================================================================
 
 #include "../kernels/attn/sf_attn_internal.cuh"
+#include "../kernels/gemm/sf_q6_prefill.cuh"
 #include "../src/engine/engine_kernels.cuh"
 
 #include <cuda_bf16.h>
@@ -770,6 +771,33 @@ void run_suite_gdn(AttnStatePool* pool, cudaStream_t stream) {
     CUDA_CHECK(cudaMemcpy(h_pgot.data(), d_py, h_pgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
     const DiffStats pf_diff = compare_buffers(h_pgot.data(), h_pref.data(), h_pref.size());
 
+    // Compare every activation byte and FP32 scale, including the duplicated
+    // rows in the final partial tile. Replay from the same empty state.
+    {
+        using Slab = gemm_internal::Q6ActSlab<64>;
+        constexpr int tiles = (kPfLen + 63) / 64;
+        constexpr size_t bytes = tiles * (kGdnValueDim / 256) * sizeof(Slab);
+        Slab *packed, *reference;
+        CUDA_CHECK(cudaMalloc(&packed, bytes));
+        CUDA_CHECK(cudaMalloc(&reference, bytes));
+        CUDA_CHECK(cudaMemsetAsync(packed, 0xff, bytes, stream));
+        gemm_internal::quantize_q6_prefill_kernel<64><<<dim3(kGdnValueDim / 32, tiles), 256, 0, stream>>>(
+            d_py, reference, kGdnValueDim, kPfLen);
+        attn_slot_reset(pool, 1, stream);
+        launch_gdn_prefill(gw, 0, pool, 1, 0, kPfLen, d_px, d_pqkv, d_pz, d_py, stream, packed);
+        std::vector<uint8_t> expected(bytes), actual(bytes);
+        CUDA_CHECK(cudaMemcpyAsync(expected.data(), reference, bytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(actual.data(), packed, bytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaFree(packed));
+        CUDA_CHECK(cudaFree(reference));
+        if (expected != actual) {
+            std::fprintf(stderr, "FAIL: GDN fused Q6_K prefill activation mismatch\n");
+            std::exit(1);
+        }
+        std::printf("[PASS] GDN fused Q6_K prefill matches separate quantization bitwise\n");
+    }
+
     // Compare independent calls with one ragged batch. Reverse the slot order
     // and start the second slice inside a 16-row tile. Both slices end in
     // partial chunks, and the second has one more chunk than the first.
@@ -1282,6 +1310,38 @@ void run_suite_qsa_for_precision(KvPrecision prec, const char* prec_name, float 
         }
         CUDA_CHECK(cudaFree(d_slots));
         CUDA_CHECK(cudaFree(d_pos));
+    }
+
+    // Rebuild the full prefix without computing any queries. Both partial
+    // index blocks and the transition to sparse attention must survive.
+    {
+        attn_slot_reset(pool, 2, stream);
+        launch_qsa_prefill(qw, 0, pool, 2, 0, kChunkA, d_x, nullptr, d_k, d_v, nullptr, stream);
+        launch_qsa_prefill(qw, 0, pool, 2, kChunkA, kChunkB,
+                           d_x + kChunkA * kHiddenSize, nullptr,
+                           d_k + kChunkA * kQsaKvDim, d_v + kChunkA * kQsaKvDim,
+                           nullptr, stream);
+        auto* d_pos = dev_alloc_copy(std::vector<int32_t>{kTotPf});
+        VerifyTreeMeta meta{};
+        meta.M = 1;
+        meta.d_pos = d_pos;
+        meta.speculative = true;
+        for (int i = 0; i < 2; ++i) {
+            meta.slot = i * 2;
+            launch_qsa_attention(qw, 0, pool, d_x, d_qf, d_k, d_v,
+                                 d_out + i * kQsaOutInDim, meta, stream);
+        }
+        std::vector<float> next(2 * kQsaOutInDim);
+        int32_t length = 0;
+        CUDA_CHECK(cudaMemcpyAsync(next.data(), d_out, next.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(&length, pool->view.d_slot_seq_len + 2, sizeof(length), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaFree(d_pos));
+        if (length != kTotPf || std::memcmp(next.data(), next.data() + kQsaOutInDim, kQsaOutInDim * sizeof(float))) {
+            std::fprintf(stderr, "FAIL: QSA %s KV-only prefill differs from full prefill\n", prec_name);
+            std::exit(1);
+        }
+        attn_slot_reset(pool, 2, stream);
     }
 
     // 3b. Long-Context (`past_len = 2350 > 2051`, `2350 % 4 = 2`!) Multi-Branch Speculative Tree `M = 16`

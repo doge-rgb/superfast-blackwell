@@ -1,6 +1,8 @@
 // kernels/gemm/sf_dense_linear.cu — Blackwell sm_121a Dense Linear Kernels (Q6_K, Q8_0, NVFP4_PLANES, BF16, HC8, F16, F32)
 
 #include "sf_gemm_common.cuh"
+#include "sf_q6_prefill.cuh"
+#include <type_traits>
 
 namespace sf::kernels {
 
@@ -476,41 +478,6 @@ void swizzled_q6_k_multi_mma_kernel(Q6KMultiTarget tgt,
     }
 }
 
-// Packed activation slabs expose one contiguous uint2 per MMA lane
-// and one contiguous float2 per output-token pair. Q6_K never uses
-// the Q8_1 sums. The same workspace has space for the padded tail.
-template<int Tokens>
-struct alignas(16) Q6ActSlab {
-    uint2 q[8][Tokens / 8][32];
-    float d[8][Tokens];
-};
-
-template<int Tokens>
-__global__ void quantize_q6_prefill_kernel(const float* __restrict__ x,
-                                            Q6ActSlab<Tokens>* __restrict__ dst,
-                                            int cols, int M) {
-    const int tid = threadIdx.x;
-    const int m = blockIdx.y * Tokens + tid / 4;
-    const int p = blockIdx.x & 7;
-    const int t = tid & 3;
-    const float* row = x + min(m, M - 1) * cols + blockIdx.x * 32 + t * 4;
-    const auto a = *reinterpret_cast<const float4*>(row);
-    const auto b = *reinterpret_cast<const float4*>(row + 16);
-    auto mag = [](float4 v) { return fmaxf(fmaxf(fabsf(v.x),fabsf(v.y)),fmaxf(fabsf(v.z),fabsf(v.w))); };
-    float mx = fmaxf(mag(a), mag(b));
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1, 4));
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2, 4));
-    const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
-    auto pack4 = [&](float4 v) {
-        auto q = [&](float value) {return unsigned(max(-127,min(127,__float2int_rn(value * inv)))) & 255u;};
-        return q(v.x) | (q(v.y) << 8) | (q(v.z) << 16) | (q(v.w) << 24);
-    };
-    auto& slab = dst[blockIdx.y * (cols / 256) + (blockIdx.x >> 3)];
-    slab.q[p][tid / 32][tid & 31] = make_uint2(pack4(a), pack4(b));
-    if (t == 0) slab.d[p][tid / 4] = mx * (1.0f / 127.0f);
-}
-
-
 // The shared gate/up and attention output have few 16-row tiles.
 // Assign a warp to each 256-column superblock. The first TileCount
 // warps each combine eight tokens in the original superblock FMA order.
@@ -632,10 +599,15 @@ constexpr int kQ6MWarps = 1;
 constexpr int kQ6Threads = kQ6MWarps * kQ6NWarps * 32;
 constexpr int kQ6MT = kQ6Tokens / (8 * kQ6MWarps);
 
+template<bool FullRows>
 __global__ __launch_bounds__(kQ6Threads, 2)
 void swizzled_q6_k_prefill_kernel(Q6KMultiTarget tgt,
                                      const Q6ActSlab<kQ6Tokens>* __restrict__ q8_act,
                                      int cols, int M) {
+    // Full projection tiles need no inactive warps. Shorter offsets leave
+    // register space to issue loads for two consecutive scale pairs.
+    using Index = std::conditional_t<FullRows, int, size_t>;
+    constexpr int pair_unroll = FullRows ? 2 : 1;
     __shared__ __align__(128) Q6ActSlab<kQ6Tokens> stage_buf[2];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -675,7 +647,7 @@ void swizzled_q6_k_prefill_kernel(Q6KMultiTarget tgt,
     } else if (global_rt < tgt.rt0 + tgt.rt1) {
         cur_ql = tgt.s1.ql_swiz; cur_qh = tgt.s1.qh_swiz; cur_sc = tgt.s1.sc_swiz; cur_d = tgt.s1.d_swiz;
         cur_y = tgt.y1; local_rt = global_rt - tgt.rt0; cur_rows = tgt.s1.rows;
-    } else if (global_rt < total_rt) {
+    } else if (FullRows || global_rt < total_rt) {
         cur_ql = tgt.s2.ql_swiz; cur_qh = tgt.s2.qh_swiz; cur_sc = tgt.s2.sc_swiz; cur_d = tgt.s2.d_swiz;
         cur_y = tgt.y2; local_rt = global_rt - tgt.rt0 - tgt.rt1; cur_rows = tgt.s2.rows;
     }
@@ -696,8 +668,8 @@ void swizzled_q6_k_prefill_kernel(Q6KMultiTarget tgt,
         __syncthreads();
         if (sb + 1 < num_sb) stage(sb + 1);
         const auto& slab = stage_buf[sb & 1];
-        if (cur_ql != nullptr) {
-            const size_t tile_sb = static_cast<size_t>(local_rt) * num_sb + sb;
+        if (FullRows || cur_ql != nullptr) {
+            const Index tile_sb = static_cast<Index>(local_rt) * num_sb + sb;
             const uint32_t d_pair = cur_d[tile_sb * 8 + g];
             const float d_sup0 = fp16_bits_to_f32(static_cast<uint16_t>(d_pair & 0xFFFFu));
             const float d_sup1 = fp16_bits_to_f32(static_cast<uint16_t>(d_pair >> 16));
@@ -708,9 +680,9 @@ void swizzled_q6_k_prefill_kernel(Q6KMultiTarget tgt,
                 sb_acc[mt][0] = sb_acc[mt][1] = sb_acc[mt][2] = sb_acc[mt][3] = 0.0f;
             }
 
-            #pragma unroll 1
+            #pragma unroll pair_unroll
             for (int p = 0; p < 8; ++p) {
-                const size_t pair_idx = tile_sb * 8 + p;
+                const Index pair_idx = tile_sb * 8 + p;
                 const uint2 ql     = cur_ql[pair_idx * 32 + lane];
                 const uint32_t qh  = cur_qh[pair_idx * 32 + lane];
                 const uint32_t sc4 = cur_sc[pair_idx * 8 + g];
@@ -754,7 +726,7 @@ void swizzled_q6_k_prefill_kernel(Q6KMultiTarget tgt,
 
     }
 
-    if (cur_ql != nullptr) {
+    if (FullRows || cur_ql != nullptr) {
         const int r0 = local_rt * 16 + g;
         const int r1 = r0 + 8;
         #pragma unroll
@@ -762,12 +734,12 @@ void swizzled_q6_k_prefill_kernel(Q6KMultiTarget tgt,
             const int m0 = m_warp + 8 * mt + 2 * t;
             const int m1 = m0 + 1;
             if (m0 < M) {
-                cur_y[static_cast<size_t>(m0) * cur_rows + r0] = acc[mt][0];
-                cur_y[static_cast<size_t>(m0) * cur_rows + r1] = acc[mt][2];
+                cur_y[static_cast<Index>(m0) * cur_rows + r0] = acc[mt][0];
+                cur_y[static_cast<Index>(m0) * cur_rows + r1] = acc[mt][2];
             }
             if (m1 < M) {
-                cur_y[static_cast<size_t>(m1) * cur_rows + r0] = acc[mt][1];
-                cur_y[static_cast<size_t>(m1) * cur_rows + r1] = acc[mt][3];
+                cur_y[static_cast<Index>(m1) * cur_rows + r0] = acc[mt][1];
+                cur_y[static_cast<Index>(m1) * cur_rows + r1] = acc[mt][3];
             }
         }
     }
@@ -816,7 +788,13 @@ static void launch_q6k_from_float(const Q6KMultiTarget& tgt, SfQ8_1* d_q8, int q
         dim3 qgrid(cols / 32, (M + kQ6Tokens - 1) / kQ6Tokens);
         quantize_q6_prefill_kernel<kQ6Tokens><<<qgrid, kQ6Tokens * 4, 0, stream>>>(src, slabs, cols, M);
         dim3 grid((total_rt + kQ6NWarps - 1) / kQ6NWarps, qgrid.y);
-        swizzled_q6_k_prefill_kernel<<<grid, kQ6Threads, 0, stream>>>(tgt, slabs, cols, M);
+        // QKV and GDN input projections fit signed 32-bit indices for both
+        // the packed weights and all kWorkspaceChunkM output rows.
+        if (cols == 2048 && total_rt <= 1024 && total_rt % kQ6NWarps == 0) {
+            swizzled_q6_k_prefill_kernel<true><<<grid, kQ6Threads, 0, stream>>>(tgt, slabs, cols, M);
+        } else {
+            swizzled_q6_k_prefill_kernel<false><<<grid, kQ6Threads, 0, stream>>>(tgt, slabs, cols, M);
+        }
         return;
     }
     launch_quantize_q8_1(src, d_q8, M, cols, stream);
@@ -2228,6 +2206,26 @@ void launch_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
             launch_hc8_with_prequant(W, ws.q8_act, num_kb, y_chunk, cur_m, stream);
         }
     }
+}
+
+GdnQ6Projection prepare_gdn_q6_projection(const LinearWeight& w, int M,
+                                          const GemmWeightCache* cache, void* workspace) {
+    using namespace gemm_internal;
+    if (!workspace || !cache || M <= 32 || M > kWorkspaceChunkM ||
+        w.dtype != TensorDType::Q6_K || w.cols != kGdnValueDim || w.rows != kHiddenSize) return {};
+    const auto* swiz = cache->find_q6k(w.data);
+    if (!swiz) return {};
+    return {reinterpret_cast<Q6ActSlab<kQ6Tokens>*>(make_workspace_view(workspace).q8_act), swiz};
+}
+
+void launch_gdn_q6_projection(GdnQ6Projection input, float* y, int M, cudaStream_t stream) {
+    using namespace gemm_internal;
+    Q6KMultiTarget tgt{};
+    tgt.s0 = *input.weight;
+    tgt.rt0 = tgt.s0.rows / 16;
+    tgt.y0 = y;
+    const dim3 grid((tgt.rt0 + kQ6NWarps - 1) / kQ6NWarps, (M + kQ6Tokens - 1) / kQ6Tokens);
+    swizzled_q6_k_prefill_kernel<false><<<grid, kQ6Threads, 0, stream>>>(tgt, input.slabs, tgt.s0.cols, M);
 }
 
 void launch_linear_pair(const LinearWeight& W0, float* d_y0,

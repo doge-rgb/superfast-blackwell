@@ -555,15 +555,32 @@ void emit_target_prefill_chunk(
                 lw.gdn.attn_gate, buf.d_z_or_gated,
                 buf.d_mixed, chunk_len, gemm_cache, gemm_ws, stream);
 
+            const auto projection = kernels::prepare_gdn_q6_projection(
+                lw.gdn.ssm_out, chunk_len, gemm_cache, gemm_ws);
             kernels::launch_gdn_prefill(
                 lw.gdn, gdn_ord++, attn_pool, slot, pos0, chunk_len,
                 buf.d_mixed, buf.d_qkv_or_qfull, buf.d_z_or_gated,
-                buf.d_gdn_y, stream);
+                buf.d_gdn_y, stream, projection.slabs);
 
-            kernels::launch_linear(
-                lw.gdn.ssm_out, buf.d_gdn_y, buf.d_block_out,
-                chunk_len, gemm_cache, gemm_ws, stream);
+            if (projection.slabs) {
+                kernels::launch_gdn_q6_projection(projection, buf.d_block_out, chunk_len, stream);
+            } else {
+                kernels::launch_linear(
+                    lw.gdn.ssm_out, buf.d_gdn_y, buf.d_block_out,
+                    chunk_len, gemm_cache, gemm_ws, stream);
+            }
         } else {
+            // Only KV and indexer state survive the last layer of an
+            // intermediate chunk. DFlash2 taps are already gathered above.
+            if (l == kNumLayers - 1 && !eval_last_token_head) {
+                kernels::launch_linear_pair(
+                    lw.qsa.attn_k, buf.d_qsa_k, lw.qsa.attn_v, buf.d_qsa_v,
+                    buf.d_mixed, chunk_len, gemm_cache, gemm_ws, stream);
+                kernels::launch_qsa_prefill(
+                    lw.qsa, qsa_ord, attn_pool, slot, pos0, chunk_len,
+                    buf.d_mixed, nullptr, buf.d_qsa_k, buf.d_qsa_v, nullptr, stream);
+                break;
+            }
             kernels::launch_linear_triple(
                 lw.qsa.attn_q, buf.d_qkv_or_qfull,
                 lw.qsa.attn_k, buf.d_qsa_k,

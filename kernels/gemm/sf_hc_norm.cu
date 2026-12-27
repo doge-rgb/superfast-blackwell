@@ -759,25 +759,23 @@ void hc_narrow_write_norm_inject_kernel(
 
 // Fused 4-Stream gr_write + RMSNorm + BF16 Inject [4, 8192] + Row-Scaled FP16 Quantize in ONE Single Pass (M >= 48)!
 // Eliminates 2 extra kernel launches and 2 full DRAM re-reads of ws.hc_xn [M, 8192] + 3x redundant prev_block_out reads!
-__global__ __launch_bounds__(256)
-void hc_fused_write_norm_inj_f16_kernel(float* __restrict__ R_inout,
-                                        const float* __restrict__ prev_block_out,
-                                        const float* __restrict__ prev_inject,
-                                        const float* __restrict__ norm_w_f32,
-                                        float* __restrict__ out_xn,
-                                        bool save_rms_only,
-                                        uint32_t* __restrict__ out_f16x2,
-                                        float* __restrict__ out_row_scale,
-                                        bool emit_f16,
-                                        const uint16_t* __restrict__ inj_bf16,
-                                        float* __restrict__ out_inj,
-                                        int M) {
+template<bool WriteAndInject>
+__device__ __forceinline__
+void hc_write_norm_inj_row(float* __restrict__ R_inout,
+                           const float* __restrict__ prev_block_out,
+                           const float* __restrict__ prev_inject,
+                           const float* __restrict__ norm_w_f32,
+                           float* __restrict__ out_xn,
+                           bool save_rms_only,
+                           uint32_t* __restrict__ out_f16x2,
+                           float* __restrict__ out_row_scale,
+                           bool emit_f16,
+                           const uint16_t* __restrict__ inj_bf16,
+                           float* __restrict__ out_inj,
+                           int m) {
     __shared__ float smem_red[5][8]; // [0..3] = stream sq or inj dot0..3; [4] = row amax
     __shared__ float smem_inv_rms[4];
     __shared__ float smem_f16_inv;
-
-    const int m = static_cast<int>(blockIdx.x);
-    if (m >= M) return;
 
     const int tid  = static_cast<int>(threadIdx.x); // 0..255
     const int warp = tid >> 5;
@@ -787,21 +785,7 @@ void hc_fused_write_norm_inj_f16_kernel(float* __restrict__ R_inout,
     float* r_base  = R_inout + static_cast<size_t>(m) * kHcDim;
     float* xn_base = out_xn  + static_cast<size_t>(m) * kHcDim;
 
-    const bool do_write = (prev_block_out != nullptr && prev_inject != nullptr);
-    float4 b0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 b1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-    if (do_write) {
-        const float* bo_row = prev_block_out + static_cast<size_t>(m) * kHiddenSize + off;
-        b0 = *reinterpret_cast<const float4*>(bo_row);
-        b1 = *reinterpret_cast<const float4*>(bo_row + 4);
-        const float* pi = prev_inject + m * kHcCount;
-        g0 = 2.0f * fast_sigmoid(pi[0] * 0.25f);
-        g1 = 2.0f * fast_sigmoid(pi[1] * 0.25f);
-        g2 = 2.0f * fast_sigmoid(pi[2] * 0.25f);
-        g3 = 2.0f * fast_sigmoid(pi[3] * 0.25f);
-    }
-
+    const bool do_write = WriteAndInject || (prev_block_out != nullptr && prev_inject != nullptr);
     float4 s0_0 = *reinterpret_cast<const float4*>(r_base + 0 * kHiddenSize + off);
     float4 s0_1 = *reinterpret_cast<const float4*>(r_base + 0 * kHiddenSize + off + 4);
     float4 s1_0 = *reinterpret_cast<const float4*>(r_base + 1 * kHiddenSize + off);
@@ -812,6 +796,17 @@ void hc_fused_write_norm_inj_f16_kernel(float* __restrict__ R_inout,
     float4 s3_1 = *reinterpret_cast<const float4*>(r_base + 3 * kHiddenSize + off + 4);
 
     if (do_write) {
+        const float* bo_row = prev_block_out + static_cast<size_t>(m) * kHiddenSize + off;
+        const float4 b0 = *reinterpret_cast<const float4*>(bo_row);
+        const float4 b1 = *reinterpret_cast<const float4*>(bo_row + 4);
+        const float* pi = prev_inject + m * kHcCount;
+        // Evaluate the four stream gates in parallel and broadcast them.
+        const float gate = 2.0f * fast_sigmoid(pi[lane & 3] * 0.25f);
+        const float g0 = __shfl_sync(0xffffffffu, gate, 0);
+        const float g1 = __shfl_sync(0xffffffffu, gate, 1);
+        const float g2 = __shfl_sync(0xffffffffu, gate, 2);
+        const float g3 = __shfl_sync(0xffffffffu, gate, 3);
+
         s0_0.x += b0.x * g0; s0_0.y += b0.y * g0; s0_0.z += b0.z * g0; s0_0.w += b0.w * g0;
         s0_1.x += b1.x * g0; s0_1.y += b1.y * g0; s0_1.z += b1.z * g0; s0_1.w += b1.w * g0;
         hc_store8(r_base + 0 * kHiddenSize + off, s0_0, s0_1);
@@ -830,8 +825,12 @@ void hc_fused_write_norm_inj_f16_kernel(float* __restrict__ R_inout,
     }
 
     auto sq8 = [](float4 a, float4 b) -> float {
-        return (a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w) +
-               (b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w);
+        // Fix the first rounding point even when the load order changes.
+        auto sq = [](float4 x) {
+            const float xy = __fmaf_rn(x.y, x.y, __fmul_rn(x.x, x.x));
+            return __fmaf_rn(x.w, x.w, __fmaf_rn(x.z, x.z, xy));
+        };
+        return sq(a) + sq(b);
     };
     const float q0 = warp_reduce_sum(sq8(s0_0, s0_1));
     const float q1 = warp_reduce_sum(sq8(s1_0, s1_1));
@@ -873,7 +872,7 @@ void hc_fused_write_norm_inj_f16_kernel(float* __restrict__ R_inout,
     norm_store(s2_0, s2_1, smem_inv_rms[2], 2, amax);
     norm_store(s3_0, s3_1, smem_inv_rms[3], 3, amax);
 
-    const bool do_bf16_inj = (out_inj != nullptr && inj_bf16 != nullptr);
+    const bool do_bf16_inj = WriteAndInject || (out_inj != nullptr && inj_bf16 != nullptr);
     float d_inj[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (do_bf16_inj) {
         auto dot_bf16_8 = [](const uint16_t* wp, float4 a, float4 b) -> float {
@@ -953,6 +952,18 @@ void hc_fused_write_norm_inj_f16_kernel(float* __restrict__ R_inout,
             store_f16_8(2, s2_0, s2_1);
             store_f16_8(3, s3_0, s3_1);
         }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void hc_fused_write_norm_inj_f16_kernel(
+        float* __restrict__ residual, const float* __restrict__ prev, const float* __restrict__ gates, const float* __restrict__ norm,
+        float* __restrict__ xn, bool save_rms_only, uint32_t* __restrict__ packed, float* __restrict__ scales, bool emit_f16,
+        const uint16_t* __restrict__ inj, float* __restrict__ out_inj, int M) {
+    const int m = blockIdx.x;
+    if (m < M) {
+        hc_write_norm_inj_row<false>(residual, prev, gates, norm, xn, save_rms_only,
+                                    packed, scales, emit_f16, inj, out_inj, m);
     }
 }
 
@@ -1178,18 +1189,18 @@ __global__ void hc_pack_lo_kernel(float* __restrict__ lo, int M,
 }
 
 // Wide HC8 projection. Each warp owns sixteen independent weight rows
-// and keeps their full reduction in register order. The four warps share
+// and keeps their full reduction in register order. The warps share
 // a double-buffered 64-column FP16 activation slab, using a bank swizzle for
 // the uint2 loads. No FP16 weight expansion is written to shared memory.
-template <int Tokens>
-__global__ __launch_bounds__(128)
-void hc8_down_tc_hmma_kernel(const int8_t* __restrict__ down_codes,
-                             const uint16_t* __restrict__ down_scales,
-                             int srow,
-                             const uint32_t* __restrict__ xn_f16x2,
-                             const float* __restrict__ xn_row_scale,
-                             float* __restrict__ out_lo,
-                             int M) {
+template<int Tokens, int Warps>
+__device__ __forceinline__
+void hc8_down_tc_tile(const int8_t* __restrict__ down_codes,
+                      const uint16_t* __restrict__ down_scales,
+                      int srow,
+                      const uint32_t* __restrict__ xn_f16x2,
+                      const float* __restrict__ xn_row_scale,
+                      float* __restrict__ out_lo,
+                      int M, int x, int y) {
     constexpr int Kw = 64;
     constexpr int Half = Kw / 2;
     constexpr int KT = kHcDim / Kw;
@@ -1198,14 +1209,14 @@ void hc8_down_tc_hmma_kernel(const int8_t* __restrict__ down_codes,
     __shared__ __align__(128) uint32_t a[2][Tokens][Half];
     const int tid = threadIdx.x, lane = tid & 31;
     const int g = lane >> 2, c = lane & 3;
-    const int m0 = blockIdx.y * Tokens;
-    const int r = blockIdx.x * 64 + (tid >> 5) * 16 + g;
+    const int m0 = y * Tokens;
+    const int r = x * (Warps * 16) + (tid >> 5) * 16 + g;
     const auto* w = down_codes + r * kHcDim;
     const auto* scale = down_scales + r * srow;
 
     auto stage = [&](int t) {
         #pragma unroll
-        for (int i = tid; i < Tokens * Vectors; i += 128) {
+        for (int i = tid; i < Tokens * Vectors; i += Warps * 32) {
             const int m = i / Vectors, off = (i % Vectors) * 4;
             const int src = m0 + m < M ? m0 + m : m0;
             cp_async16_cg(&a[t & 1][m][off ^ ((m & 3) << 3)], xn_f16x2 + src * (kHcDim / 2) + t * Half + off);
@@ -1241,6 +1252,37 @@ void hc8_down_tc_hmma_kernel(const int8_t* __restrict__ down_codes,
                 out_lo[m * kHcLowRank + r + 8] = fast_silu(acc[j][i+2] * s);
             }
         }
+    }
+}
+
+template<int Tokens>
+__global__ __launch_bounds__(128)
+void hc8_down_tc_hmma_kernel(const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales, int stride,
+                             const uint32_t* __restrict__ packed, const float* __restrict__ row_scale, float* __restrict__ lo, int M) {
+    hc8_down_tc_tile<Tokens, 4>(codes, scales, stride, packed, row_scale, lo, M, blockIdx.x, blockIdx.y);
+}
+
+// Two 128-channel blocks per 32 rows. At 1,536 rows that leaves room for
+// normalization work beside two projection blocks on each of the 48 SMs.
+constexpr int kHcDownRows = 32;
+constexpr int kHcWaveRows = 1536;
+__global__ __launch_bounds__(256)
+void hc8_prefill_kernel(
+        float* residual, const float* prev, const float* gates, const float* norm,
+        float* inv, uint32_t* packed, float* scales, const uint16_t* inj, float* out_inj,
+        const int8_t* codes, const uint16_t* down_scale, int stride, float* lo,
+        int start, int previous, int down_blocks) {
+    const int block = blockIdx.x;
+    if (block < down_blocks) {
+        // The preceding launch finished these rows. Read the newest first.
+        const int tile = down_blocks - 1 - block;
+        hc8_down_tc_tile<kHcDownRows, 8>(
+            codes, down_scale, stride, packed + previous * (kHcDim / 2),
+            scales + previous, lo + previous * kHcLowRank, start - previous,
+            tile % 2, tile / 2);
+    } else {
+        hc_write_norm_inj_row<true>(residual, prev, gates, norm, inv, true, packed,
+                                    scales, true, inj, out_inj, start + block - down_blocks);
     }
 }
 
@@ -1444,11 +1486,34 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
         uint32_t* d_xn_f16         = reinterpret_cast<uint32_t*>(ws.f16_act);
         const bool save_rms_only = shape >= 512 && use_tc_down && use_tc_up &&
             (use_bf16_inj || !out_inj_chk || !hc.inj_hc8.data);
+        const bool overlap = save_rms_only && cur_m == kWorkspaceChunkM &&
+            use_bf16_inj && out_inj_chk && bo_chk && inj_chk;
         (void)need_q8_xn;
 
         // The short and wide projections have different injection dot
         // orders. Select using the request shape even in a packed batch.
-        if (shape >= 4 && shape < 48 && use_hc8_down) {
+        if (overlap) {
+            // Each launch writes one region and projects the previous region.
+            // The stream orders their handoff without any device-side polling.
+            const auto* inj = static_cast<const uint16_t*>(hc.inj_bf16.data);
+            hc_fused_write_norm_inj_f16_kernel<<<kHcWaveRows, 256, 0, stream>>>(
+                r_chunk, bo_chk, inj_chk, hc.norm_f32, ws.hc_xn, true,
+                d_xn_f16, ws.f16_row_scale, true, inj, out_inj_chk, kHcWaveRows);
+            int previous = 0;
+            for (int start = kHcWaveRows; ; ) {
+                const int rows = min(cur_m - start, kHcWaveRows);
+                const int tiles = (start - previous + kHcDownRows - 1) / kHcDownRows;
+                const int down_blocks = 2 * tiles;
+                hc8_prefill_kernel<<<rows + down_blocks, 256, 0, stream>>>(
+                    r_chunk, bo_chk, inj_chk, hc.norm_f32, ws.hc_xn, d_xn_f16,
+                    ws.f16_row_scale, inj, out_inj_chk,
+                    static_cast<const int8_t*>(hc.down_hc8.data), hc.down_hc8.hc8_scale,
+                    hc.down_hc8.srow, ws.hc_lo, start, previous, down_blocks);
+                if (!rows) break;
+                previous = start;
+                start += rows;
+            }
+        } else if (shape >= 4 && shape < 48 && use_hc8_down) {
             hc_narrow_write_norm_inject_kernel<<<cur_m, 1024, 0, stream>>>(
                 r_chunk, bo_chk, inj_chk, hc.norm_f32, ws.hc_xn,
                 reinterpret_cast<uint4*>(d_xn_f16), ws.f16_row_scale,
@@ -1496,10 +1561,12 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
                     static_cast<const int8_t*>(hc.up_hc8.data));
             }
         } else if (use_tc_down) {
-            dim3 down_grid(kHcLowRank / 64, (cur_m + 63) / 64);
-            hc8_down_tc_hmma_kernel<64><<<down_grid, 128, 0, stream>>>(
-                static_cast<const int8_t*>(hc.down_hc8.data), hc.down_hc8.hc8_scale, hc.down_hc8.srow,
-                d_xn_f16, ws.f16_row_scale, ws.hc_lo, cur_m);
+            if (!overlap) {
+                dim3 down_grid(kHcLowRank / 64, (cur_m + 63) / 64);
+                hc8_down_tc_hmma_kernel<64><<<down_grid, 128, 0, stream>>>(
+                    static_cast<const int8_t*>(hc.down_hc8.data), hc.down_hc8.hc8_scale, hc.down_hc8.srow,
+                    d_xn_f16, ws.f16_row_scale, ws.hc_lo, cur_m);
+            }
         } else if (shape == 1 && use_hc8_down && use_hc8_up) {
             const bool paired = cur_m >= 16 && cur_m <= 32;
             dim3 down_grid(paired ? kHcLowRank / 8 : kHcLowRank / 4,

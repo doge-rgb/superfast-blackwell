@@ -204,10 +204,28 @@ inline void launch_gdn_sequence(const GdnLayerWeights& w, int gdn_layer_idx, Att
     launch_gdn_recurrent(w, gdn_layer_idx, pool, d_mixed, d_qkv, d_z, d_y_out, meta, stream);
 }
 
+namespace gemm_internal {
+template<int Tokens> struct Q6ActSlab;
+struct SwizzledQ6_K;
+}
+
+// A nonempty projection lets the GDN epilogue write straight into the
+// existing GEMM workspace. Consume it before reusing that workspace.
+struct GdnQ6Projection {
+    gemm_internal::Q6ActSlab<64>* slabs = nullptr;
+    const gemm_internal::SwizzledQ6_K* weight = nullptr;
+};
+GdnQ6Projection prepare_gdn_q6_projection(const LinearWeight& w, int M,
+                                          const GemmWeightCache* cache, void* workspace);
+void launch_gdn_q6_projection(GdnQ6Projection input, float* y, int M, cudaStream_t stream);
+
+// With slabs supplied, d_y_out is recurrence scratch and the normalized,
+// gated result is quantized directly into slabs.
 // High-throughput Prefill GDN Chunk (`M` contiguous tokens of `slot` starting at `pos0`, mutating `slot`'s state directly)
 void launch_gdn_prefill(const GdnLayerWeights& w, int gdn_layer_idx, AttnStatePool* pool, int slot, int pos0, int M,
                         const float* d_mixed, const float* d_qkv, const float* d_z,
-                        float* d_y_out, cudaStream_t stream);
+                        float* d_y_out, cudaStream_t stream,
+                        gemm_internal::Q6ActSlab<64>* slabs = nullptr);
 
 // 2. QSA (Qwen Sparse GQA Attention + Block-4 Indexer) Sequence Mixer (`qsa_layer_idx` in 0..9)
 //    Inputs already projected by the GEMM kernels:
@@ -224,6 +242,7 @@ void launch_qsa_attention(const QsaLayerWeights& w, int qsa_layer_idx, AttnState
                           float* d_gated_out, const VerifyTreeMeta& meta, cudaStream_t stream);
 
 // High-throughput Prefill QSA Chunk (`M` contiguous tokens of `slot` starting at `pos0`, Tensor Core Flash-Attention + Indexer pool)
+// A null d_gated_out updates only the paged KV and indexer state. d_q_full may then be null.
 void launch_qsa_prefill(const QsaLayerWeights& w, int qsa_layer_idx, AttnStatePool* pool, int slot, int pos0, int M,
                         const float* d_mixed, const float* d_q_full, const float* d_k, const float* d_v,
                         float* d_gated_out, cudaStream_t stream);

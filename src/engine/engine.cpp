@@ -1571,8 +1571,10 @@ struct Engine::Impl {
                 if (slot_df2 && slot_sfx &&
                     (!std::isfinite(st.req.sampling.temperature) || st.req.sampling.temperature <= 0.25f)) {
                     SuffixBranchProposal peek{};
+                    const int min_match = TreePlanner::suffix_skip_threshold(
+                        slot_b, cfg_.spec_max_chain, st.req.sampling.temperature);
                     if (st.suffix.propose_branches(16, 1, &peek) > 0 &&
-                        peek.match_len >= 6 && peek.length >= 8) {
+                        peek.match_len >= min_match && peek.length >= 8) {
                         skip_df2_for_sfx_lockon = true;
                     }
                 }
