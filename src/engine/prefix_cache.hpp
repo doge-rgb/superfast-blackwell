@@ -22,11 +22,12 @@
 namespace sf {
 
 struct PrefixMatchResult {
-    int32_t target_argmax  = -1;  // Full-vocabulary target result from this exact checkpoint
+    int32_t target_argmax  = -1;    // Full-vocabulary target result from this exact checkpoint
     bool    hit            = false;
     int     cache_slot     = -1;
     int32_t matched_len    = 0;     // Number of prompt tokens restored (`1 <= matched_len <= prompt_len`)
     bool    has_head_mixed = false; // True when `matched_len == prompt_len` and `d_head_mixed_out` was restored!
+    bool    deferred_copy  = false; // True when full-hit GPU slot state copy was deferred until after Token #1 TTFT!
 };
 
 class PrefixCheckpointCache {
@@ -95,7 +96,8 @@ public:
         kernels::AttnStatePool* attn_pool,
         float* d_ple_hist_all,   // [total_slots, kHcDim * kPleHistoryRows]
         float* d_head_mixed_out, // [kHiddenSize] (populated when matched_len == prompt_len)
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool allow_defer_exact_argmax = false
     ) {
         PrefixMatchResult res{};
         if (num_slots_ <= 0 || !prompt_tokens || prompt_len <= 1 || !attn_pool) {
@@ -134,6 +136,20 @@ public:
         Entry& hit = entries_[static_cast<size_t>(best_idx)];
         hit.last_tick = ++tick_;
 
+        // Fast path for exact deterministic full-prompt cache hits: emit verified `target_argmax` first
+        // so streaming Token #1 TTFT avoids waiting behind 63 MiB of GDN/DFlash2/PLE state D2D copies!
+        if (allow_defer_exact_argmax && best_len == prompt_len &&
+            hit.has_head_mixed && hit.target_argmax >= 0) {
+            total_hit_tokens_ += static_cast<uint64_t>(best_len);
+            res.hit            = true;
+            res.cache_slot     = hit.cache_slot;
+            res.matched_len    = best_len;
+            res.has_head_mixed = true;
+            res.target_argmax  = hit.target_argmax;
+            res.deferred_copy  = true;
+            return res;
+        }
+
         if (!kernels::attn_slot_copy_prefix(attn_pool, dst_active_slot, hit.cache_slot, best_len, stream)) {
             return res;
         }
@@ -166,6 +182,32 @@ public:
         res.has_head_mixed = restored_head;
         if (restored_head) res.target_argmax = hit.target_argmax;
         return res;
+    }
+
+    bool complete_deferred_restore(
+        int cache_slot,
+        int32_t matched_len,
+        int dst_active_slot,
+        kernels::AttnStatePool* attn_pool,
+        float* d_ple_hist_all,
+        cudaStream_t stream
+    ) {
+        if (!attn_pool || cache_slot < slot_begin_ || cache_slot >= slot_begin_ + num_slots_ || matched_len <= 0) {
+            return false;
+        }
+        if (!kernels::attn_slot_copy_prefix(attn_pool, dst_active_slot, cache_slot, matched_len, stream)) {
+            return false;
+        }
+        if (d_ple_hist_all != nullptr) {
+            constexpr size_t kPleSlotFloats = static_cast<size_t>(kHcDim) * static_cast<size_t>(kPleHistoryRows);
+            const float* src_ple = d_ple_hist_all + static_cast<size_t>(cache_slot) * kPleSlotFloats;
+            float*       dst_ple = d_ple_hist_all + static_cast<size_t>(dst_active_slot) * kPleSlotFloats;
+            if (cudaMemcpyAsync(dst_ple, src_ple, kPleSlotFloats * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // Read-only O(1) peek of longest strict prefix checkpoint length `< prompt_len` (0 if none)

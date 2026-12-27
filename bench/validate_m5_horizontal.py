@@ -84,16 +84,19 @@ def check_comparison(path, batches, reference, counts):
     return comparison["errors"]
 
 
-def validate(results: Path, baseline: Path) -> dict:
-    """Validate smoke, both portable pairings and the two full-suite comparisons."""
+def validate(results: Path, baseline: Path, q8_baseline: Path | None = None) -> dict:
+    """Validate smoke, all BF16 and MLX-8bit pairings, and full-suite comparisons."""
     try:
+        q8_dir = q8_baseline or (results / "m5_max_128g_q8")
         probe = read_run(results / "blackwell-smoke.json", "smoke", None)["smoke"]["requests"][0]
         if probe["completion_tokens"] != 16 or probe["output"]["reasoning_content"]:
             raise ValueError("Unexpected smoke response")
         checks = {"smoke": dict(batches=1, requests=1, completion_tokens=probe["completion_tokens"])}
-        for suite, size, count, refs in (("portable", 23, 45, ("mtp", "tree")),
-                                         ("c16", 2, 32, ("c16",)),
-                                         ("long128", 3, 3, ("tree128",))):
+        for suite, size, count, refs, q8_ref in (
+            ("portable", 23, 45, ("mtp", "tree"), "q8_portable"),
+            ("c16", 2, 32, ("c16",), "q8_c16"),
+            ("long128", 3, 3, ("tree128",), "q8_long128"),
+        ):
             batches = read_run(results / f"blackwell-{suite}.json", suite, "dflash2-tree")
             if len(batches) != size or sum(len(b["requests"]) for b in batches.values()) != count:
                 raise ValueError(f"Incomplete {suite} run")
@@ -109,6 +112,13 @@ def validate(results: Path, baseline: Path) -> dict:
                 if suite != "portable":
                     path = results / f"compare-{suite}.json"
                     check["errors"] = check_comparison(path, batches, reference, counts)
+
+            q8_batches = read_run(q8_dir / f"{q8_ref}.json", suite, "dflash2-tree")
+            if len(q8_batches) != size:
+                raise ValueError(f"Incomplete {q8_ref} reference")
+            check[f"vs_{q8_ref}"] = q8_counts = pair(batches, q8_batches)
+            q8_cmp = results / f"compare-q8-{suite}.json"
+            check["q8_errors"] = check_comparison(q8_cmp, batches, q8_batches, q8_counts)
         return checks
     except (KeyError, IndexError, TypeError, OSError) as exc:
         raise ValueError(f"Missing or malformed benchmark data ({exc})") from exc

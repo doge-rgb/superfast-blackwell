@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "started_utc": "2026-12-27T09:29:32.691707+00:00",
+  "started_utc": "2026-12-27T14:23:43.100968+00:00",
   "tag": "smoke01",
   "suite": "core",
   "smoke": true,
@@ -16,27 +16,27 @@
       "requests": [
         {
           "output": {
-            "content": "# TCP 三次握手与四次挥手详解\n\n---\n\n## 一、",
+            "content": "# TCP 三次握手与四次挥手详解\n\n## 一、前置知识",
             "reasoning_content": ""
           },
-          "output_sha256": "5b99056edc7fad4646a9f91ff8644cb9dee81227bbe1d221821c679bf6f78264",
+          "output_sha256": "53e10cd5f47e60a02789fa588fc947fcebf8f878d34a478d4b750a9027f06a4c",
           "finish_reason": "length",
           "prompt_tokens": 36,
           "completion_tokens": 16,
           "cached_tokens": 0,
           "chunks": 16,
-          "ttft_s": 0.06318383200050448,
-          "e2e_s": 0.17475330799788935,
-          "decode_tps": 135.06430181968778,
+          "ttft_s": 0.05685092100065958,
+          "e2e_s": 0.13628007499937667,
+          "decode_tps": 190.34724743938477,
           "request_sha256": "995806749816ed832f526ce843e51625a3a7264d520a7c026012de5260815cea",
           "messages_sha256": "8beac253579a9e3806071d895f31e1e2e90b3810ef8cbc18c799d716e6df3b9b"
         }
       ],
-      "wall_s": 0.17538487400088343,
-      "wall_tps": 91.22793565378623,
-      "sum_decode_tps": 135.06430181968778,
-      "median_ttft_s": 0.06318383200050448,
-      "p95_ttft_s": 0.06318383200050448
+      "wall_s": 0.13688845899923763,
+      "wall_tps": 116.88348394724137,
+      "sum_decode_tps": 190.34724743938477,
+      "median_ttft_s": 0.05685092100065958,
+      "p95_ttft_s": 0.05685092100065958
     }
   },
   "median_decode_tps": {}

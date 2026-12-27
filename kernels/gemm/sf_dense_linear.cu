@@ -484,6 +484,92 @@ void swizzled_q6_k_multi_mma_kernel(Q6KMultiTarget tgt,
     }
 }
 
+// The two k16 dots have distinct signed scales. Combine them as integers
+// before the single conversion and activation-scale FMA for this k32.
+struct Q6DecodePair {
+    uint2 ql;
+    uint32_t qh, sc;
+
+    __device__ __forceinline__ float4 dot(uint32_t b0, uint32_t b1) const {
+        const uint32_t a0 = center_q6x4((ql.x & 0x0F0F0F0Fu) | ((qh << 4) & 0x30303030u));
+        const uint32_t a1 = center_q6x4(((ql.x >> 4) & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u));
+        const uint32_t a2 = center_q6x4((ql.y & 0x0F0F0F0Fu) | (qh & 0x30303030u));
+        const uint32_t a3 = center_q6x4(((ql.y >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u));
+        int32_t d0[4], d1[4];
+        mma_s8_m16n8k16_zero(d0, a0, a1, b0);
+        mma_s8_m16n8k16_zero(d1, a2, a3, b1);
+        const int s0 = int8_t(sc), s1 = int8_t(sc >> 8);
+        const int s2 = int8_t(sc >> 16), s3 = int8_t(sc >> 24);
+        return make_float4(float(d0[0] * s0 + d1[0] * s2), float(d0[1] * s0 + d1[1] * s2),
+                           float(d0[2] * s1 + d1[2] * s3), float(d0[3] * s1 + d1[3] * s3));
+    }
+};
+
+// The shared-expert down projection consumes the SwiGLU kernel's native
+// SfQ8_1 blocks. One CTA per 16 output channels, one warp per k32 position
+// in both superblocks. The shared float2s keep the two sums independent
+// until the final pair of scale FMAs, regardless of the token count.
+template<int MT>
+__global__ __launch_bounds__(256)
+void swizzled_q6_k_down512_kernel(SwizzledQ6_K w, const SfQ8_1* __restrict__ x,
+                                  int stride, float* __restrict__ y, int M) {
+    static_assert(MT == 1 || MT == 2 || MT == 4);
+    __shared__ float2 dots[MT][8][4][32];
+    __shared__ float2 dx[MT][8][8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int tile = blockIdx.x;
+    Q6DecodePair q[2];
+    #pragma unroll
+    for (int sb = 0; sb < 2; ++sb) {
+        const int p = tile * 16 + sb * 8 + warp;
+        q[sb] = {w.ql_swiz[p * 32 + lane], w.qh_swiz[p * 32 + lane], w.sc_swiz[p * 8 + g]};
+    }
+    const uint32_t d0 = w.d_swiz[tile * 16 + g];
+    const uint32_t d1 = w.d_swiz[tile * 16 + 8 + g];
+    pdl_wait();
+    pdl_launch_dependents();
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        const int m = min(mt * 8 + g, M - 1);
+        const auto* b = x + m * stride + warp;
+        const float4 lo = q[0].dot(b[0].qs[t], b[0].qs[t + 4]);
+        const float4 hi = q[1].dot(b[8].qs[t], b[8].qs[t + 4]);
+        if (!t) dx[mt][warp][g] = make_float2(b[0].d, b[8].d);
+        dots[mt][warp][0][lane] = make_float2(lo.x, hi.x);
+        dots[mt][warp][1][lane] = make_float2(lo.y, hi.y);
+        dots[mt][warp][2][lane] = make_float2(lo.z, hi.z);
+        dots[mt][warp][3][lane] = make_float2(lo.w, hi.w);
+    }
+    __syncthreads();
+
+    // Each consumer warp owns one of the four MMA result components.
+    // The lane's input token (g) differs from its output token (2*t+i).
+    if constexpr (MT == 1) {
+        if (warp >= 4) return;
+    }
+    const int component = warp & 3;
+    const int token = 2 * t + (component & 1);
+    const int r = tile * 16 + g + (component >> 1) * 8;
+    const int shift = (component >> 1) * 16;
+    const float s0 = fp16_bits_to_f32(d0 >> shift);
+    const float s1 = fp16_bits_to_f32(d1 >> shift);
+    #pragma unroll
+    for (int i = 0; i < MT; i += 2) {
+        const int mt = i + (warp >> 2);
+        float a = 0.0f, b = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const float2 v = dots[mt][p][component][lane];
+            const float2 scale = dx[mt][p][token];
+            a = __fmaf_rn(scale.x, v.x, a);
+            b = __fmaf_rn(scale.y, v.y, b);
+        }
+        const int m = mt * 8 + token;
+        if (m < M) y[m * w.rows + r] = __fmaf_rn(s1, b, __fmaf_rn(s0, a, 0.0f));
+    }
+}
+
 // The shared gate/up and attention output have few 16-row tiles.
 // Assign a warp to each 256-column superblock. The first TileCount
 // warps each combine eight tokens in the original superblock FMA order.
@@ -523,39 +609,33 @@ void swizzled_q6_k_decode_kernel(Q6KMultiTarget tgt,
     const float d_sup0 = fp16_bits_to_f32(static_cast<uint16_t>(d_pair & 0xFFFFu));
     const float d_sup1 = fp16_bits_to_f32(static_cast<uint16_t>(d_pair >> 16));
 
+    auto load_pair = [&](int p) {
+        const size_t i = tile_sb * 8 + p;
+        return Q6DecodePair{cur_ql[i * 32 + lane], cur_qh[i * 32 + lane], cur_sc[i * 8 + g]};
+    };
+    // Overlap immutable gate/up weights with the activation pack on
+    // short rows. Avoid extending register lifetimes on the wider grids.
+    constexpr bool read_ahead = Superblocks == 8 && TileCount == 1;
+    Q6DecodePair prefetched[8];
+    if constexpr (read_ahead) {
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) prefetched[p] = load_pair(p);
+    }
     pdl_wait();
     pdl_launch_dependents();
     float sb_acc[TileCount][4] = {};
     #pragma unroll
     for (int p = 0; p < 8; ++p) {
-        const size_t pair_idx = tile_sb * 8 + p;
-        const uint2 ql     = cur_ql[pair_idx * 32 + lane];
-        const uint32_t qh  = cur_qh[pair_idx * 32 + lane];
-        const uint32_t sc4 = cur_sc[pair_idx * 8 + g];
-
-        const int32_t sc0_g  = static_cast<int32_t>(static_cast<int8_t>(sc4 & 0xFFu));
-        const int32_t sc0_g8 = static_cast<int32_t>(static_cast<int8_t>((sc4 >> 8) & 0xFFu));
-        const int32_t sc1_g  = static_cast<int32_t>(static_cast<int8_t>((sc4 >> 16) & 0xFFu));
-        const int32_t sc1_g8 = static_cast<int32_t>(static_cast<int8_t>((sc4 >> 24) & 0xFFu));
-
-        const uint32_t a0_s0 = center_q6x4((ql.x & 0x0F0F0F0Fu) | ((qh << 4) & 0x30303030u));
-        const uint32_t a1_s0 = center_q6x4(((ql.x >> 4) & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u));
-        const uint32_t a0_s1 = center_q6x4((ql.y & 0x0F0F0F0Fu) | (qh & 0x30303030u));
-        const uint32_t a1_s1 = center_q6x4(((ql.y >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u));
+        const auto q = read_ahead ? prefetched[p] : load_pair(p);
         #pragma unroll
         for (int mt = 0; mt < TileCount; ++mt) {
             const uint2 b = act[sb].q[p][mt][lane];
             const float2 dx = *reinterpret_cast<const float2*>(&act[sb].d[p][mt * 8 + 2 * t]);
-            const uint32_t b_s0 = b.x, b_s1 = b.y;
-            const float dx0 = dx.x, dx1 = dx.y;
-            int32_t d0[4], d1[4];
-            mma_s8_m16n8k16_zero(d0, a0_s0, a1_s0, b_s0);
-            mma_s8_m16n8k16_zero(d1, a0_s1, a1_s1, b_s1);
-
-            sb_acc[mt][0] += dx0 * static_cast<float>(d0[0] * sc0_g  + d1[0] * sc1_g);
-            sb_acc[mt][1] += dx1 * static_cast<float>(d0[1] * sc0_g  + d1[1] * sc1_g);
-            sb_acc[mt][2] += dx0 * static_cast<float>(d0[2] * sc0_g8 + d1[2] * sc1_g8);
-            sb_acc[mt][3] += dx1 * static_cast<float>(d0[3] * sc0_g8 + d1[3] * sc1_g8);
+            const float4 v = q.dot(b.x, b.y);
+            sb_acc[mt][0] += dx.x * v.x;
+            sb_acc[mt][1] += dx.y * v.y;
+            sb_acc[mt][2] += dx.x * v.z;
+            sb_acc[mt][3] += dx.y * v.w;
         }
     }
     #pragma unroll
@@ -856,6 +936,13 @@ static void launch_q6k_multi_target(const Q6KMultiTarget& tgt, const SfQ8_1* d_q
     const int total_rt = tgt.rt0 + tgt.rt1 + tgt.rt2;
     if (total_rt <= 0 || M <= 0) return;
 
+    if (cols == 512 && M <= 32 && total_rt == tgt.rt0) {
+        const auto kernel = M <= 8 ? swizzled_q6_k_down512_kernel<1>
+                          : M <= 16 ? swizzled_q6_k_down512_kernel<2>
+                                    : swizzled_q6_k_down512_kernel<4>;
+        launch_pdl(total_rt, 256, stream, kernel, tgt.s0, d_q8, q8_row_stride, tgt.y0, M);
+        return;
+    }
     if (M <= 8) {
         if (total_rt <= 64) {
             dim3 grid(total_rt, 1);
@@ -1293,6 +1380,7 @@ __device__ __forceinline__ uint4 pack_draft_bf16(float4 v) {
                       *reinterpret_cast<const uint32_t*>(&c), *reinterpret_cast<const uint32_t*>(&d));
 }
 
+template<int MT>
 __global__ __launch_bounds__(32)
 void draft_bf16_mma8_kernel(const uint4* __restrict__ w, const float* __restrict__ x,
                             float* __restrict__ y, int cols, int M) {
@@ -1301,34 +1389,46 @@ void draft_bf16_mma8_kernel(const uint4* __restrict__ w, const float* __restrict
     const int lane = threadIdx.x;
     const int g = lane >> 2;
     const int c = lane & 3;
-    const int m = min(g, M - 1);
-    float acc[4] = {};
-    constexpr int steps = 16;
+    float acc[MT][4] = {};
+    // The draft cache only accepts K=2048. Bound the activation staging
+    // to 16 fragments per lane while sharing W across both token tiles.
+    constexpr int steps = 16 / MT;
     for (int base = 0; base < cols / 16; base += steps) {
-        uint4 w4[steps], x4[steps];
+        uint4 w4[steps], x4[MT][steps];
         #pragma unroll
         for (int i = 0; i < steps; ++i) {
             const int kb = base + i;
             const int k = kb * 16 + c * 4;
             w4[i] = w[(blockIdx.x * (cols / 16) + kb) * 32 + lane];
-            x4[i] = pack_draft_bf16(*reinterpret_cast<const float4*>(x + m * cols + k));
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const int m = min(mt * 8 + g, M - 1);
+                x4[mt][i] = pack_draft_bf16(*reinterpret_cast<const float4*>(x + m * cols + k));
+            }
         }
         #pragma unroll
         for (int i = 0; i < steps; ++i) {
-            const uint4 a = w4[i], b = x4[i];
-            mma_bf16_m16n8k16(acc, a.x, a.y, a.z, a.w, b.z, b.w);
-            mma_bf16_m16n8k16(acc, a.x, a.y, a.z, a.w, b.x, b.y);
+            const uint4 a = w4[i];
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const uint4 b = x4[mt][i];
+                mma_bf16_m16n8k16(acc[mt], a.x, a.y, a.z, a.w, b.z, b.w);
+                mma_bf16_m16n8k16(acc[mt], a.x, a.y, a.z, a.w, b.x, b.y);
+            }
         }
     }
     const int r = blockIdx.x * 16 + g;
     const int rows = gridDim.x * 16;
-    if (2 * c < M) {
-        y[2 * c * rows + r] = acc[0];
-        y[2 * c * rows + r + 8] = acc[2];
-    }
-    if (2 * c + 1 < M) {
-        y[(2 * c + 1) * rows + r] = acc[1];
-        y[(2 * c + 1) * rows + r + 8] = acc[3];
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int m = 8 * mt + 2 * c + i;
+            if (m < M) {
+                y[m * rows + r] = acc[mt][i];
+                y[m * rows + r + 8] = acc[mt][i + 2];
+            }
+        }
     }
 }
 
@@ -1773,21 +1873,23 @@ void nvfp4_planes_mma_kernel(const uint8_t* __restrict__ base_ptr,
     }
 }
 
-// A draft block reuses the same eight activation rows across every
-// output warp. Pack their 64-column stages once, directly in MMA B order.
+// One block per (64 columns, eight tokens). Lay out [kb][mt][group][lane]
+// so that each projection can reuse the same coalesced MMA B fragments.
 __global__ void planes_pack8_kernel(const float* __restrict__ x, uint32_t* __restrict__ packed,
                                     float* __restrict__ scales, int cols, int M) {
     pdl_wait();
     pdl_launch_dependents();
-    const int m = threadIdx.x >> 5;
+    const int warp = threadIdx.x >> 5;
+    const int m = blockIdx.y * 8 + warp;
     const int lane = threadIdx.x & 31;
     const int kb = blockIdx.x;
+    const int stage = kb * gridDim.y + blockIdx.y;
     const float2 v = *reinterpret_cast<const float2*>(x + min(m, M - 1) * cols + kb * 64 + 2 * lane);
     const float amax = warp_reduce_max(fmaxf(fabsf(v.x), fabsf(v.y)));
     const float inv = amax > 0.0f ? 2048.0f / amax : 0.0f;
-    if (lane == 0) scales[kb * 8 + m] = amax > 0.0f ? amax * (1.0f / 2048.0f) : 1.0f;
+    if (lane == 0) scales[stage * 8 + warp] = amax > 0.0f ? amax * (1.0f / 2048.0f) : 1.0f;
     const __half2_raw h = __floats2half2_rn(v.x * inv, v.y * inv);
-    const int idx = kb * 256 + (lane >> 3) * 64 + m * 8 + (lane & 7);
+    const int idx = stage * 256 + (lane >> 3) * 64 + warp * 8 + (lane & 7);
     packed[idx] = static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);
 }
 
@@ -1809,6 +1911,28 @@ struct PlaneOutput {
     int rows;
 };
 
+template<int MT>
+__device__ __forceinline__ void planes_step(float (&tile)[MT][4], const uint2* packed,
+                                             int kb, int group, uint4 a) {
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        const uint2 b = packed[(kb * MT + mt) * 128 + group * 32 + (threadIdx.x & 31)];
+        mma_f16_m16n8k16(tile[mt], a.x, a.y, a.z, a.w, b.x, b.y);
+    }
+}
+
+__device__ __forceinline__ void planes_store(float* y, int rows, int r, int m, int M,
+                                              const float* acc, float multiplier) {
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        if (m + i < M) {
+            y[(m + i) * rows + r] = acc[i] * multiplier;
+            y[(m + i) * rows + r + 8] = acc[i + 2] * multiplier;
+        }
+    }
+}
+
+template<int MT>
 __global__ void planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutput third,
                                    const uint2* __restrict__ packed, const float2* __restrict__ scales,
                                    int cols, int M) {
@@ -1834,13 +1958,12 @@ __global__ void planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutpu
     const float multiplier = a.scale ? *a.scale : a.multiplier;
     pdl_wait();
     pdl_launch_dependents();
-    float acc[4] = {};
+    float acc[MT][4] = {};
     #pragma unroll 4
     for (int kb = 0; kb < (cols >> 6); ++kb) {
         const uint32_t sw0 = *reinterpret_cast<const uint32_t*>(w_scales + nvfp4_planes_scale_index(r0, 4 * kb, cols));
         const uint32_t sw1 = *reinterpret_cast<const uint32_t*>(w_scales + nvfp4_planes_scale_index(r1, 4 * kb, cols));
-        const float2 scale = scales[kb * 4 + c];
-        float tile[4] = {};
+        float tile[MT][4] = {};
         #pragma unroll
         for (int gs = 0; gs < 4; ++gs) {
             const int offset = kb * 32 + gs * 8 + 2 * c;
@@ -1850,23 +1973,22 @@ __global__ void planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutpu
             const uint32_t s1 = planes_scale_pair(sw1 >> (8 * gs));
             uint32_t f[4];
             cvt_e2m1x8_to_f16x2(q0 | (q1 << 16), f);
-            const uint2 b = packed[kb * 128 + gs * 32 + lane];
-            mma_f16_m16n8k16(tile, scale_f16x2_u32(f[0], s0), scale_f16x2_u32(f[2], s1),
-                             scale_f16x2_u32(f[1], s0), scale_f16x2_u32(f[3], s1), b.x, b.y);
+            planes_step(tile, packed, kb, gs,
+                make_uint4(scale_f16x2_u32(f[0], s0), scale_f16x2_u32(f[2], s1),
+                           scale_f16x2_u32(f[1], s0), scale_f16x2_u32(f[3], s1)));
         }
-        acc[0] += tile[0] * scale.x;
-        acc[1] += tile[1] * scale.y;
-        acc[2] += tile[2] * scale.x;
-        acc[3] += tile[3] * scale.y;
+        #pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const float2 scale = scales[(kb * MT + mt) * 4 + c];
+            acc[mt][0] += tile[mt][0] * scale.x;
+            acc[mt][1] += tile[mt][1] * scale.y;
+            acc[mt][2] += tile[mt][2] * scale.x;
+            acc[mt][3] += tile[mt][3] * scale.y;
+        }
     }
-    if (2 * c < M) {
-        y[(2 * c) * rows + r0] = acc[0] * multiplier;
-        y[(2 * c) * rows + r1] = acc[2] * multiplier;
-    }
-    if (2 * c + 1 < M) {
-        y[(2 * c + 1) * rows + r0] = acc[1] * multiplier;
-        y[(2 * c + 1) * rows + r1] = acc[3] * multiplier;
-    }
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+        planes_store(y, rows, r0, 8 * mt + 2 * c, M, acc[mt], multiplier);
 }
 
 __device__ __forceinline__ __half2 draft_unpack_scales(uint32_t s) {
@@ -1881,9 +2003,10 @@ __device__ __forceinline__ uint32_t draft_mul_scale(uint32_t pair, __half2 sc) {
     return *reinterpret_cast<uint32_t*>(&p);
 }
 
-// Four warps compute independent 64-column contributions. Warp zero
-// folds them into the result in the same order as planes_mma8_kernel.
+// Four warps compute independent 64-column contributions. One warp per
+// token tile folds them in the same order as planes_mma8_kernel.
 // A split reduction over running sums would change FP32 rounding.
+template<int MT>
 __global__ __launch_bounds__(128)
 void draft_planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutput third,
                               const uint2* __restrict__ packed, const float2* __restrict__ scales,
@@ -1902,7 +2025,6 @@ void draft_planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutput thi
     const int g = lane >> 2;
     const int c = lane & 3;
     const int r0 = row + g;
-    const int r1 = r0 + 8;
     const int rows = a.rows;
     float* y = a.y;
     const float multiplier = a.scale ? *a.scale : a.multiplier;
@@ -1913,7 +2035,7 @@ void draft_planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutput thi
     pdl_launch_dependents();
     float acc[4] = {};
     constexpr int chunk = 32;
-    __shared__ float4 partials[chunk][32];
+    __shared__ float4 partials[MT][chunk][32];
     for (int base = 0; base < nk; base += chunk) {
         const int end = min(nk, base + chunk);
         #pragma unroll 4
@@ -1922,7 +2044,7 @@ void draft_planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutput thi
             const uint4 q = w[index * 32 + lane];
             const uint32_t data[4] = {q.x, q.y, q.z, q.w};
             const uint2 s = sw[index * 8 + g];
-            float tile[4] = {};
+            float tile[MT][4] = {};
             #pragma unroll
             for (int pair = 0; pair < 2; ++pair) {
                 const __half2 s0 = draft_unpack_scales(s.x >> (pair * 16));
@@ -1934,19 +2056,23 @@ void draft_planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutput thi
                     const __half2 a1 = h ? __high2half2(s1) : __low2half2(s1);
                     uint32_t f[4];
                     cvt_e2m1x8_to_f16x2(data[i], f);
-                    const uint2 b = packed[kb * 128 + i * 32 + lane];
-                    mma_f16_m16n8k16(tile, draft_mul_scale(f[0], a0), draft_mul_scale(f[2], a1),
-                                     draft_mul_scale(f[1], a0), draft_mul_scale(f[3], a1), b.x, b.y);
+                    planes_step(tile, packed, kb, i,
+                        make_uint4(draft_mul_scale(f[0], a0), draft_mul_scale(f[2], a1),
+                                   draft_mul_scale(f[1], a0), draft_mul_scale(f[3], a1)));
                 }
             }
-            partials[kb - base][lane] = make_float4(tile[0], tile[1], tile[2], tile[3]);
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const auto& v = tile[mt];
+                partials[mt][kb - base][lane] = make_float4(v[0], v[1], v[2], v[3]);
+            }
         }
         __syncthreads();
-        if (warp == 0) {
+        if (warp < MT) {
             #pragma unroll 8
             for (int kb = base; kb < end; ++kb) {
-                const float4 t = partials[kb - base][lane];
-                const float2 s = scales[kb * 4 + c];
+                const float4 t = partials[warp][kb - base][lane];
+                const float2 s = scales[(kb * MT + warp) * 4 + c];
                 acc[0] += t.x * s.x;
                 acc[1] += t.y * s.y;
                 acc[2] += t.z * s.x;
@@ -1955,15 +2081,7 @@ void draft_planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutput thi
         }
         __syncthreads();
     }
-    if (warp != 0) return;
-    if (2 * c < M) {
-        y[(2 * c) * rows + r0] = acc[0] * multiplier;
-        y[(2 * c) * rows + r1] = acc[2] * multiplier;
-    }
-    if (2 * c + 1 < M) {
-        y[(2 * c + 1) * rows + r0] = acc[1] * multiplier;
-        y[(2 * c + 1) * rows + r1] = acc[3] * multiplier;
-    }
+    if (warp < MT) planes_store(y, rows, r0, 8 * warp + 2 * c, M, acc, multiplier);
 }
 
 // Row-wise FP32 -> Scaled FP16 Activation Pre-Conversion (1 pass before high-M NVFP4_PLANES prefill GEMM!)
@@ -2154,7 +2272,7 @@ static bool launch_planes_group(const float* x, int M, const GemmWeightCache* ca
                                 const LinearWeight* w1 = nullptr, float* y1 = nullptr,
                                 const LinearWeight* w2 = nullptr, float* y2 = nullptr) {
     const int cols = w0.cols;
-    if (!workspace || M < 3 || M > 8 || cols <= 0 || cols > kMaxQ8Cols || cols % 64) return false;
+    if (!workspace || M < 1 || M > 16 || cols <= 0 || cols > kMaxQ8Cols || cols % 64) return false;
     auto valid = [cols](const LinearWeight& w, float* y) {
         return w.dtype == TensorDType::NVFP4_PLANES && w.cols == cols &&
                w.rows > 0 && w.rows % 16 == 0 && w.data && y;
@@ -2167,7 +2285,9 @@ static bool launch_planes_group(const float* x, int M, const GemmWeightCache* ca
     PlaneOutput b = w1 ? output(*w1, y1) : PlaneOutput{};
     PlaneOutput c = w2 ? output(*w2, y2) : PlaneOutput{};
     const GemmWorkspaceView ws = make_workspace_view(workspace);
-    launch_pdl(cols / 64, 256, stream, planes_pack8_kernel,
+    static_assert(16 * (kMaxQ8Cols / 64) <= kWorkspaceChunkM * kNumExpertsUsed);
+    const int mt = (M + 7) / 8;
+    launch_pdl(dim3(cols / 64, mt), 256, stream, planes_pack8_kernel,
         x, reinterpret_cast<uint32_t*>(ws.f16_act), ws.f16_row_scale, cols, M);
     const int tiles = (a.rows + b.rows + c.rows) / 16;
     const auto* packed = reinterpret_cast<const uint2*>(ws.f16_act);
@@ -2179,9 +2299,11 @@ static bool launch_planes_group(const float* x, int M, const GemmWeightCache* ca
         a.w = p0;
         b.w = p1;
         c.w = p2;
-        launch_pdl(tiles, 128, stream, draft_planes_mma8_kernel, a, b, c, packed, scales, cols, M);
+        const auto kernel = mt == 1 ? draft_planes_mma8_kernel<1> : draft_planes_mma8_kernel<2>;
+        launch_pdl(tiles, 128, stream, kernel, a, b, c, packed, scales, cols, M);
     } else {
-        launch_pdl(tiles, 32, stream, planes_mma8_kernel, a, b, c, packed, scales, cols, M);
+        const auto kernel = mt == 1 ? planes_mma8_kernel<1> : planes_mma8_kernel<2>;
+        launch_pdl(tiles, 32, stream, kernel, a, b, c, packed, scales, cols, M);
     }
     return true;
 }
@@ -2189,6 +2311,7 @@ static bool launch_planes_group(const float* x, int M, const GemmWeightCache* ca
 static void launch_nvfp4_planes_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
                                        const GemmWeightCache* cache, void* workspace, cudaStream_t stream) {
     if (M <= 0 || W.rows <= 0 || W.cols <= 0) return;
+    if (launch_planes_group(d_x, M, cache, workspace, stream, W, d_y)) return;
     if (M <= 2 || (W.rows % 16) != 0 || (W.cols % 64) != 0) {
         for (int m0 = 0; m0 < M; m0 += 2) {
             const int cur_m = min(2, M - m0);
@@ -2199,8 +2322,6 @@ static void launch_nvfp4_planes_linear(const LinearWeight& W, const float* d_x, 
                 d_y + static_cast<size_t>(m0) * W.rows,
                 W.rows, W.cols, cur_m);
         }
-    } else if (launch_planes_group(d_x, M, cache, workspace, stream, W, d_y)) {
-        return;
     } else if (M <= 8) {
         const int num_rt = W.rows >> 4;
         dim3 grid((num_rt + 3) / 4, 1);
@@ -2272,9 +2393,10 @@ void launch_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
 
     switch (W.dtype) {
         case TensorDType::BF16:
-            if (cache && M >= 5 && M <= 8) {
+            if (cache && M >= 5 && M <= 16) {
                 if (const auto* packed = cache->find_draft_projection(W)) {
-                    launch_pdl(W.rows / 16, 32, stream, draft_bf16_mma8_kernel,
+                    const auto kernel = M <= 8 ? draft_bf16_mma8_kernel<1> : draft_bf16_mma8_kernel<2>;
+                    launch_pdl(W.rows / 16, 32, stream, kernel,
                         reinterpret_cast<const uint4*>(packed), d_x, d_y, W.cols, M);
                     return;
                 }

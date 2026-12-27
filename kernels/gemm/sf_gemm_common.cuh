@@ -108,12 +108,23 @@ struct DraftNvfp4Head {
 // ---------------------------------------------------------------------------
 inline constexpr uint64_t kGemmWorkspaceMagic = 0x534647454D4D5753ULL; // "SFGEMMWS"
 
+inline constexpr size_t kRoutedDownBytes = size_t{kWorkspaceChunkM} * kNumExpertsUsed * kHiddenSize * sizeof(float);
+inline constexpr int kHeadBatchRows = 64;
+inline constexpr int kHeadMaxTiles = 512 * 32;
+inline constexpr int kHeadPartEntries = kHeadBatchRows * kHeadMaxTiles;
+inline constexpr int kHeadStatsEntries = kHeadBatchRows * 512;
+inline constexpr int kBoundedHeadMaxM = 32;
+
 static_assert(kHiddenSize == 64 * 32, "The bounded head uses 64 Q8 blocks per row.");
 struct TargetBoundsPass {
     int full;
-    int seed[16], count[16];
-    float norm[16], cut[16];
+    int seed[kBoundedHeadMaxM], count[kBoundedHeadMaxM];
+    float norm[kBoundedHeadMaxM], cut[kBoundedHeadMaxM];
 };
+// One tile result and up to one candidate per tile per input share head_part_ids.
+static_assert(2 * kBoundedHeadMaxM * kHeadMaxTiles <= kHeadPartEntries);
+static_assert((kBoundedHeadMaxM / 8) * kHeadMaxTiles * 32 * sizeof(float4) <= kRoutedDownBytes);
+static_assert(sizeof(TargetBoundsPass) <= kHeadStatsEntries * sizeof(float));
 
 struct TargetHeadMemo {
     SfQ8_1 x[64];
@@ -127,8 +138,8 @@ struct GemmWorkspaceView {
     int32_t  pad0               = 0;
 
     // Shared dynamic quantized / normalized activation staging
-    SfQ8_1*  q8_act             = nullptr; // [kWorkspaceChunkM, kMaxQ8BlocksPerRow] (7.5 MiB)
-    uint16_t* f16_act           = nullptr; // [kWorkspaceChunkM, kMaxQ8Cols] FP16/BF16 staging (10 MiB)
+    SfQ8_1*  q8_act             = nullptr; // [kWorkspaceChunkM, kMaxQ8BlocksPerRow] (60 MiB)
+    uint16_t* f16_act           = nullptr; // [kWorkspaceChunkM, kMaxQ8Cols] FP16/BF16 staging (80 MiB)
     float*   f16_row_scale      = nullptr; // [kWorkspaceChunkM] dynamic FP32 scale per row
 
     // Hyper-Connection & PLE temporaries
@@ -153,7 +164,7 @@ struct GemmWorkspaceView {
     int32_t* moe_num_tiles      = nullptr; // [1]
     float*   moe_shexp_gu       = nullptr; // [kWorkspaceChunkM, 1024] (gate + up / swiglu)
     float*   moe_routed_interm  = nullptr; // [kWorkspaceChunkM * 8, 512]  (8 MiB)
-    float*   moe_routed_down    = nullptr; // [kWorkspaceChunkM * 8, 2048] (32 MiB)
+    float*   moe_routed_down    = nullptr; // [kWorkspaceChunkM * 8, 2048] (256 MiB)
 
     // LM head reductions. The bounded path also uses spare entries in
     // head_part_ids for surviving vocabulary rows and moe_routed_down for centers.
@@ -216,7 +227,7 @@ struct GemmWeightCache {
     struct TargetBounds {
         const void* source = nullptr;
         int rows = 0;
-        const uint2* centers = nullptr;
+        const uint2* centers = nullptr;  // [rows/16, 32 K pairs, 32 lanes, 2]
         const float* radius = nullptr;
         const int* invalid = nullptr;
     } target_bounds;
@@ -287,14 +298,14 @@ inline GemmWorkspaceView make_workspace_view(void* base_ptr, size_t* out_total_b
     v.moe_num_tiles   = static_cast<int32_t*>(carve(16 * sizeof(int32_t)));
     v.moe_shexp_gu    = static_cast<float*>(carve(M * 2 * kSharedExpertFfSize * sizeof(float)));
     v.moe_routed_interm = static_cast<float*>(carve(M * kNumExpertsUsed * kExpertFfSize * sizeof(float)));
-    v.moe_routed_down = static_cast<float*>(carve(M * kNumExpertsUsed * kHiddenSize * sizeof(float)));
+    v.moe_routed_down = static_cast<float*>(carve(kRoutedDownBytes));
     // Safe non-overlapping alias: PLE runs only before blk.1.hc_attn, never concurrently with MoE!
     v.ple_norm_tmp    = v.moe_routed_down;
 
-    v.head_part_vals  = static_cast<float*>(carve(64ULL * 512 * 32 * sizeof(float)));
-    v.head_part_ids   = static_cast<int32_t*>(carve(64ULL * 512 * 32 * sizeof(int32_t)));
-    v.head_part_max   = static_cast<float*>(carve(64ULL * 512 * sizeof(float)));
-    v.head_part_sumexp= static_cast<float*>(carve(64ULL * 512 * sizeof(float)));
+    v.head_part_vals  = static_cast<float*>(carve(kHeadPartEntries * sizeof(float)));
+    v.head_part_ids   = static_cast<int32_t*>(carve(kHeadPartEntries * sizeof(int32_t)));
+    v.head_part_max   = static_cast<float*>(carve(kHeadStatsEntries * sizeof(float)));
+    v.head_part_sumexp= static_cast<float*>(carve(kHeadStatsEntries * sizeof(float)));
     v.df_pair_scores  = static_cast<float*>(carve(64ULL * 32 * 32 * sizeof(float)));
     v.target_memo = static_cast<TargetHeadMemo*>(carve(sizeof(TargetHeadMemo)));
     if (out_total_bytes) *out_total_bytes = off;

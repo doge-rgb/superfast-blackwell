@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "started_utc": "2026-12-27T09:32:43.295760+00:00",
+  "started_utc": "2026-12-27T14:25:33.722726+00:00",
   "tag": "m5-1227-1448",
   "suite": "long128",
   "smoke": false,
@@ -25,18 +25,18 @@
           "completion_tokens": 32,
           "cached_tokens": 0,
           "chunks": 32,
-          "ttft_s": 49.171709621001355,
-          "e2e_s": 49.50836806699954,
-          "decode_tps": 93.71113576245476,
+          "ttft_s": 35.00242500100103,
+          "e2e_s": 35.27332704000037,
+          "decode_tps": 117.02191134116966,
           "request_sha256": "00d6eb5affdfac6dbf2d8e8ed5993b91642550ae072c4b14254ea6cdc38264a7",
           "messages_sha256": "6732b9fc011537c2df25efaa51ea1ec9275c0931ce4f74b431e5c716d6bd251e"
         }
       ],
-      "wall_s": 49.508635187001346,
-      "wall_tps": 0.6463518915262222,
-      "sum_decode_tps": 93.71113576245476,
-      "median_ttft_s": 49.171709621001355,
-      "p95_ttft_s": 49.171709621001355
+      "wall_s": 35.27378238500023,
+      "wall_tps": 0.9071893581111288,
+      "sum_decode_tps": 117.02191134116966,
+      "median_ttft_s": 35.00242500100103,
+      "p95_ttft_s": 35.00242500100103
     },
     "sf/128k/repeat": {
       "requests": [
@@ -51,44 +51,44 @@
           "completion_tokens": 32,
           "cached_tokens": 127514,
           "chunks": 32,
-          "ttft_s": 0.0040622160013299435,
-          "e2e_s": 0.3448241580008471,
-          "decode_tps": 91.97795621858192,
+          "ttft_s": 0.0015560490010102512,
+          "e2e_s": 0.25319522000063444,
+          "decode_tps": 124.4991829607497,
           "request_sha256": "00d6eb5affdfac6dbf2d8e8ed5993b91642550ae072c4b14254ea6cdc38264a7",
           "messages_sha256": "6732b9fc011537c2df25efaa51ea1ec9275c0931ce4f74b431e5c716d6bd251e"
         }
       ],
-      "wall_s": 0.34523532499952125,
-      "wall_tps": 92.69039893308825,
-      "sum_decode_tps": 91.97795621858192,
-      "median_ttft_s": 0.0040622160013299435,
-      "p95_ttft_s": 0.0040622160013299435
+      "wall_s": 0.2534895400003734,
+      "wall_tps": 126.23795048881648,
+      "sum_decode_tps": 124.4991829607497,
+      "median_ttft_s": 0.0015560490010102512,
+      "p95_ttft_s": 0.0015560490010102512
     },
     "sf/128k/reask": {
       "requests": [
         {
           "output": {
-            "content": "# Performance Tuning and Portability Across the llama.cpp Documentation\n\n## Performance Tuning\n\nThe documents address performance tuning at multiple levels — from build-time configuration to",
+            "content": "# Performance Tuning and Portability Across the llama.cpp Documentation\n\n## Performance Tuning\n\nThe documents address performance tuning across multiple dimensions—hardware backends, threading",
             "reasoning_content": ""
           },
-          "output_sha256": "53c1e3b0e39a9921ce3ed8e79fabf323c8c1c4d08cdc8d9a3a584176a6367417",
+          "output_sha256": "c46ed7821dbaa22ee398dfdac8994ec867ac4cae8eb854bc2e8da5c1da08f610",
           "finish_reason": "length",
           "prompt_tokens": 127514,
           "completion_tokens": 32,
           "cached_tokens": 127488,
           "chunks": 32,
-          "ttft_s": 0.0647583800018765,
-          "e2e_s": 0.4194666450021032,
-          "decode_tps": 88.80492233942857,
+          "ttft_s": 0.05675087599956896,
+          "e2e_s": 0.33355894799933594,
+          "decode_tps": 114.44803556513249,
           "request_sha256": "1e60e67fa5907d54789a7ce56bf0db9cde4ff5e1fb23d29921cdfb55e625ef9d",
           "messages_sha256": "5fdcab13f4714c25aa8248e3ec3ec3fcf8c22ddc1485c503388159af55e86fb3"
         }
       ],
-      "wall_s": 0.41992514099911205,
-      "wall_tps": 76.20405847543114,
-      "sum_decode_tps": 88.80492233942857,
-      "median_ttft_s": 0.0647583800018765,
-      "p95_ttft_s": 0.0647583800018765
+      "wall_s": 0.33390462799980014,
+      "wall_tps": 95.83574864382878,
+      "sum_decode_tps": 114.44803556513249,
+      "median_ttft_s": 0.05675087599956896,
+      "p95_ttft_s": 0.05675087599956896
     }
   },
   "median_decode_tps": {}

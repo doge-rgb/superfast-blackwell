@@ -316,14 +316,17 @@ bool cache_draft_projections(const DFlash2Weights& df, GemmWeightCache& cache, c
     return cudaGetLastError() == cudaSuccess;
 }
 
-// A signed Q8 code q is approximated by (q & ~15) + 7. Store its
-// high nibble in the same lane order as the original IMMA fragments.
-__global__ void pack_target_centers(const uint4* __restrict__ full, uint2* __restrict__ centers) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const uint4 w = full[i];
+// A signed Q8 code q is approximated by (q & ~15) + 7. Pair adjacent K
+// blocks for each lane so the screen streams one uint4 per two IMMAs.
+__global__ void pack_target_centers(const uint4* __restrict__ full, uint4* __restrict__ centers) {
+    const int pair = blockIdx.x * blockDim.x + threadIdx.x;
+    const int i = (pair >> 5) * 64 + (pair & 31);
+    const uint4 a = full[i], b = full[i + 32];
     constexpr unsigned mask = 0xf0f0f0f0u;
-    centers[i] = make_uint2((w.x & mask) | ((w.y & mask) >> 4),
-                            (w.z & mask) | ((w.w & mask) >> 4));
+    centers[pair] = make_uint4((a.x & mask) | ((a.y & mask) >> 4),
+                               (a.z & mask) | ((a.w & mask) >> 4),
+                               (b.x & mask) | ((b.y & mask) >> 4),
+                               (b.z & mask) | ((b.w & mask) >> 4));
 }
 
 // Bound the error of the entire rounded, 64-block FP32 calculation.
@@ -362,7 +365,7 @@ __global__ void target_error_norms(const BlockQ8_0* __restrict__ raw, float* __r
 
 bool prepare_target_bounds(const LinearWeight& w, GemmWeightCache& cache, cudaStream_t stream) {
     if (w.dtype != TensorDType::Q8_0 || w.cols != kHiddenSize || w.rows < 32768 ||
-        w.rows > 262144 || w.rows % 128) return true;
+        w.rows > kHeadMaxTiles * 16 || w.rows % 128) return true;
     const auto* sw = cache.find_q80(w.data);
     if (!sw) return true;
     const size_t packed = static_cast<size_t>(w.rows) * kHiddenSize / 2;
@@ -378,7 +381,8 @@ bool prepare_target_bounds(const LinearWeight& w, GemmWeightCache& cache, cudaSt
     auto* radius = reinterpret_cast<float*>(slab + packed);
     auto* invalid = reinterpret_cast<int*>(radius + w.rows);
     if (cudaMemsetAsync(invalid, 0, sizeof(int), stream) != cudaSuccess) return false;
-    pack_target_centers<<<w.rows / 2, 256, 0, stream>>>(sw->frags, centers);
+    pack_target_centers<<<packed / (256 * sizeof(uint4)), 256, 0, stream>>>(
+        sw->frags, reinterpret_cast<uint4*>(centers));
     target_error_norms<<<w.rows / 4, 128, 0, stream>>>(
         static_cast<const BlockQ8_0*>(w.data), radius, invalid);
     cache.target_bounds = {w.data, w.rows, centers, radius, invalid};

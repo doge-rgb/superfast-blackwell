@@ -1,9 +1,9 @@
 // kernels/gemm/sf_moe.cu — Fused 100% GPU-Resident Blackwell sm_121a NVFP4 MoE + Gated Q6_K Shared Expert
 // Three dispatch regimes use a deterministic reduction within each shape.
 //   1. Unmasked M=1 and optional scalar-order decode stream FP32 activations.
-//   2. Masked decode M=1..64 and prefill M=2..24 stream weights with cp.async.bulk
+//   2. Masked M=1 and batches M=2..11 stream weights with cp.async.bulk
 //      and use HMMA.16816 with eight-token tiles and register-held activations.
-//   3. Larger unmasked batches use native mxf4nvf4.block_scale.m16n8k64,
+//   3. From M=12, use native mxf4nvf4.block_scale.m16n8k64,
 //      two-term residual NVFP4 activations and asynchronous weight copies.
 
 #include "sf_pdl.cuh"
@@ -858,7 +858,16 @@ void moe_narrow_bulk_gate_up_swiglu_kernel(const uint8_t* __restrict__ experts_b
 #endif
 }
 
+template<bool Bf16Down>
+__device__ __forceinline__ void moe_store_down(float* dst, int offset, float value) {
+    if constexpr (Bf16Down)
+        reinterpret_cast<__nv_bfloat16*>(dst)[offset] = __float2bfloat16_rn(value);
+    else
+        dst[offset] = value;
+}
+
 // Each block streams 16 down rows and scatters by original token and expert slot.
+template<bool Bf16Down>
 __global__ __launch_bounds__(256)
 void moe_narrow_bulk_down_kernel(const uint8_t* __restrict__ experts_base,
                                  uint64_t expert_stride,
@@ -971,14 +980,15 @@ void moe_narrow_bulk_down_kernel(const uint8_t* __restrict__ experts_base,
             const float d_sum = ((pd[0] + pd[4]) + (pd[2] + pd[6])) + ((pd[1] + pd[5]) + (pd[3] + pd[7]));
             const int pair_idx = epilogue_pair;
             const float sx     = epilogue_scale;
-            out_routed_down[static_cast<size_t>(pair_idx) * kHiddenSize + r0 + rl] = d_sum * (sx * tail.z);
+            moe_store_down<Bf16Down>(out_routed_down, pair_idx * kHiddenSize + r0 + rl,
+                                     d_sum * (sx * tail.z));
         }
     }
 #endif
 }
 
 // ===========================================================================
-// 5. Grouped prefill from M=25 uses native Blackwell sm_121a mxf4nvf4
+// 5. Grouped MoE from M=12 uses native Blackwell sm_121a mxf4nvf4
 //    with two-term residual NVFP4 activations. Stream full weight rows
 //    through M=256 and switch to 64 x 128 x 128 tiles for larger chunks.
 // ===========================================================================
@@ -1012,11 +1022,21 @@ void moe_fp4_quantize_2term_kernel(const float* __restrict__ x,
                                    uint8_t* __restrict__ out_a4_codes,
                                    uint8_t* __restrict__ out_a4_scales,
                                    float* __restrict__ out_gs,
-                                   int n_rows) {
+                                   int n_rows, const uint8_t* active = nullptr,
+                                   const int32_t* live_pairs = nullptr) {
+    if constexpr (LaneOrder) {
+        pdl_wait();
+        pdl_launch_dependents();
+    }
     constexpr int kNb = Cols / 16; // 128 (Cols=2048) or 32 (Cols=512)
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int r    = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
     if (r >= n_rows) return;
+    if constexpr (LaneOrder) {
+        // Gate/up gathers original rows. Down reads only the compact CSR prefix.
+        if (active && !active[r]) return;
+        if (live_pairs && r >= *live_pairs) return;
+    }
 
     const float* xr = x + static_cast<size_t>(r) * Cols;
     float bm[NBL];
@@ -1097,11 +1117,179 @@ void moe_fp4_quantize_2term_kernel(const float* __restrict__ x,
     }
 }
 
-// Short prefill. Each warp streams 8 gate + 8 up or 16 down rows,
-// skewing every pair of rows in shared memory. Both terms for each
-// K=64 activation fragment arrive in one 16-byte load per lane.
-template<bool GateUp>
-__global__ __launch_bounds__(64)
+// Split K over eight warps. A is 8 gate + 8 up rows (or 16 down rows),
+// B is one or two groups of eight tokens in the quantizer's lane order.
+// Each warp writes one 16 x 8 FP32 tile. XOR the column-pair bits into
+// the bank index so both MMA lanes and contiguous output rows use all banks.
+__device__ __forceinline__ int moe_partial_index(int col, int row) {
+    return (col * 16 + row) ^ ((col & 6) << 2);
+}
+
+__device__ __forceinline__ float moe_sum_split8(const float partial[8][128], int i) {
+    return ((partial[0][i] + partial[4][i]) + (partial[2][i] + partial[6][i])) +
+           ((partial[1][i] + partial[5][i]) + (partial[3][i] + partial[7][i]));
+}
+
+template<bool GateUp, bool Bf16Down = false>
+__global__ __launch_bounds__(256)
+void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
+                         uint64_t expert_stride,
+                         const int32_t* __restrict__ tile_expert,
+                         const int32_t* __restrict__ tile_off,
+                         const int32_t* __restrict__ tile_cnt,
+                         const int32_t* __restrict__ num_tiles,
+                         const int32_t* __restrict__ sorted_pairs,
+                         const uint8_t* __restrict__ codes,
+                         const uint8_t* __restrict__ scales,
+                         const float* __restrict__ gs,
+                         float* __restrict__ out_dst) {
+    pdl_wait();
+    pdl_launch_dependents();
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    constexpr int K = GateUp ? kHiddenSize : kExpertFfSize;
+    constexpr int kRows = GateUp ? 8 : 16;
+    constexpr int kSubTiles = (GateUp ? kExpertFfSize : kHiddenSize) / kRows;
+    constexpr int kBlocks = K / 64;
+    constexpr int kRowBytes = kBlocks * sizeof(BlockNvfp4);
+    // Skew the 1152-byte rows by four banks. Down fits in one bulk copy.
+    constexpr int kPitch = kRowBytes + (GateUp ? 16 : 0);
+    static_assert(kBlocks == (GateUp ? 32 : 8) && kRowBytes % 16 == 0);
+    __shared__ __align__(128) uint8_t stage[16 * kPitch];
+    __shared__ float partial[GateUp ? 1 : 2][8][128];
+    __shared__ __align__(8) uint64_t bar;
+    static_assert(sizeof(stage) + sizeof(partial) + sizeof(bar) < 24 * 1024);
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int group = lane >> 2, c = lane & 3;
+    const int work = *num_tiles * kSubTiles;
+    if (static_cast<int>(blockIdx.x) >= work) return;
+    if (tid == 7 * 32) {
+        mb_init_1(&bar);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    }
+    __syncthreads();
+
+    uint32_t phase = 0;
+    for (int item = blockIdx.x; item < work; item += gridDim.x, phase ^= 1u) {
+        const int ti = item / kSubTiles;
+        const int r0 = (item % kSubTiles) * kRows;
+        const auto* base = experts_base + static_cast<uint64_t>(tile_expert[ti]) * expert_stride;
+        const int start = tile_off[ti], count = tile_cnt[ti];
+        // Warp 7 can start the next transfer while lower warps finish stores.
+        // Count only payload bytes, never the shared-memory skew.
+        if (warp == 7) {
+            if (lane == 0) mb_expect_tx(&bar, 16 * kRowBytes);
+            if constexpr (GateUp) {
+                __syncwarp();
+                if (lane < 16) {
+                    const auto* src = base + (lane >= 8 ? kExpertMatrixBytes : 0)
+                                           + (r0 + (lane & 7)) * kRowBytes;
+                    bulk_load_smem<true>(stage + lane * kPitch, src, kRowBytes, &bar);
+                }
+            } else if (lane == 0) {
+                const auto* src = base + 2 * kExpertMatrixBytes + r0 * kRowBytes;
+                bulk_load_smem<true>(stage, src, 16 * kRowBytes, &bar);
+            }
+        }
+
+        const float4 tail = *reinterpret_cast<const float4*>(base + 3 * kExpertMatrixBytes);
+        const int col = tid / kRows, row = tid % kRows;
+        int dst = 0;
+        float sx = 0.0f;
+        if (col < count) {
+            const int pair = sorted_pairs[start + col];
+            dst = GateUp ? start + col : pair;
+            sx = gs[GateUp ? pair / kNumExpertsUsed : start + col];
+        }
+
+        int tok[2];
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int t = group + 8 * h;
+            const int pos = start + t;
+            tok[h] = t < count ? (GateUp ? sorted_pairs[pos] / kNumExpertsUsed : pos) : -1;
+        }
+
+        float acc[2][4] = {};
+        #pragma unroll
+        for (int j = 0; j < kBlocks / 8; ++j) {
+            const int kb = warp + 8 * j;
+            uint4 b[2] = {};
+            uint2 sb[2] = {};
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                if (tok[h] >= 0) {
+                    b[h] = reinterpret_cast<const uint4*>(codes + tok[h] * K)[kb * 4 + c];
+                    sb[h] = reinterpret_cast<const uint2*>(scales + tok[h] * (K / 8))[kb];
+                }
+            }
+            if (j == 0) {
+                // All readers of the previous item's partials are done. Every
+                // thread waits once per item, even for a one-column tail.
+                __syncthreads();
+                mb_wait_parity(&bar, phase);
+            }
+
+            // The A fragment interleaves rows g and g+8 for each K half.
+            // Even and odd lanes supply the corresponding four-byte scales.
+            const auto& lo = reinterpret_cast<const BlockNvfp4*>(stage + group * kPitch)[kb];
+            const auto& hi = reinterpret_cast<const BlockNvfp4*>(stage + (group + 8) * kPitch)[kb];
+            const auto* q0 = reinterpret_cast<const uint32_t*>(lo.qs);
+            const auto* q1 = reinterpret_cast<const uint32_t*>(hi.qs);
+            const uint32_t a[4] = {q0[c], q1[c], q0[c + 4], q1[c + 4]};
+            const auto* d = (lane & 1) ? hi.d : lo.d;
+            const uint32_t sa = sanitize_ue4m3_x4(*reinterpret_cast<const uint32_t*>(d));
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                if (h == 1 && count <= 8) break;
+                mma_nvfp4_m16n8k64_ue4m3(acc[h], a, b[h].x, b[h].y, sa, sb[h].x);
+                mma_nvfp4_m16n8k64_ue4m3(acc[h], a, b[h].z, b[h].w, sa, sb[h].y);
+            }
+        }
+
+        auto publish = [&](int h) {
+            float* p = partial[GateUp ? 0 : h][warp];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                p[moe_partial_index(2 * c + (i & 1), group + 8 * (i >> 1))] = acc[h][i];
+        };
+        // Publishing the partials also retires all weight readers before
+        // warp 7 can issue the next transfer. Only gate/up needs to reuse
+        // its 4 KiB buffer when the tile has more than eight columns.
+        const int i = moe_partial_index(col & 7, row);
+        if constexpr (GateUp) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                if (h == 1 && count <= 8) break;
+                if (h == 1) __syncthreads();
+                publish(h);
+                __syncthreads();
+                if (col < count && col / 8 == h) {
+                    const float gate = moe_sum_split8(partial[0], i);
+                    const float up = moe_sum_split8(partial[0], i ^ 8);
+                    out_dst[dst * kExpertFfSize + r0 + row] =
+                        fast_silu(gate * (sx * tail.x)) * (up * (sx * tail.y));
+                }
+            }
+        } else {
+            publish(0);
+            if (count > 8) publish(1);
+            __syncthreads();
+            if (col < count) {
+                const float down = moe_sum_split8(partial[col / 8], i);
+                moe_store_down<Bf16Down>(out_dst, dst * kHiddenSize + r0 + row, down * (sx * tail.z));
+            }
+        }
+    }
+#endif
+}
+
+// High-occupancy 4-warp (GateUp, 19 KiB smem -> 20 warps/SM) / 8-warp (Down, 38 KiB smem -> 16 warps/SM)
+// sequential-K native Blackwell mxf4nvf4 streaming kernel for unmasked M = 25..256 prefill:
+//   - Streams weights in 8-block (288 B/row) cp.async.bulk chunks per warp (16-byte aligned!)
+//   - Accumulates k = 0..(K/64)-1 sequentially in exact 0-ULP bitwise parity with moe_fp4_grouped_mxf4_kernel (M >= 257)!
+template <bool GateUp>
+__global__ __launch_bounds__(GateUp ? 128 : 256)
 void moe_fp4_stream_kernel(const uint8_t* __restrict__ experts_base,
                            uint64_t expert_stride,
                            const int32_t* __restrict__ tile_expert,
@@ -1113,73 +1301,91 @@ void moe_fp4_stream_kernel(const uint8_t* __restrict__ experts_base,
                            const uint8_t* __restrict__ scales,
                            const float* __restrict__ gs,
                            float* __restrict__ out_dst) {
+    pdl_wait();
+    pdl_launch_dependents();
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-    constexpr int K = GateUp ? kHiddenSize : kExpertFfSize;
-    constexpr int kRowBytes = K / 64 * sizeof(BlockNvfp4);
-    constexpr int kStripeBytes = 8 * kRowBytes;
-    constexpr int kChunk = kStripeBytes / 4;
-    constexpr int kPitch = kStripeBytes + 64;
-    __shared__ __align__(128) uint8_t stage[2][2 * kPitch];
-    __shared__ __align__(8) uint64_t bars[2];
+    constexpr int kWarps      = GateUp ? 4 : 8;
+    constexpr int K           = GateUp ? kHiddenSize : kExpertFfSize;
+    constexpr int kFullRowB   = (K / 64) * sizeof(BlockNvfp4); // 1152 B (GateUp) or 288 B (Down)
+    constexpr int kChunkBlks  = 8;                             // 8 BlockNvfp4 = 288 B (16B aligned!)
+    constexpr int kChunkRowB  = kChunkBlks * sizeof(BlockNvfp4);
+    constexpr int kRowPitch   = kChunkRowB + 16;               // 304 B (16B aligned + bank skew!)
+    constexpr int kNumChunks  = (K / 64) / kChunkBlks;         // 4 (GateUp) or 1 (Down)
 
-    const int y = blockIdx.y;
+    __shared__ __align__(128) uint8_t stage[kWarps][16 * kRowPitch];
+    __shared__ __align__(8) uint64_t bars[kWarps];
+
+    const int y = static_cast<int>(blockIdx.y);
     if (y >= *num_tiles) return;
-    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
-    const int group = lane / 4, c = lane & 3;
-    const int rb = blockIdx.x * 2 + warp;
-    const int r0 = rb * (GateUp ? 8 : 16);
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int group = lane >> 2;
+    const int c     = lane & 3;
+    const int rb    = static_cast<int>(blockIdx.x) * kWarps + warp;
+    const int r0    = rb * (GateUp ? 8 : 16);
+
     const int expert = tile_expert[y];
-    const int start = tile_off[y], count = tile_cnt[y];
+    const int start  = tile_off[y];
+    const int count  = tile_cnt[y];
     const uint8_t* base = experts_base + static_cast<uint64_t>(expert) * expert_stride;
-    const uint8_t* src = base + (GateUp ? 0 : 2 * kExpertMatrixBytes) + r0 * kRowBytes;
-    uint64_t* bar = bars + warp;
+    const uint8_t* src0 = base + (GateUp ? 0 : 2 * kExpertMatrixBytes) + static_cast<size_t>(r0) * kFullRowB;
+    uint64_t* bar = &bars[warp];
+
     if (lane == 0) {
         mb_init_1(bar);
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-        mb_expect_tx(bar, 2 * kStripeBytes);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     }
     __syncwarp();
-    if (lane < 8) {
-        const int n = lane & 3;
-        const uint8_t* p = lane < 4 ? src : src + (GateUp ? kExpertMatrixBytes : kStripeBytes);
-        bulk_load_smem<true>(stage[warp] + lane * (kChunk + 16), p + n * kChunk, kChunk, bar);
-    }
+
     const float4 tail = *reinterpret_cast<const float4*>(base + 3 * kExpertMatrixBytes);
     int tok[2];
     #pragma unroll
     for (int h = 0; h < 2; ++h) {
-        // Invalid rows reuse the first live row and never reach the stores.
         const int t = group + 8 * h;
         const int pos = start + (t < count ? t : 0);
-        tok[h] = GateUp ? sorted_pairs[pos] >> 3 : pos;
+        tok[h] = GateUp ? (sorted_pairs[pos] >> 3) : pos;
     }
-    const uint4* a0 = reinterpret_cast<const uint4*>(codes + tok[0] * K) + c;
-    const uint4* a1 = reinterpret_cast<const uint4*>(codes + tok[1] * K) + c;
-    const uint2* asc = reinterpret_cast<const uint2*>(scales + ((lane & 1) ? tok[1] : tok[0]) * (K / 8));
-    const uint8_t* b = stage[warp] + group * kRowBytes + 16 * (group >> 1);
+    const uint4* a0  = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(tok[0]) * K) + c;
+    const uint4* a1  = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(tok[1]) * K) + c;
+    const uint2* asc = reinterpret_cast<const uint2*>(scales + static_cast<size_t>((lane & 1) ? tok[1] : tok[0]) * (K / 8));
+    const uint8_t* b_row = stage[warp] + group * kRowPitch;
+
     float acc[2][4] = {};
-    __syncwarp();
-    mb_wait_parity(bar, 0);
-    #pragma unroll 16
-    for (int k = 0; k < K / 64; ++k) {
-        const uint4 lo = a0[4 * k], hi = a1[4 * k];
-        const uint2 as = asc[k];
-        uint32_t b0[2], b1[2], sb[2];
-        #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            const uint8_t* bp = b + r * kPitch + k * sizeof(BlockNvfp4);
-            b0[r] = *reinterpret_cast<const uint32_t*>(bp + 4 + c * 4);
-            b1[r] = *reinterpret_cast<const uint32_t*>(bp + 20 + c * 4);
-            sb[r] = sanitize_ue4m3_x4(*reinterpret_cast<const uint32_t*>(bp));
+
+    for (int ck = 0; ck < kNumChunks; ++ck) {
+        if (ck > 0) __syncwarp();
+        if (lane == 0) mb_expect_tx(bar, 16 * kChunkRowB);
+        __syncwarp();
+        if (lane < 16) {
+            const uint8_t* row_src = GateUp
+                ? (src0 + (lane >= 8 ? kExpertMatrixBytes : 0) + static_cast<size_t>(lane & 7) * kFullRowB + ck * kChunkRowB)
+                : (src0 + static_cast<size_t>(lane) * kFullRowB + ck * kChunkRowB);
+            bulk_load_smem<true>(stage[warp] + lane * kRowPitch, row_src, kChunkRowB, bar);
         }
-        uint32_t a[4] = {lo.x, hi.x, lo.y, hi.y};
-        uint32_t res[4] = {lo.z, hi.z, lo.w, hi.w};
+        mb_wait_parity(bar, static_cast<uint32_t>(ck & 1));
+
         #pragma unroll
-        for (int r = 0; r < 2; ++r)
-            mma_nvfp4_m16n8k64_ue4m3(acc[r], a, b0[r], b1[r], as.x, sb[r]);
-        #pragma unroll
-        for (int r = 0; r < 2; ++r)
-            mma_nvfp4_m16n8k64_ue4m3(acc[r], res, b0[r], b1[r], as.y, sb[r]);
+        for (int kl = 0; kl < kChunkBlks; ++kl) {
+            const int k = ck * kChunkBlks + kl;
+            const uint4 lo = a0[4 * k], hi = a1[4 * k];
+            const uint2 as = asc[k];
+            uint32_t b0[2], b1[2], sb[2];
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const uint8_t* bp = b_row + r * (8 * kRowPitch) + kl * sizeof(BlockNvfp4);
+                b0[r] = *reinterpret_cast<const uint32_t*>(bp + 4 + c * 4);
+                b1[r] = *reinterpret_cast<const uint32_t*>(bp + 20 + c * 4);
+                sb[r] = sanitize_ue4m3_x4(*reinterpret_cast<const uint32_t*>(bp));
+            }
+            uint32_t a[4]   = {lo.x, hi.x, lo.y, hi.y};
+            uint32_t res[4] = {lo.z, hi.z, lo.w, hi.w};
+            #pragma unroll
+            for (int r = 0; r < 2; ++r)
+                mma_nvfp4_m16n8k64_ue4m3(acc[r], a, b0[r], b1[r], as.x, sb[r]);
+            #pragma unroll
+            for (int r = 0; r < 2; ++r)
+                mma_nvfp4_m16n8k64_ue4m3(acc[r], res, b0[r], b1[r], as.y, sb[r]);
+        }
     }
 
     #pragma unroll
@@ -1189,13 +1395,13 @@ void moe_fp4_stream_kernel(const uint8_t* __restrict__ experts_base,
         const float g = gs[tok[h]];
         if constexpr (GateUp) {
             const float sg = g * tail.x, su = g * tail.y;
-            float* out = out_dst + (start + t) * kExpertFfSize + r0 + c * 2;
+            float* out = out_dst + static_cast<size_t>(start + t) * kExpertFfSize + r0 + c * 2;
             *reinterpret_cast<float2*>(out) = make_float2(
                 fast_silu(acc[0][2 * h] * sg) * (acc[1][2 * h] * su),
                 fast_silu(acc[0][2 * h + 1] * sg) * (acc[1][2 * h + 1] * su));
         } else {
             const float sd = g * tail.z;
-            float* out = out_dst + sorted_pairs[start + t] * kHiddenSize + r0 + c * 2;
+            float* out = out_dst + static_cast<size_t>(sorted_pairs[start + t]) * kHiddenSize + r0 + c * 2;
             #pragma unroll
             for (int r = 0; r < 2; ++r)
                 *reinterpret_cast<float2*>(out + 8 * r) = make_float2(
@@ -1558,15 +1764,18 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
                 ws.moe_topk_w, ws.moe_shexp_scale, cur_m);
         }
 
+        // Use tile_m = 16 uniformly across all decode / masked (active != nullptr) widths M = 1..64
+        // AND unmasked M = 2..256 so every decode width M = 1..64 shares identical 8-warp mxf4nvf4 math!
+        const int tile_m = cur_m <= 256 ? 16 : 64;
         auto build_routes = [&] {
-            moe_build_csr_tiles_kernel<<<1 + cur_m, 256, 0, stream>>>(
+            moe_build_csr_tiles_kernel<<<1, 256, 0, stream>>>(
                 ws.moe_topk_ids, ws.moe_offsets, ws.moe_sorted_pairs, ws.moe_tile_expert,
-                ws.moe_tile_off, ws.moe_tile_cnt, ws.moe_num_tiles, cur_m, 8, active,
-                x_chunk, reinterpret_cast<uint32_t*>(ws.f16_act), ws.f16_row_scale);
+                ws.moe_tile_off, ws.moe_tile_cnt, ws.moe_num_tiles, cur_m, tile_m, active,
+                nullptr, nullptr, nullptr);
         };
         if (parallel) {
-            // Q6_K uses q8_act. Prepare FP16 activations and routes on the
-            // router branch while the independent shared expert runs.
+            // Q6_K uses q8_act. Build the CSR (and pack narrow activations)
+            // on the router branch while the independent shared expert runs.
             build_routes();
             cudaError_t err = capture_tail(stream, router_tail);
             if (err != cudaSuccess) return err;
@@ -1629,40 +1838,58 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
             moe_scalar_down_and_combine_kernel<<<down_grid, 128, 0, stream>>>(
                 moe.experts_base, moe.expert_stride, ws.moe_topk_ids, ws.moe_topk_w,
                 ws.moe_shexp_scale, ws.moe_routed_interm, out_chunk, active);
-        } else if (cur_m <= 24 || (active && cur_m <= 64)) {
-            // A decode mask identifies a tree or batch of independent slots.
-            // Keep these on the same FP16 activation path through M=64. The
-            // sparse expert groups make an eight-row tile cheaper here.
+        } else if (cur_m <= 256) {
             PdlScope pdl(capture);
-            uint32_t* d_xf16 = reinterpret_cast<uint32_t*>(ws.f16_act);
             if (!parallel) build_routes();
-
-            launch_pdl(4 * kBlackwellSms, 256, stream, moe_narrow_bulk_gate_up_swiglu_kernel,
-                moe.experts_base, moe.expert_stride, ws.moe_sorted_pairs,
-                ws.moe_tile_expert, ws.moe_tile_off, ws.moe_tile_cnt, ws.moe_num_tiles,
-                d_xf16, ws.f16_row_scale, ws.moe_routed_interm);
-
             const int n_pairs = cur_m * kNumExpertsUsed;
-            launch_pdl(n_pairs, kExpertFfSize / 8, stream, moe_prep_split8_f16_kernel,
-                ws.moe_routed_interm, d_xf16, ws.f16_row_scale, active);
+            auto* codes = reinterpret_cast<uint8_t*>(ws.f16_act);
+            auto* scales_gu = codes + static_cast<size_t>(cur_m) * kHiddenSize;
+            auto* scales_dn = codes + static_cast<size_t>(n_pairs) * kExpertFfSize;
 
-            launch_pdl(5 * kBlackwellSms, 256, stream, moe_narrow_bulk_down_kernel,
-                moe.experts_base, moe.expert_stride, ws.moe_sorted_pairs,
-                ws.moe_tile_expert, ws.moe_tile_off, ws.moe_tile_cnt, ws.moe_num_tiles,
-                d_xf16, ws.f16_row_scale, ws.moe_routed_down);
+            if (active || cur_m <= 24) {
+                // Decode / speculative tree M=1..64 (active != nullptr) and narrow M=2..24:
+                // 8-warp persistent cp.async.bulk mxf4nvf4 split-K (0-ULP identical across all M=1..64!).
+                moe_fp4_quantize_2term_kernel<4, kHiddenSize, true><<<(cur_m + 3) / 4, 128, 0, stream>>>(
+                    x_chunk, codes, scales_gu, ws.f16_row_scale, cur_m, active);
+                launch_pdl(4 * kBlackwellSms, 256, stream, moe_fp4_bulk_kernel<true>,
+                    moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
+                    ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
+                    codes, scales_gu, ws.f16_row_scale, ws.moe_routed_interm);
+
+                const int32_t* live_pairs = active ? ws.moe_offsets + kNumExperts : nullptr;
+                launch_pdl((n_pairs + 3) / 4, 128, stream, moe_fp4_quantize_2term_kernel<1, kExpertFfSize, true>,
+                    ws.moe_routed_interm, codes, scales_dn, ws.f16_row_scale, n_pairs, nullptr, live_pairs);
+                launch_pdl(5 * kBlackwellSms, 256, stream, moe_fp4_bulk_kernel<false, false>,
+                    moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
+                    ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
+                    codes, scales_dn, ws.f16_row_scale, ws.moe_routed_down);
+            } else {
+                // Unmasked prefill M = 25..256: 4-warp / 8-warp chunked cp.async.bulk sequential-K
+                // (20 / 16 warps/SM AND 0-ULP bitwise identical to M >= 257 wide prefill!).
+                const int max_active = (n_pairs < kNumExperts) ? n_pairs : kNumExperts;
+                const int max_blks   = max_active + (n_pairs / tile_m);
+                moe_fp4_quantize_2term_kernel<4, kHiddenSize, true><<<(cur_m + 3) / 4, 128, 0, stream>>>(
+                    x_chunk, codes, scales_gu, ws.f16_row_scale, cur_m);
+                launch_pdl(dim3(kExpertFfSize / (4 * 8), max_blks), 128, stream, moe_fp4_stream_kernel<true>,
+                    moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
+                    ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
+                    codes, scales_gu, ws.f16_row_scale, ws.moe_routed_interm);
+
+                launch_pdl((n_pairs + 3) / 4, 128, stream, moe_fp4_quantize_2term_kernel<1, kExpertFfSize, true>,
+                    ws.moe_routed_interm, codes, scales_dn, ws.f16_row_scale, n_pairs,
+                    static_cast<const uint8_t*>(nullptr), static_cast<const int32_t*>(nullptr));
+                launch_pdl(dim3(kHiddenSize / (8 * 16), max_blks), 256, stream, moe_fp4_stream_kernel<false>,
+                    moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
+                    ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
+                    codes, scales_dn, ws.f16_row_scale, ws.moe_routed_down);
+            }
 
             const int total_vec4 = cur_m * (kHiddenSize >> 2);
             launch_pdl((total_vec4 + 255) / 256, 256, stream, moe_deterministic_combine_kernel<false>,
                 ws.moe_routed_down, ws.moe_topk_w, ws.moe_shexp_scale, out_chunk, cur_m, active);
             if (pdl.status() != cudaSuccess) return pdl.status();
         } else {
-            const int tile_m = (cur_m <= 256) ? 16 : 64;
-            // Both kernels consume identical two-term NVFP4 activations.
-            moe_build_csr_tiles_kernel<<<1, 256, 0, stream>>>(
-                ws.moe_topk_ids, ws.moe_offsets, ws.moe_sorted_pairs, ws.moe_tile_expert,
-                ws.moe_tile_off, ws.moe_tile_cnt, ws.moe_num_tiles, cur_m, tile_m, active,
-                nullptr, nullptr, nullptr);
-
+            build_routes();
             const int n_pairs    = cur_m * kNumExpertsUsed;
             const int max_active = (n_pairs < kNumExperts) ? n_pairs : kNumExperts;
             const int max_blks   = max_active + (n_pairs / tile_m);
@@ -1671,49 +1898,30 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
             uint8_t* a4_codes_gu  = reinterpret_cast<uint8_t*>(ws.f16_act);
             uint8_t* a4_scales_gu = a4_codes_gu + static_cast<size_t>(cur_m) * kHiddenSize;
 
-            const int rows_block = tile_m == 16 ? 32 : 128;
+            constexpr int rows_block = 128;
             dim3 gu_grid(kExpertFfSize / (rows_block / 2), max_blks);
-            if (tile_m == 16) {
-                moe_fp4_quantize_2term_kernel<4, kHiddenSize, true><<<(cur_m + 3) / 4, 128, 0, stream>>>(
-                    x_chunk, a4_codes_gu, a4_scales_gu, ws.f16_row_scale, cur_m);
-                moe_fp4_stream_kernel<true><<<gu_grid, 64, 0, stream>>>(
-                    moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
-                    ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
-                    a4_codes_gu, a4_scales_gu, ws.f16_row_scale, ws.moe_routed_interm);
-            } else {
-                moe_fp4_quantize_2term_kernel<4, kHiddenSize><<<(cur_m + 3) / 4, 128, 0, stream>>>(
-                    x_chunk, a4_codes_gu, a4_scales_gu, ws.f16_row_scale, cur_m);
-                moe_fp4_grouped_mxf4_kernel<true><<<gu_grid, 128, 0, stream>>>(
-                    moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
-                    ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
-                    a4_codes_gu, a4_scales_gu, ws.f16_row_scale, ws.moe_routed_interm);
-            }
+            moe_fp4_quantize_2term_kernel<4, kHiddenSize><<<(cur_m + 3) / 4, 128, 0, stream>>>(
+                x_chunk, a4_codes_gu, a4_scales_gu, ws.f16_row_scale, cur_m);
+            moe_fp4_grouped_mxf4_kernel<true><<<gu_grid, 128, 0, stream>>>(
+                moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
+                ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
+                a4_codes_gu, a4_scales_gu, ws.f16_row_scale, ws.moe_routed_interm);
 
             uint8_t* a4_codes_dn  = reinterpret_cast<uint8_t*>(ws.f16_act);
             uint8_t* a4_scales_dn = a4_codes_dn + static_cast<size_t>(n_pairs) * kExpertFfSize;
 
-            // A 4096-token chunk produces 256 MiB of routed FP32 outputs
-            // per layer. Only round this scratch buffer on long prefill.
+            // Preserve the long-prefill scratch policy for the 64-token tiles.
             const bool bf16_down = !active && cur_m >= 512 && (!reference_rows || reference_rows >= 512) &&
                                    cache && cache->bf16_moe_scratch;
             dim3 dn_grid(kHiddenSize / rows_block, max_blks);
-            if (tile_m == 16) {
-                moe_fp4_quantize_2term_kernel<1, kExpertFfSize, true><<<(n_pairs + 3) / 4, 128, 0, stream>>>(
-                    ws.moe_routed_interm, a4_codes_dn, a4_scales_dn, ws.f16_row_scale, n_pairs);
-                moe_fp4_stream_kernel<false><<<dn_grid, 64, 0, stream>>>(
-                    moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
-                    ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
-                    a4_codes_dn, a4_scales_dn, ws.f16_row_scale, ws.moe_routed_down);
-            } else {
-                moe_fp4_quantize_2term_kernel<1, kExpertFfSize><<<(n_pairs + 3) / 4, 128, 0, stream>>>(
-                    ws.moe_routed_interm, a4_codes_dn, a4_scales_dn, ws.f16_row_scale, n_pairs);
-                auto down = bf16_down ? moe_fp4_grouped_mxf4_kernel<false, true>
-                                      : moe_fp4_grouped_mxf4_kernel<false, false>;
-                down<<<dn_grid, 128, 0, stream>>>(
-                    moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
-                    ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
-                    a4_codes_dn, a4_scales_dn, ws.f16_row_scale, ws.moe_routed_down);
-            }
+            moe_fp4_quantize_2term_kernel<1, kExpertFfSize><<<(n_pairs + 3) / 4, 128, 0, stream>>>(
+                ws.moe_routed_interm, a4_codes_dn, a4_scales_dn, ws.f16_row_scale, n_pairs);
+            auto down = bf16_down ? moe_fp4_grouped_mxf4_kernel<false, true>
+                                  : moe_fp4_grouped_mxf4_kernel<false, false>;
+            down<<<dn_grid, 128, 0, stream>>>(
+                moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
+                ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
+                a4_codes_dn, a4_scales_dn, ws.f16_row_scale, ws.moe_routed_down);
 
             const int total_vec4 = cur_m * (kHiddenSize >> 2);
             auto combine = bf16_down ? moe_deterministic_combine_kernel<true>

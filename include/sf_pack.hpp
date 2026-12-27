@@ -118,7 +118,8 @@ struct ExpertLayerLayout {
 struct PackOpenOptions {
     bool map_to_gpu                = true;  // Enable GPU unified-memory visibility (Grace-Blackwell ATS zero-copy + device slabs)
     bool promote_dense_to_device   = true;  // Promote hot dense/head/hc8/dflash2 (3.63 GB) to 250 GB/s GPU large-page cudaMalloc slabs
-    bool promote_experts_to_device = true;  // Promote 18.12 GB NVFP4 experts to 250 GB/s GPU large-page cudaMalloc slab (PLE 11.52 GB stays 0-ms ATS!)
+    bool promote_experts_to_device = true;  // Promote 18.12 GB NVFP4 experts to 250 GB/s GPU large-page cudaMalloc slab
+    bool promote_ple_to_device     = true;  // Auto-promote 10.73 GiB PLE table to 2 MiB GPU slab when UMA headroom >= 68 GiB (0 page faults!)
     bool prefault_weights          = false; // Optional MADV_WILLNEED / parallel touch on zero-copy sections
     bool include_vision            = false; // Map vision/mmproj to GPU only if requested
     bool include_mtp               = true;  // Map mtp/* sections to GPU

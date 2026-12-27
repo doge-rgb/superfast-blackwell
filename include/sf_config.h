@@ -27,7 +27,8 @@ inline constexpr int      kNumLayers             = 40;
 inline constexpr int      kHiddenSize            = 2048;          // qwen4exp.embedding_length
 inline constexpr int      kVocabSize             = 248320;
 // Draft-only projection. The target head always sees the full vocabulary.
-inline constexpr int      kDraftCommonRows       = 98304;
+// 163,840 covers ASCII/English, code, and Qwen4 multi-byte CJK tokens [98304..163840).
+inline constexpr int      kDraftCommonRows       = 163840;
 inline constexpr int      kDraftTailStart        = 248000;
 inline constexpr int      kDraftHeadRows         = kDraftCommonRows + kVocabSize - kDraftTailStart;
 inline constexpr float    kRmsEps                = 1e-6f;         // ALL norms in qwen4exp & dflash2 use plain * w (1+w already baked!)

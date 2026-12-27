@@ -213,6 +213,7 @@ struct Engine::Impl {
     double                              load_time_ms_         = 0.0;
     double                              kv_pool_gib_          = 0.0;
     std::atomic<int32_t>                in_flight_{0};
+    std::atomic<int32_t>                preparing_reqs_{0};
     std::atomic<int32_t>                active_decode_cnt_{0};
     std::atomic<int64_t>                kv_capacity_tokens_{0};
     std::atomic<int64_t>                kv_used_tokens_{0};
@@ -599,8 +600,8 @@ struct Engine::Impl {
         for (int b : {1, 16, 24}) {
             (void)get_or_capture_target_graph(b, /*full_logits=*/true);
         }
-        for (int b : {16, 32, 64}) {
-            if (active_slots_ >= b) (void)get_or_capture_target_graph(b, false, true);
+        for (int b : {2, 4, 8, 16, 32, 64}) {
+            if (active_slots_ >= b || b <= 8) (void)get_or_capture_target_graph(b, false, true);
         }
         if (weights_.dflash2.loaded) {
             (void)get_or_capture_df2_graph({1, kDfBlockSize, 0});
@@ -898,6 +899,8 @@ struct Engine::Impl {
         // A prefix from another batch may have used a different reduction
         // order. Report probabilities from a reproducible cold forward pass.
         if (st.req.sampling.logprobs < 0 && cfg_.enable_prefix_cache && prefix_cache_.enabled()) {
+            const bool can_defer_full = !need_logits &&
+                (int64_t(N_p) + std::max(0, st.req.max_new_tokens) <= cfg_.max_context);
             pmatch = prefix_cache_.match_and_restore(
                 st.req.session_id,
                 prompt.data(),
@@ -906,7 +909,48 @@ struct Engine::Impl {
                 attn_pool_,
                 gpu_buf_.d_ple_hist,
                 gpu_buf_.d_head_mixed,
-                stream_);
+                stream_,
+                can_defer_full);
+        }
+
+        // Ultra-low-latency Tier-1 deterministic full-prompt cache hit:
+        // Deliver verified `target_argmax` immediately (<1.5 ms TTFT even at 127.5K tokens!)
+        // and restore the 63 MiB GPU GDN/DFlash2/PLE state right after Token #1 is streamed!
+        if (pmatch.hit && pmatch.deferred_copy && pmatch.matched_len == N_p &&
+            pmatch.has_head_mixed && !need_logits && pmatch.target_argmax >= 0) {
+            st.committed_len            = N_p;
+            st.res.cached_prefix_tokens = N_p;
+            st.res.prefilled_tokens     = 0;
+            const int32_t fast_first    = pmatch.target_argmax;
+            DeviceRowLogprobOut fast_lp{};
+            const auto t_pf1 = Clock::now();
+            st.res.prefill_ms = elapsed_ms(t_pf0, t_pf1);
+            if (st.res.prefill_ms > 0.0) {
+                st.res.prefill_tok_per_s = static_cast<double>(N_p) / (st.res.prefill_ms / 1000.0);
+                last_prefill_tps_.store(st.res.prefill_tok_per_s, std::memory_order_relaxed);
+            }
+            bool keep_going = false;
+            if (st.req.max_new_tokens > 0) {
+                keep_going = deliver_emitted_token(st, fast_first, TokenSource::Target, &fast_lp);
+            } else {
+                st.res.finish_reason = "length";
+            }
+            if (st.req.max_new_tokens <= 0 || !keep_going) {
+                retire_slot(st);
+                return;
+            }
+            if (!prefix_cache_.complete_deferred_restore(
+                    pmatch.cache_slot, N_p, st.slot_id, attn_pool_, gpu_buf_.d_ple_hist, stream_)) {
+                st.res.ok            = false;
+                st.res.finish_reason = "error";
+                st.res.error_message = "failed restoring deferred prefix checkpoint";
+                retire_slot(st);
+                return;
+            }
+            if (!reserve_request_pages(st, N_p)) return;
+            st.seq_tokens.assign(prompt.begin(), prompt.end());
+            st.pending_anchor = fast_first;
+            return;
         }
 
         int32_t L_0 = 0;
@@ -1191,6 +1235,14 @@ struct Engine::Impl {
             Clock::time_point t_pf0{};
         };
 
+        struct DeferredRestoreItem {
+            ActiveSlot* st         = nullptr;
+            int         cache_slot = -1;
+            int32_t     np         = 0;
+        };
+        std::vector<DeferredRestoreItem> deferred_restores;
+        deferred_restores.reserve(n);
+
         std::vector<BatchCand> cands;
         cands.reserve(n);
 
@@ -1237,9 +1289,35 @@ struct Engine::Impl {
 
             PrefixMatchResult pmatch{};
             if (cfg_.enable_prefix_cache && prefix_cache_.enabled()) {
+                const bool can_defer_full = !need_log &&
+                    (int64_t(np) + std::max(0, st.req.max_new_tokens) <= cfg_.max_context);
                 pmatch = prefix_cache_.match_and_restore(
                     st.req.session_id, st.req.prompt_tokens.data(), np,
-                    st.slot_id, attn_pool_, gpu_buf_.d_ple_hist, gpu_buf_.d_head_mixed, stream_);
+                    st.slot_id, attn_pool_, gpu_buf_.d_ple_hist, gpu_buf_.d_head_mixed, stream_,
+                    can_defer_full);
+            }
+
+            if (pmatch.hit && pmatch.deferred_copy && pmatch.matched_len == np &&
+                pmatch.has_head_mixed && !need_log && pmatch.target_argmax >= 0) {
+                st.committed_len            = np;
+                st.res.cached_prefix_tokens = np;
+                st.res.prefilled_tokens     = 0;
+                const int32_t fast_first    = pmatch.target_argmax;
+                DeviceRowLogprobOut fast_lp{};
+                st.res.prefill_ms = elapsed_ms(t_pf0, Clock::now());
+                if (st.res.prefill_ms > 0.0) {
+                    st.res.prefill_tok_per_s = static_cast<double>(np) / (st.res.prefill_ms / 1000.0);
+                }
+                if (st.req.max_new_tokens <= 0) {
+                    st.res.finish_reason = "length";
+                    retire_slot(st);
+                } else if (!deliver_emitted_token(st, fast_first, TokenSource::Target, &fast_lp)) {
+                    retire_slot(st);
+                } else {
+                    st.pending_anchor = fast_first;
+                    deferred_restores.push_back(DeferredRestoreItem{&st, pmatch.cache_slot, np});
+                }
+                continue;
             }
 
             int32_t L_0 = 0;
@@ -1287,6 +1365,21 @@ struct Engine::Impl {
             }
 
             cands.push_back(BatchCand{&st, np, L_0, np - L_0, need_log, t_pf0});
+        }
+
+        // Complete deferred GPU slot restores after all cached first tokens have been streamed!
+        for (const auto& dr : deferred_restores) {
+            ActiveSlot& st = *dr.st;
+            if (!prefix_cache_.complete_deferred_restore(
+                    dr.cache_slot, dr.np, st.slot_id, attn_pool_, gpu_buf_.d_ple_hist, stream_)) {
+                st.res.ok            = false;
+                st.res.finish_reason = "error";
+                st.res.error_message = "failed restoring deferred prefix checkpoint";
+                retire_slot(st);
+                continue;
+            }
+            if (!reserve_request_pages(st, dr.np)) continue;
+            st.seq_tokens = st.req.prompt_tokens;
         }
 
         // Neighboring prompts with compatible arithmetic can share HC
@@ -1443,6 +1536,8 @@ struct Engine::Impl {
             }
 
             // Deliver first token across ALL `sub_B` concurrent streams immediately!
+            bool keep_slot[kMaxTreeNodes]{};
+            int32_t picked_first[kMaxTreeNodes]{};
             for (int b = 0; b < sub_B; ++b) {
                 BatchCand& bc  = cands[cur - static_cast<size_t>(sub_B - b)];
                 ActiveSlot& st = *bc.st;
@@ -1454,16 +1549,33 @@ struct Engine::Impl {
                 }
 
                 const int32_t first_tok = gpu_buf_.h_out_tokens[b];
+                picked_first[b] = first_tok;
                 const DeviceRowLogprobOut* lp_ptr =
                     (sub_any_logprobs && st.req.sampling.logprobs >= 0) ? &h_sample_lps_[b] : nullptr;
 
                 if (st.req.max_new_tokens <= 0) {
                     st.res.finish_reason = "length";
-                    retire_slot(st);
-                } else if (!deliver_emitted_token(st, first_tok, TokenSource::Target, lp_ptr)) {
+                    keep_slot[b] = false;
+                } else {
+                    keep_slot[b] = deliver_emitted_token(st, first_tok, TokenSource::Target, lp_ptr);
+                }
+            }
+
+            // Save full-prompt Tier-1 checkpoints after TTFT delivery and before slot retirement!
+            for (int b = 0; b < sub_B; ++b) {
+                BatchCand& bc  = cands[cur - static_cast<size_t>(sub_B - b)];
+                ActiveSlot& st = *bc.st;
+                if (cfg_.enable_prefix_cache && prefix_cache_.enabled() && bc.N_p >= 8) {
+                    prefix_cache_.save_checkpoint(
+                        st.req.session_id, st.req.prompt_tokens.data(), bc.N_p, st.slot_id,
+                        attn_pool_, gpu_buf_.d_ple_hist,
+                        gpu_buf_.d_head_mixed + static_cast<size_t>(b) * kHiddenSize,
+                        stream_, bc.need_log ? -1 : picked_first[b]);
+                }
+                if (!keep_slot[b]) {
                     retire_slot(st);
                 } else {
-                    st.pending_anchor = first_tok;
+                    st.pending_anchor = picked_first[b];
                 }
             }
         }
@@ -1621,13 +1733,23 @@ struct Engine::Impl {
         } else if (C == 1) {
             (void)parse_req_spec_tag(batch[0]->req.session_id, eff_drafter, eff_budget);
         }
+        static const int draft_limit = [] {
+            const char* value = std::getenv("SF_DFLASH_BATCH_LIMIT");
+            return value ? std::clamp(std::atoi(value), 1, kMaxDraftSlots) : 4;
+        }();
+        static const int c2_budget = [] {
+            const char* value = std::getenv("SF_DFLASH_C2_BUDGET");
+            return value ? std::clamp(std::atoi(value), 2, 16) : 4;
+        }();
         const bool spec_enabled = (eff_drafter != DrafterMode::None && eff_budget > 1);
         int per_slot_budget = 1;
         if (spec_enabled) {
-            if (C == 1)       per_slot_budget = std::clamp<int>(eff_budget, 2, kMaxSpecTreeNodes);
-            else if (C <= kMaxDraftSlots)
-                per_slot_budget = std::min<int>({eff_budget, 4, kMaxTreeNodes / C});
-            else              per_slot_budget = 1;
+            if (C == 1)             per_slot_budget = std::clamp<int>(eff_budget, 2, kMaxSpecTreeNodes);
+            else if (C <= draft_limit)
+                per_slot_budget = std::min<int>({eff_budget, (C <= 2) ? c2_budget : 4, kMaxTreeNodes / C});
+            else if (C <= 8)
+                per_slot_budget = std::min<int>({eff_budget, 8, kMaxTreeNodes / C});
+            else                    per_slot_budget = 1;
         }
 
         const bool save_checkpoints = cfg_.enable_prefix_cache && prefix_cache_.enabled();
@@ -1653,10 +1775,6 @@ struct Engine::Impl {
             bool compact = false;
         } proposals[kMaxTreeNodes]{};
         DraftShape shape{0, std::min(kDfBlockSize, per_slot_budget), 0};
-        static const int draft_limit = [] {
-            const char* value = std::getenv("SF_DFLASH_BATCH_LIMIT");
-            return value ? std::clamp(std::atoi(value), 1, kMaxDraftSlots) : kMaxDraftSlots;
-        }();
 
         for (int i = 0; i < C; ++i) {
             ActiveSlot& st = *batch[static_cast<size_t>(i)];
@@ -1773,7 +1891,8 @@ struct Engine::Impl {
                     plan.neural ? &lat : nullptr,
                     plan.suffix ? &st.suffix : nullptr,
                     bucket_costs_,
-                    plan.neural);
+                    plan.neural,
+                    st.neural.calibration_alpha());
                 if (plan.neural) {
                     neural_offered[i] = std::min(st.step_plan.primary_depth, kDfBlockSize - 1);
                     extend_neural_plan(st, cap);
@@ -1846,7 +1965,7 @@ struct Engine::Impl {
         prime_ple(hm.token_ids, hm.prev2_ids, total_rows);
         // Every live slot contributes at least one row. Equality excludes
         // every speculative child, independently of the padded graph bucket.
-        const bool independent_roots = C >= 8 && C == total_rows;
+        const bool independent_roots = C >= 2 && C == total_rows;
         run_target_forward_bucket(M_bucket, batch_needs_logits, independent_roots);
 
         // 3. If any slot uses stochastic sampling, penalties, or logprobs, run GPU Coupled Gumbel-Max!
@@ -1961,7 +2080,13 @@ struct Engine::Impl {
                 const int offered = neural_offered[i];
                 const int count = std::min(offered, out.num_accepted_tokens - 1);
                 const int hits = std::count(out.emitted_sources, out.emitted_sources + count, TokenSource::DFlash);
-                st.neural.observe(hits, offered);
+                float pred_df_ev = 0.0f;
+                for (int m = 1; m < pl.num_nodes; ++m) {
+                    if (pl.source[m] == TokenSource::DFlash && pl.depth[m] <= offered) {
+                        pred_df_ev += pl.reach_prob[m];
+                    }
+                }
+                st.neural.observe(hits, offered, pred_df_ev);
             }
             const int keep_off = total_keep;
             int n_keep = 0;
@@ -2213,20 +2338,37 @@ struct Engine::Impl {
                     return stop_sched_.load(std::memory_order_relaxed) || !pending_queue_.empty();
                 });
                 if (stop_sched_.load(std::memory_order_acquire)) break;
-                // Adaptive HTTP burst coalescing: when concurrent TCP clients fire together (e.g. C=4..32),
-                // poll in 220 us steps ONLY while new requests keep arriving (single C=1 requests add just
-                // 0.22 ms, while 32 concurrent HTTP threads coalesce into ONE fused 40-layer prefill!).
+                // Adaptive HTTP burst coalescing:
+                // - True single-stream cached repeats (`preparing_reqs_ == 0` and exact cache hit >= 512 tokens)
+                //   fire immediately with 0 us sleep!
+                // - Concurrent HTTP bursts (`preparing_reqs_ > 0` while sibling workers parse JSON / run BPE,
+                //   or new sockets arriving within a brief 2x 180 us window) coalesce deterministically into ONE batch!
                 if (!pending_queue_.empty() && active_slots_ > 1 &&
-                    pending_queue_.size() < static_cast<size_t>(active_slots_) &&
-                    !(pending_queue_.size() == 1 && prefix_cache_.has_exact(pending_queue_.front().req.prompt_tokens))) {
-                    for (int spin = 0; spin < 14; ++spin) {
-                        const size_t prev_q = pending_queue_.size();
-                        if (prev_q >= static_cast<size_t>(active_slots_)) break;
-                        lock.unlock();
-                        std::this_thread::sleep_for(std::chrono::microseconds(220));
-                        lock.lock();
-                        if (stop_sched_.load(std::memory_order_relaxed)) break;
-                        if (pending_queue_.size() == prev_q) break; // No new arrival in last 220 us -> fire immediately!
+                    pending_queue_.size() < static_cast<size_t>(active_slots_)) {
+                    const bool skip_single_cached =
+                        pending_queue_.size() == 1 &&
+                        preparing_reqs_.load(std::memory_order_acquire) == 0 &&
+                        in_flight_.load(std::memory_order_relaxed) <= 1 &&
+                        pending_queue_.front().req.prompt_tokens.size() >= 512 &&
+                        prefix_cache_.has_exact(pending_queue_.front().req.prompt_tokens);
+                    if (!skip_single_cached) {
+                        int idle_checks = 0;
+                        for (int spin = 0; spin < 40; ++spin) {
+                            const size_t prev_q = pending_queue_.size();
+                            if (prev_q >= static_cast<size_t>(active_slots_)) break;
+                            const int32_t prep = preparing_reqs_.load(std::memory_order_acquire);
+                            if (prep <= 0 && idle_checks >= 2) break;
+                            lock.unlock();
+                            std::this_thread::sleep_for(std::chrono::microseconds(150));
+                            lock.lock();
+                            if (stop_sched_.load(std::memory_order_relaxed)) break;
+                            if (pending_queue_.size() > prev_q ||
+                                preparing_reqs_.load(std::memory_order_acquire) > 0) {
+                                idle_checks = 0;
+                            } else {
+                                ++idle_checks;
+                            }
+                        }
                     }
                 }
             }
@@ -2330,6 +2472,9 @@ const EngineConfig& Engine::config() const noexcept {
 
 uint64_t Engine::submit(GenerateRequest req, std::function<void(GenerateResult)> on_done) {
     if (!is_loaded()) {
+        if (req.release_preparing_on_submit && impl_) {
+            impl_->preparing_reqs_.fetch_sub(1, std::memory_order_release);
+        }
         GenerateResult r{};
         r.ok            = false;
         r.finish_reason = "error";
@@ -2337,6 +2482,8 @@ uint64_t Engine::submit(GenerateRequest req, std::function<void(GenerateResult)>
         if (on_done) on_done(std::move(r));
         return 0;
     }
+    const bool release_prep = req.release_preparing_on_submit;
+    req.release_preparing_on_submit = false;
     const uint64_t id = (req.request_id != 0)
                             ? req.request_id
                             : impl_->next_req_id_.fetch_add(1, std::memory_order_relaxed);
@@ -2345,9 +2492,17 @@ uint64_t Engine::submit(GenerateRequest req, std::function<void(GenerateResult)>
     {
         std::lock_guard<std::mutex> lock(impl_->queue_mu_);
         impl_->pending_queue_.push_back(Impl::PendingJob{id, Clock::now(), std::move(req), std::move(on_done)});
+        if (release_prep) {
+            impl_->preparing_reqs_.fetch_sub(1, std::memory_order_release);
+        }
     }
     impl_->queue_cv_.notify_one();
     return id;
+}
+
+void Engine::note_preparing_request(int delta) noexcept {
+    if (!impl_ || delta == 0) return;
+    impl_->preparing_reqs_.fetch_add(delta, std::memory_order_acq_rel);
 }
 
 void Engine::cancel(uint64_t request_id) {

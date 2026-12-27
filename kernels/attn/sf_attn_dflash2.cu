@@ -4,6 +4,7 @@
 // Attention Kernels (100% CUDA-Graph Capturable, Blackwell sm_121a)
 // ============================================================================
 
+#include "sf_pdl.cuh"
 #include "sf_attn_internal.cuh"
 
 #include <cfloat>
@@ -34,6 +35,8 @@ __global__ void __launch_bounds__(128) df_kv_commit_kernel(
     const float* __restrict__ d_v_ctx,
     const int32_t* d_accepted, const int32_t* d_slots, const int32_t* d_positions
 ) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int m   = blockIdx.x;
     const int kvh = blockIdx.y;
     const int d   = threadIdx.x; // 0..127
@@ -105,6 +108,8 @@ __global__ void __launch_bounds__(128) df_qk_prepare_kernel(
     const float* __restrict__ d_v, // [B, 2, 128]
     float* __restrict__ d_q_out    // [B, 16, 128]
 ) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int t  = blockIdx.x;
     const int hj = blockIdx.y;
     const int d  = threadIdx.x; // 0..127
@@ -170,6 +175,7 @@ __global__ void __launch_bounds__(128) df_qk_prepare_kernel(
 //       Shared memory stages 16 KV cells at a time (`16 x 128` floats) so K & V are read ONCE from DRAM/L2
 //       and shared across all 8 GQA query heads!
 // ----------------------------------------------------------------------------
+template <int Splits = kDfDecodeSplits>
 __global__ void __launch_bounds__(256) df_window_splitk_kernel(
     AttnPoolDeviceView pv,
     int df_layer_idx,
@@ -179,11 +185,13 @@ __global__ void __launch_bounds__(256) df_window_splitk_kernel(
     int B, const int32_t* __restrict__ slots, int block_rows,
     const float* __restrict__ d_q_rot,         // [B, 16, 128]
     const uint64_t* __restrict__ d_tree_mask,  // optional [B] intra-block ancestor mask
-    float* __restrict__ part_o,                // [B, kDfDecodeSplits, 16, 128]
-    float* __restrict__ part_m,                // [B, kDfDecodeSplits, 16]
-    float* __restrict__ part_l                 // [B, kDfDecodeSplits, 16]
+    float* __restrict__ part_o,                // [B, Splits, 16, 128]
+    float* __restrict__ part_m,                // [B, Splits, 16]
+    float* __restrict__ part_l                 // [B, Splits, 16]
 ) {
-    const int sp   = blockIdx.x;  // 0..15
+    pdl_wait();
+    pdl_launch_dependents();
+    const int sp   = blockIdx.x;  // 0..Splits-1
     const int kvh  = blockIdx.y;  // 0..1
     const int t    = blockIdx.z;  // 0..B-1
     const int lane = threadIdx.x; // 0..31 (4 floats per lane = 128 dims!)
@@ -197,7 +205,7 @@ __global__ void __launch_bounds__(256) df_window_splitk_kernel(
     if (slots) slot = slots[segment];
     const int base_pos = d_pos0 ? d_pos0[segment] : pos0_host;
     const int pos_t    = base_pos + local;
-    const size_t split_idx = (static_cast<size_t>(t) * kDfDecodeSplits + sp) * kDfHeads + qh;
+    const size_t split_idx = (static_cast<size_t>(t) * Splits + sp) * kDfHeads + qh;
 
     if (pos_t < 0) {
         *reinterpret_cast<float4*>(part_o + split_idx * kDfHeadDim + lane * 4) = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -214,7 +222,7 @@ __global__ void __launch_bounds__(256) df_window_splitk_kernel(
     const int lo = max(0, pos_t - kDfWindow + 1);
     const int hi_excl = (d_tree_mask != nullptr) ? (base_pos + block_rows) : (pos_t + 1);
     const int total_span = max(0, hi_excl - lo);
-    const int chunk = (total_span + kDfDecodeSplits - 1) / kDfDecodeSplits;
+    const int chunk = (total_span + Splits - 1) / Splits;
     const int p_start = lo + sp * chunk;
     const int p_end   = min(hi_excl, p_start + chunk);
 
@@ -314,13 +322,16 @@ __global__ void __launch_bounds__(256) df_window_splitk_kernel(
 // 2c. DFlash2 Exact Online Softmax Split-KV Merge Kernel
 //     Grid = (kDfHeads = 16, B), Block = 128 threads
 // ----------------------------------------------------------------------------
+template <int Splits = kDfDecodeSplits>
 __global__ void __launch_bounds__(128) df_window_merge_kernel(
-    const float* __restrict__ part_o, // [B, kDfDecodeSplits, 16, 128]
-    const float* __restrict__ part_m, // [B, kDfDecodeSplits, 16]
-    const float* __restrict__ part_l, // [B, kDfDecodeSplits, 16]
+    const float* __restrict__ part_o, // [B, Splits, 16, 128]
+    const float* __restrict__ part_m, // [B, Splits, 16]
+    const float* __restrict__ part_l, // [B, Splits, 16]
     float* __restrict__ d_attn_out,   // [B, 16, 128] = [B, 2048]
     int B
 ) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int qh = blockIdx.x;
     const int t  = blockIdx.y;
     const int d  = threadIdx.x; // 0..127
@@ -328,8 +339,8 @@ __global__ void __launch_bounds__(128) df_window_merge_kernel(
 
     float g_max = -FLT_MAX;
     #pragma unroll
-    for (int sp = 0; sp < kDfDecodeSplits; ++sp) {
-        const size_t sidx = (static_cast<size_t>(t) * kDfDecodeSplits + sp) * kDfHeads + qh;
+    for (int sp = 0; sp < Splits; ++sp) {
+        const size_t sidx = (static_cast<size_t>(t) * Splits + sp) * kDfHeads + qh;
         const float l = part_l[sidx];
         if (l > 0.0f) g_max = fmaxf(g_max, part_m[sidx]);
     }
@@ -342,8 +353,8 @@ __global__ void __launch_bounds__(128) df_window_merge_kernel(
     float g_l = 0.0f;
     float g_o = 0.0f;
     #pragma unroll
-    for (int sp = 0; sp < kDfDecodeSplits; ++sp) {
-        const size_t sidx = (static_cast<size_t>(t) * kDfDecodeSplits + sp) * kDfHeads + qh;
+    for (int sp = 0; sp < Splits; ++sp) {
+        const size_t sidx = (static_cast<size_t>(t) * Splits + sp) * kDfHeads + qh;
         const float l = part_l[sidx];
         if (l <= 0.0f) continue;
         const float w = expf(part_m[sidx] - g_max);
@@ -378,7 +389,7 @@ void launch_df_kv_commit(
         return;
     }
     const dim3 grid(static_cast<unsigned>(M), static_cast<unsigned>(kDfKvHeads));
-    df_kv_commit_kernel<<<grid, kDfHeadDim, 0, stream>>>(
+    launch_pdl(grid, kDfHeadDim, stream, df_kv_commit_kernel,
         pool->view, df_layer_idx, slot, pos0, d_pos0, M, w.k_norm_bf16, d_k_ctx, d_v_ctx, d_accepted, d_slots, d_positions);
 }
 
@@ -414,20 +425,17 @@ void launch_df_draft_attn(
 
     // 1. Q & KV RMSNorm + NeoX-128 RoPE + Ring Write
     const dim3 prep_grid(static_cast<unsigned>(B), static_cast<unsigned>(kDfHeads + kDfKvHeads));
-    df_qk_prepare_kernel<<<prep_grid, kDfHeadDim, 0, stream>>>(
+    launch_pdl(prep_grid, kDfHeadDim, stream, df_qk_prepare_kernel,
         pv, df_layer_idx, slot, pos0, d_pos0, B, d_slots, block_rows, w.q_norm_bf16, w.k_norm_bf16, d_q, d_k, d_v, d_q_rot);
 
-    // 2. Split-KV Causal Window (2048) GQA Flash-Decoding
-    const dim3 split_grid(static_cast<unsigned>(kDfDecodeSplits),
-                          static_cast<unsigned>(kDfKvHeads),
-                          static_cast<unsigned>(B));
+    // 2. Split-KV Causal Window (2048) GQA Flash-Decoding (4 splits uniformly across all B so 1-slot & batched match bitwise!)
+    constexpr int kFastSplits = 4;
     const dim3 split_block(32, kDfGqaGroup); // 256 threads
-    df_window_splitk_kernel<<<split_grid, split_block, 0, stream>>>(
+    const dim3 split_grid(kFastSplits, static_cast<unsigned>(kDfKvHeads), static_cast<unsigned>(B));
+    launch_pdl(split_grid, split_block, stream, df_window_splitk_kernel<kFastSplits>,
         pv, df_layer_idx, slot, pos0, d_pos0, B, d_slots, block_rows, d_q_rot, d_tree_mask, part_o, part_m, part_l);
-
-    // 3. Online Softmax Merge -> d_attn_out [B, 2048]
     const dim3 merge_grid(static_cast<unsigned>(kDfHeads), static_cast<unsigned>(B));
-    df_window_merge_kernel<<<merge_grid, kDfHeadDim, 0, stream>>>(
+    launch_pdl(merge_grid, kDfHeadDim, stream, df_window_merge_kernel<kFastSplits>,
         part_o, part_m, part_l, d_attn_out, B);
 }
 

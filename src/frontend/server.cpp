@@ -1355,8 +1355,20 @@ struct HttpServer::Impl {
         std::vector<size_t> cuts;
         std::vector<int32_t> ids;
     };
+    struct PreparedChatBody {
+        bool anthropic = false;
+        std::string default_effort;
+        std::string raw_body;
+        json::Value req;
+        FormattedPrompt formatted;
+        std::vector<int32_t> prompt_ids;
+        int32_t doc_end = -1;
+        std::vector<int32_t> pred_tokens;
+        bool omit_thinking = false;
+    };
     std::mutex encoding_mu;
     std::list<Encoding> encodings;
+    std::list<std::shared_ptr<const PreparedChatBody>> prepared_bodies;
 
     bool encode_chat(const FormattedPrompt& prompt, std::vector<int32_t>& ids, std::string& err) {
         if (prompt.text.size() < 4096 || prompt.text.size() > (4u << 20))
@@ -1564,17 +1576,25 @@ struct HttpServer::Impl {
             } while (pr < 0 && errno == EINTR && !stopping.load());
             if (pr <= 0 || stopping.load()) return false;
 
-            char tmp[32768];
+            char tmp[131072];
+            bool got_any = false;
             while (true) {
                 ssize_t n = ::recv(cs->fd, tmp, sizeof(tmp), 0);
                 if (n > 0) {
                     cs->buf.append(tmp, static_cast<size_t>(n));
-                    return true;
+                    got_any = true;
+                    if (static_cast<size_t>(n) < sizeof(tmp)) return true;
+                    // Drain any additional bytes already buffered in the non-blocking socket without re-polling!
+                    struct pollfd quick{};
+                    quick.fd = cs->fd;
+                    quick.events = POLLIN;
+                    if (::poll(&quick, 1, 0) <= 0 || !(quick.revents & POLLIN)) return true;
+                    continue;
                 }
-                if (n == 0) return false;
+                if (n == 0) return got_any;
                 if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) return false;
-                return false;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return got_any;
+                return got_any;
             }
         };
 
@@ -1709,13 +1729,22 @@ struct HttpServer::Impl {
         }
 
         const size_t total_needed = body_start + content_len;
+        if (total_needed > cs->buf.capacity()) {
+            cs->buf.reserve(total_needed);
+        }
         while (cs->buf.size() < total_needed) {
             if (!recv_more(timeout_ms)) return false;
         }
-        if (content_len > 0) {
-            out.body.assign(cs->buf.data() + body_start, content_len);
+        if (content_len > 0 && cs->buf.size() == total_needed) {
+            cs->buf.erase(0, body_start);
+            out.body = std::move(cs->buf);
+            cs->buf.clear();
+        } else {
+            if (content_len > 0) {
+                out.body.assign(cs->buf.data() + body_start, content_len);
+            }
+            cs->buf.erase(0, total_needed);
         }
-        cs->buf.erase(0, total_needed);
         return true;
     }
 
@@ -2123,46 +2152,104 @@ struct HttpServer::Impl {
             return;
         }
 
-        json::Value req;
-        std::string perr;
-        if (!json::parse(http_req.body, req, &perr) || !req.is_object()) {
-            fail(400, "Invalid JSON body: " + perr);
-            return;
+        struct PreparingGuard {
+            const std::function<void(int)>* fn = nullptr;
+            bool active = false;
+            ~PreparingGuard() {
+                if (active && fn && *fn) (*fn)(-1);
+            }
+        } prep_guard{&backend.note_preparing, !count && static_cast<bool>(backend.note_preparing)};
+        if (prep_guard.active) backend.note_preparing(1);
+
+        json::Value req_storage;
+        FormattedPrompt fmt_storage;
+        std::vector<int32_t> prompt_ids;
+        int32_t cached_doc_end = -2;
+        std::vector<int32_t> cached_pred_tokens;
+        bool has_cached_aux = false;
+        bool omit_thinking = false;
+        std::shared_ptr<const PreparedChatBody> hit_prepared;
+
+        if (http_req.body.size() >= 4096 && http_req.body.size() <= (4u << 20)) {
+            std::lock_guard lock(encoding_mu);
+            for (auto it = prepared_bodies.begin(); it != prepared_bodies.end(); ++it) {
+                const auto& entry = *it;
+                if (entry->anthropic == anthropic &&
+                    entry->default_effort == cfg.default_reasoning_effort &&
+                    entry->raw_body.size() == http_req.body.size() &&
+                    entry->raw_body == http_req.body) {
+                    hit_prepared = entry;
+                    prompt_ids = entry->prompt_ids;
+                    cached_doc_end = entry->doc_end;
+                    cached_pred_tokens = entry->pred_tokens;
+                    has_cached_aux = true;
+                    omit_thinking = entry->omit_thinking;
+                    prepared_bodies.splice(prepared_bodies.begin(), prepared_bodies, it);
+                    break;
+                }
+            }
         }
-        const bool omit_thinking = anthropic && req.get("thinking").get("display").as_string() == "omitted";
-        if (anthropic) {
-            json::Value chat;
-            if (!Qwen4ChatFormatter::anthropic_to_chat(req, chat, perr)) {
-                fail(400, perr);
+
+        if (!hit_prepared) {
+            std::string perr;
+            if (!json::parse(http_req.body, req_storage, &perr) || !req_storage.is_object()) {
+                fail(400, "Invalid JSON body: " + perr);
                 return;
             }
-            req = std::move(chat);
+            omit_thinking = anthropic && req_storage.get("thinking").get("display").as_string() == "omitted";
+            if (anthropic) {
+                json::Value chat;
+                if (!Qwen4ChatFormatter::anthropic_to_chat(req_storage, chat, perr)) {
+                    fail(400, perr);
+                    return;
+                }
+                req_storage = std::move(chat);
+            }
+
+            std::string format_source = anthropic ? req_storage.dump(true) : http_req.body;
+            if (!cfg.default_reasoning_effort.empty() &&
+                !req_storage.contains("reasoning_effort") &&
+                !req_storage.contains("enable_thinking") &&
+                !req_storage.contains("thinking") &&
+                !(req_storage.contains("chat_template_kwargs") && req_storage.get("chat_template_kwargs").contains("enable_thinking"))) {
+                json::Value patched = req_storage;
+                patched.set("reasoning_effort", cfg.default_reasoning_effort);
+                format_source = patched.dump(true);
+            }
+
+            const bool add_gen_prompt = req_storage.get("add_generation_prompt").as_bool(true);
+            std::string ferr;
+            if (!Qwen4ChatFormatter::format_request_json(format_source, add_gen_prompt, fmt_storage, ferr)) {
+                fail(400, ferr);
+                return;
+            }
+
+            if (!encode_chat(fmt_storage, prompt_ids, ferr) || prompt_ids.empty()) {
+                fail(400, ferr.empty() ? "Encoded prompt is empty" : ferr);
+                return;
+            }
+
+            if (!count) {
+                cached_doc_end = document_boundary(*tokenizer, prompt_ids);
+                cached_pred_tokens = edit_prediction(*tokenizer, fmt_storage.text);
+                has_cached_aux = true;
+            }
+
+            if (!count && http_req.body.size() >= 4096 && http_req.body.size() <= (4u << 20) &&
+                prompt_ids.size() <= 1048576) {
+                auto entry = std::make_shared<PreparedChatBody>(PreparedChatBody{
+                    anthropic, cfg.default_reasoning_effort, http_req.body,
+                    std::move(req_storage), std::move(fmt_storage), prompt_ids,
+                    cached_doc_end, cached_pred_tokens, omit_thinking});
+                hit_prepared = entry;
+                std::lock_guard lock(encoding_mu);
+                if (prepared_bodies.size() >= 4) prepared_bodies.pop_back();
+                prepared_bodies.push_front(std::move(entry));
+            }
         }
 
-        std::string format_source = anthropic ? req.dump(true) : http_req.body;
-        if (!cfg.default_reasoning_effort.empty() &&
-            !req.contains("reasoning_effort") &&
-            !req.contains("enable_thinking") &&
-            !req.contains("thinking") &&
-            !(req.contains("chat_template_kwargs") && req.get("chat_template_kwargs").contains("enable_thinking"))) {
-            json::Value patched = req;
-            patched.set("reasoning_effort", cfg.default_reasoning_effort);
-            format_source = patched.dump(true);
-        }
-
-        const bool add_gen_prompt = req.get("add_generation_prompt").as_bool(true);
-        FormattedPrompt formatted;
-        std::string ferr;
-        if (!Qwen4ChatFormatter::format_request_json(format_source, add_gen_prompt, formatted, ferr)) {
-            fail(400, ferr);
-            return;
-        }
-
-        std::vector<int32_t> prompt_ids;
-        if (!encode_chat(formatted, prompt_ids, ferr) || prompt_ids.empty()) {
-            fail(400, ferr.empty() ? "Encoded prompt is empty" : ferr);
-            return;
-        }
+        const json::Value& req = hit_prepared ? hit_prepared->req : req_storage;
+        const FormattedPrompt& formatted = hit_prepared ? hit_prepared->formatted : fmt_storage;
 
         if (count) {
             auto result = json::Value::object();
@@ -2358,10 +2445,15 @@ struct HttpServer::Impl {
 
         GenerateRequest greq{};
         greq.session_id = req.get("user").as_string();
-        greq.prompt_tokens = prompt_ids;
-        greq.document_end = document_boundary(*tokenizer, prompt_ids);
+        greq.document_end = has_cached_aux ? cached_doc_end : document_boundary(*tokenizer, prompt_ids);
         greq.sam_literals = sam_literals;
-        greq.prediction_tokens = edit_prediction(*tokenizer, formatted.text);
+        greq.prediction_tokens = has_cached_aux ? std::move(cached_pred_tokens)
+                                                : edit_prediction(*tokenizer, formatted.text);
+        if (thinking_budget > 0 && thinking_budget < max_new_tokens) {
+            greq.prompt_tokens = prompt_ids;
+        } else {
+            greq.prompt_tokens = std::move(prompt_ids);
+        }
         greq.max_new_tokens = max_new_tokens;
         if (!ignore_eos) {
             greq.stop_token_ids = {kImEndId, kEndOfTextId};
@@ -2399,6 +2491,10 @@ struct HttpServer::Impl {
             return true;
         };
 
+        if (prep_guard.active) {
+            greq.release_preparing_on_submit = true;
+            prep_guard.active = false;
+        }
         GenerateResult res = backend.generate(greq);
 
         // If model was still inside <think> when thinking_budget hit, close `\n</think>\n\n`

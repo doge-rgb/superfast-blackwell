@@ -806,7 +806,34 @@ bool BasaltPack::open(const std::string& path, std::string& err, const PackOpenO
 
             if (opts.promote_dense_to_device) {
                 const SectionView* sec_gg = find_section("gguf");
-                if (sec_gg && max_non_ple > 0 && max_non_ple <= ple_off && max_non_ple <= sec_gg->bytes) {
+                bool promote_full_gguf = false;
+                if (sec_gg && opts.promote_ple_to_device && std::getenv("SF_PLE_ON_HOST") == nullptr) {
+                    size_t avail_b = 0;
+                    if (FILE* mem = std::fopen("/proc/meminfo", "r")) {
+                        char mline[256];
+                        size_t kib = 0;
+                        while (std::fgets(mline, sizeof(mline), mem)) {
+                            if (std::sscanf(mline, "MemAvailable: %zu kB", &kib) == 1) {
+                                avail_b = kib * 1024ULL;
+                                break;
+                            }
+                        }
+                        std::fclose(mem);
+                    }
+                    if (avail_b == 0) {
+                        size_t free_b = 0, total_b = 0;
+                        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) avail_b = free_b;
+                    }
+                    // On 128 GiB Spark N1X (~109 GiB available before load), promoting the full 13.56 GiB
+                    // `gguf` section (including 10.73 GiB PLE) into 2-MiB GPU large pages eliminates 100%
+                    // of runtime 4 KiB ATS page faults and turns `prime_ple()` into a 0-ns no-op!
+                    if (avail_b >= (68ULL << 30)) {
+                        promote_full_gguf = true;
+                    }
+                }
+                if (sec_gg && promote_full_gguf && sec_gg->bytes > 0) {
+                    pending.push_back(PendingRegion{0, 0, sec_gg->file_offset, sec_gg->host_ptr, sec_gg->bytes});
+                } else if (sec_gg && max_non_ple > 0 && max_non_ple <= ple_off && max_non_ple <= sec_gg->bytes) {
                     pending.push_back(PendingRegion{0, 0, sec_gg->file_offset, sec_gg->host_ptr, max_non_ple});
                 }
                 for (const char* sname : {"hc8", "dflash2"}) {

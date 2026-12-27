@@ -1,0 +1,569 @@
+{
+  "strategies": [
+    "dflash2-tree",
+    "dflash2-tree"
+  ],
+  "errors": [],
+  "warnings": [],
+  "strict_output": false,
+  "exact_output_matches": 0,
+  "total_requests": 32,
+  "superfast_counter_deltas": [
+    {
+      "ll12_direct_dispatches": 0,
+      "ll12_group_dispatches": 0,
+      "ll12_tiled_dispatches": 0,
+      "bf16_fallback_dispatches": 0,
+      "emitted_tokens_total": 10496
+    },
+    null
+  ],
+  "median_decode_tps": [
+    {},
+    {}
+  ],
+  "batches": {
+    "llm/C16": {
+      "comparable": true,
+      "cached_fraction": {
+        "baseline": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "candidate": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "exact_output_match": false,
+      "quality": [
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 6,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 13,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 5,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 13,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 6,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 7,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 6,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 2,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 2,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 5,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 7,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 8,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 6,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 7,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 2,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 8,
+          "completion_tokens": [
+            400,
+            400
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        }
+      ],
+      "wall_speedup": 1.2590363815550814,
+      "ttft_speedup": 1.8007972309524152,
+      "decode_speedup": 1.1957493774179715
+    },
+    "sf/C16": {
+      "comparable": true,
+      "cached_fraction": {
+        "baseline": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "candidate": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "exact_output_match": false,
+      "quality": [
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 27,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 10,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 10,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 2,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 2,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 6,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 2,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 2,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 2,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 11,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 8,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 6,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 8,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 6,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 6,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        },
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 2,
+          "completion_tokens": [
+            256,
+            256
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        }
+      ],
+      "wall_speedup": 1.3014328160869306,
+      "ttft_speedup": 1.7306385588409419,
+      "decode_speedup": 1.2717018295472744
+    }
+  }
+}

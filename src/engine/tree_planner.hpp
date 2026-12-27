@@ -216,6 +216,7 @@ struct AdaptiveBucketCosts {
     double verify_m24_ms = kInitM24Ms;
     double verify_m32_ms = kInitM32Ms;
     int    obs_b[8]      = {};
+    int    obs_draft     = 0;
 
     double hw_scale() const noexcept {
         if (obs_b[2] > 0) return std::clamp(verify_m8_ms / kInitM8Ms, 0.20, 2.00);
@@ -259,7 +260,7 @@ struct AdaptiveBucketCosts {
 
     void observe_draft_ms(double ms) noexcept {
         if (ms > 0.02 && ms < 50.0) {
-            draft_df2_ms = 0.80 * draft_df2_ms + 0.20 * ms;
+            draft_df2_ms = (obs_draft++ == 0) ? ms : (0.80 * draft_df2_ms + 0.20 * ms);
         }
     }
 };
@@ -344,7 +345,8 @@ public:
         const DFlash2Lattice* df2,
         SuffixAutomaton* suffix,
         const AdaptiveBucketCosts& costs = AdaptiveBucketCosts{},
-        bool has_neural_draft = true
+        bool has_neural_draft = true,
+        float neural_alpha = 1.0f
     ) noexcept {
         // If caller only needs 1 token or disabled speculation, run M=1 directly!
         if (max_budget_m <= 1 || remaining_gen_tokens <= 1) {
@@ -573,7 +575,7 @@ public:
                 }
                 mass = shortlist_mass[p];
                 for (int k = 0; k < K; ++k) choices[k] = k;
-                count = std::min(K, 6);
+                count = std::min(K, 8);
                 std::partial_sort(choices, choices + count, choices + K, [&](int a, int b) {
                     return probs[a] != probs[b] ? probs[a] > probs[b] : a < b;
                 });
@@ -586,12 +588,18 @@ public:
                 const bool is_primary = pass == 0;
                 if (!is_primary) {
                     if (stochastic && (p > 4 || probs[k] < 0.16f)) continue;
-                    if (!stochastic && (p >= kDfBlockSize - 1 || probs[choices[0]] >= 0.84f || probs[k] < 0.03f)) break;
+                    const float dom_cut = calibrated ? ((p == 0) ? 0.975f : (p <= 2 ? 0.94f : 0.86f)) : 0.84f;
+                    const float min_alt = calibrated ? ((p == 0) ? 0.010f : (p <= 2 ? 0.018f : 0.030f)) : 0.03f;
+                    if (!stochastic && (p >= kDfBlockSize - 1 || probs[choices[0]] >= dom_cut || probs[k] < min_alt)) break;
                 }
                 float q = mass * probs[k];
                 // Later rows condition on speculative predecessors. Account
-                // for residual uncertainty beyond the 16-way selector.
-                if (calibrated && p > 0) q *= 0.90f;
+                // for residual uncertainty beyond the 16-way selector, scaled
+                // online by observed vs predicted DFlash2 acceptance.
+                if (calibrated) {
+                    if (p > 0) q *= 0.92f;
+                    q = std::clamp(q * neural_alpha, 0.0f, 0.985f);
+                }
                 if (stochastic) {
                     q = is_primary ? std::min(0.94f, 0.52f + 0.44f * probs[k])
                                    : std::min(0.45f, 0.20f + 0.34f * probs[k]);
@@ -775,11 +783,15 @@ public:
             const double ev_toks = cum_ev[n_take];
             double v_cost = costs.verify_cost_ms(calibrated ? 8 : b);
             if (calibrated) {
-                // Price every topological prefix. Padded rows skip routed
-                // expert work but still run bucket-wide kernels. Anchor the
-                // slopes to M8 so a rare bucket's stale timing cannot dominate.
-                const double live = b <= 8 ? 0.04 : 0.05;
-                const double ratio = 1.0 + live * (n_take - 8) + 0.015 * (b - n_take);
+                // Price every topological prefix accurately for Blackwell m16n8 Tensor Core tiles:
+                // Within M <= 8, all 8 rows share a single m16n8 tile on dense/HC/QSA/head, so marginal
+                // per-row cost is only ~1.8% (routed MoE unique active experts), whereas M > 8 launches
+                // a second m16n8 tile (~4.8% per extra live row).
+                const double ratio = (b <= 8)
+                    ? (1.0 + 0.018 * (n_take - 8) + 0.008 * (b - n_take))
+                    : (b <= 16)
+                        ? (1.0 + 0.028 * (n_take - 8) + 0.008 * (b - n_take))
+                        : (1.0 + 0.045 * (n_take - 8) + 0.012 * (b - n_take));
                 v_cost *= ratio;
             } else if (b > 8) {
                 const double base8      = costs.verify_cost_ms(8);

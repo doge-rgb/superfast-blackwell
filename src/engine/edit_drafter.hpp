@@ -445,11 +445,24 @@ public:
 // not bias this moving estimate of recent neural acceptance.
 struct NeuralAcceptance {
     float rate = 0.0f;
-    void observe(int accepted, int offered) noexcept {
+    float obs_accepted = 0.0f;
+    float obs_predicted = 0.0f;
+
+    void observe(int accepted, int offered, float predicted_draft_ev = -1.0f) noexcept {
         if (offered < 4) return;
-        float fraction = float(std::min(accepted, offered)) / float(offered);
+        const float acc_clamped = float(std::min(accepted, offered));
+        const float fraction = acc_clamped / float(offered);
         rate = 0.65f * rate + 0.35f * fraction;
+        if (predicted_draft_ev > 0.05f) {
+            obs_accepted = 0.85f * obs_accepted + acc_clamped;
+            obs_predicted = 0.85f * obs_predicted + predicted_draft_ev;
+        }
     }
+
+    float calibration_alpha() const noexcept {
+        return std::clamp((obs_accepted + 6.0f) / (obs_predicted + 6.5f), 0.72f, 1.45f);
+    }
+
     bool extend(float reach) const noexcept { return reach >= 0.48f && rate >= 0.60f; }
 };
 

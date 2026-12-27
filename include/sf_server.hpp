@@ -59,6 +59,7 @@ struct ServerBackend {
     std::function<GenerateResult(const GenerateRequest&)> generate;
     std::function<EngineStats()>                          stats;
     std::function<void()>                                 clear_prefix_cache;
+    std::function<void(int)>                              note_preparing;
     int32_t                                               max_context = 1048576;
     int32_t                                               max_running = 32;
 };
@@ -102,6 +103,7 @@ private:
             b.generate = [engine](const GenerateRequest& req) { return engine->generate(req); };
             b.stats = [engine]() { return engine->stats(); };
             b.clear_prefix_cache = [engine]() { engine->clear_prefix_cache(); };
+            b.note_preparing = [engine](int d) { engine->note_preparing_request(d); };
             if (engine->is_loaded()) {
                 b.max_context = engine->config().max_context;
                 b.max_running = engine->config().max_running;

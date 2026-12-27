@@ -11,7 +11,8 @@ from validate_m5_horizontal import validate
 
 ROOT = Path(__file__).resolve().parents[1]
 RESULTS = ROOT / "bench/results/m5_horizontal"
-PLATFORMS = ("blackwell", "mtp", "tree")
+PLATFORMS = ("blackwell", "q8", "tree", "mtp")
+TABLE_PLATFORMS = ("blackwell", "q8", "tree")
 SUITES = ("portable", "c16", "long128")
 LONG = {
     "sf/7500@0/cold": ("7.5K", "cold", "冷读"),
@@ -49,11 +50,16 @@ def context(batch):
     return data
 
 
-def resources(results, baseline):
+def resources(results, baseline, q8_baseline):
     raw = read(results / "blackwell-resources.json")
     capacity = read(baseline / "capacity.json")
     runs = {}
-    for suite, refs in zip(SUITES, (("mtp", "tree"), (None, "c16"), (None, "tree128")), strict=True):
+    suite_refs = (
+        ("q8_portable", "tree", "mtp"),
+        ("q8_c16", "c16", None),
+        ("q8_long128", "tree128", None),
+    )
+    for suite, refs in zip(SUITES, suite_refs, strict=True):
         run = raw[suite]
         if (not run["loaded"] or run["max_context"] != 1048576 or run["kv_capacity_tokens"] != 1077248
                 or run["max_running"] != 64 or run["health_s"] <= 0):
@@ -71,16 +77,17 @@ def resources(results, baseline):
         for mode, ref in zip(PLATFORMS[1:], refs, strict=True):
             if not ref:
                 continue
-            log = read(baseline / f"{ref}.resources.json")
+            ref_dir = q8_baseline if mode == "q8" else baseline
+            log = read(ref_dir / f"{ref}.resources.json")
             after = log["after"]
-            metrics = read(baseline / f"{ref}.json")["metrics_after"]
+            metrics = read(ref_dir / f"{ref}.json")["metrics_after"]
             if (log["tag"] != raw["tag"] or log["exit"] != 0 or after["kv_total_pages"] * 64 != 524288
                     or after["metal_allocated_bytes"] != metrics["metal_allocated_bytes"]):
                 raise ValueError(f"Unexpected resource record for {ref}")
             runs[suite][mode] = dict(health_s=log["health_s"],
                                      peak_rss_gib=max(s["rss"] for s in log["samples"]) / 2**30,
                                      metal_gib=after["metal_allocated_bytes"] / 2**30)
-            if suite == "portable":
+            if suite == "portable" and mode != "q8":
                 metrics = capacity["metrics"][log["mode"]]
                 runs[suite][mode]["metal_1m_gib"] = metrics["metal_allocated_bytes"] / 2**30
     return runs
@@ -98,11 +105,16 @@ def speedups(row):
 
 def summarize(results):
     baseline = results / "m5_max_128g"
-    checks = validate(results, baseline)
+    q8_baseline = results / "m5_max_128g_q8"
+    checks = validate(results, baseline, q8_baseline)
     single, concurrent, long = {}, {}, {}
-    for mode, runs in zip(PLATFORMS, (["blackwell-" + s for s in SUITES], ["mtp"],
-                                     ["tree", "c16", "tree128"]), strict=True):
-        source = results if mode == "blackwell" else baseline
+    mode_runs = (
+        ("blackwell", results, ["blackwell-" + s for s in SUITES]),
+        ("q8", q8_baseline, ["q8_" + s for s in SUITES]),
+        ("tree", baseline, ["tree", "c16", "tree128"]),
+        ("mtp", baseline, ["mtp"]),
+    )
+    for mode, source, runs in mode_runs:
         batches = {}
         for run in runs:
             batches.update(read(source / f"{run}.json")["batches"])
@@ -125,11 +137,12 @@ def summarize(results):
                 if not key.endswith("/cold") and 2 * data["cached_tokens"] < data["prompt_tokens"]:
                     raise ValueError(f"Missing warm prefix for {key}")
                 long.setdefault(key, {})[mode] = data
-    memory = resources(results, baseline)
+    memory = resources(results, baseline, q8_baseline)
     for table in (single, concurrent, long, memory):
         for row in table.values():
             speedups(row)
-    return dict(blackwell_commit="ecfa73e", m5_archive_commit="a7a6226", tag="m5-1227-1448",
+    return dict(blackwell_commit="52ab9ee+", m5_q8_archive_commit="e0869b1",
+                m5_bf16_archive_commit="a7a6226", tag="m5-1227-1448",
                 validation=checks, single_stream=single, concurrent=concurrent,
                 long_context=long, resources=memory)
 
@@ -141,9 +154,9 @@ def line(*items):
 def metric(label, row, key, *, decode=False, cache=False):
     """Parentheses are supplementary. Ratios refer to the leading quantity."""
     lower = key in ("ttft_ms", "health_s")
-    best = (min if lower else max)(row[p][key] for p in PLATFORMS if p in row)
+    best = (min if lower else max)(row[p][key] for p in TABLE_PLATFORMS if p in row)
     cells = []
-    for p in PLATFORMS:
+    for p in TABLE_PLATFORMS:
         if p not in row:
             cells.append("—")
             continue
@@ -159,14 +172,14 @@ def metric(label, row, key, *, decode=False, cache=False):
                 text += f" ({item['prefill_tps']:,.2f})"
             text += f" · {item['cached_tokens']:,}/{item['prompt_tokens']:,}"
         cells.append(text)
-    factors = [f"{row['speedup'][p][key]:.2f}×" if p in row else "—" for p in PLATFORMS[1:]]
+    factors = [f"{row['speedup'][p][key]:.2f}×" if p in row else "—" for p in TABLE_PLATFORMS[1:]]
     return line(label, *cells, " / ".join(factors))
 
 
 def tables(summary, zh=False):
     def header(title):
-        speed = "加速比（相对 MTP / DFlash2）" if zh else "Speedup (vs MTP / vs DFlash2)"
-        return [line(title, "RTX Spark NVFP4 (DFlash2)", "M5 Max BF16 LL12 (MTP)",
+        speed = "加速比（相对 M5 8-bit / BF16）" if zh else "Speedup (vs M5 8-bit / vs BF16)"
+        return [line(title, "RTX Spark NVFP4 (DFlash2)", "M5 Max MLX-8bit (DFlash2)",
                      "M5 Max BF16 LL12 (DFlash2)", speed), line("---", *["---:"] * 4)]
 
     time = "首字延迟，毫秒" if zh else "TTFT, ms"
@@ -180,7 +193,7 @@ def tables(summary, zh=False):
         rows.append(metric(label + rate, row, "e2e_tps", decode=True))
     for name, title in (("story", "故事" if zh else "Story"), ("code", "代码重命名" if zh else "Code Rename")):
         row = summary["single_stream"][name]
-        lengths = {n for p in PLATFORMS for trial in row[p]["completion_tokens"] for n in trial}
+        lengths = {n for p in TABLE_PLATFORMS for trial in row[p]["completion_tokens"] for n in trial}
         if len(lengths) != 1:
             raise ValueError("Different output lengths require separate table labels")
         label = f"{title} · {lengths.pop()}"
@@ -221,7 +234,7 @@ def tables(summary, zh=False):
                         ("metal_gib", "Metal buffers · 512K KV", "Metal 缓冲区 · 512K KV"),
                         ("metal_1m_gib", "Metal buffers · 1M KV", "Metal 缓冲区 · 1M KV")):
         cells = []
-        for p in PLATFORMS:
+        for p in TABLE_PLATFORMS:
             values = [runs[s].get(p, {}).get(key) for s in SUITES]
             if key == "metal_1m_gib":
                 values = values[:1]

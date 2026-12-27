@@ -4,6 +4,7 @@
 // O(1) Speculative Tree Rollback / Accepted-Path Commit Kernels (sm_121a)
 // ============================================================================
 
+#include "sf_pdl.cuh"
 #include "sf_attn_internal.cuh"
 
 #include <algorithm>
@@ -74,7 +75,7 @@ __global__ void set_slot_seq_len_kernel(int32_t* d_slot_seq_len, int slot, int v
 // 1. GDN Recurrent State Commit across all 30 layers x 32 value heads x 4 col-blocks (3,840 CTAs!)
 //    Each CTA (128 threads = 4 row-groups x 32 cols) updates 32 columns of one (layer, v_head)
 //    strictly along `d_accepted_indices[0 .. n_acc - 1]` in registers and writes `S` once!
-__global__ void __launch_bounds__(128, 4) commit_gdn_state_kernel(
+__global__ void __launch_bounds__(128, 8) commit_gdn_state_kernel(
     AttnPoolDeviceView pv,
     int slot,
     const int32_t* __restrict__ d_accepted_indices,
@@ -82,9 +83,11 @@ __global__ void __launch_bounds__(128, 4) commit_gdn_state_kernel(
     int n_accepted_host,
     int start
 ) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int n_acc = (n_accepted_host >= 0) ? n_accepted_host : (d_n_accepted ? *d_n_accepted : 0);
-    if (n_acc <= 0) return;
     const int clamp_n = min(n_acc, pv.max_tree_nodes);
+    if (clamp_n <= start) return;
 
     // Grid.x = 30 * 32 * 4 = 3840
     const int item    = blockIdx.x;
@@ -99,55 +102,60 @@ __global__ void __launch_bounds__(128, 4) commit_gdn_state_kernel(
     const int lane    = tid & 31;        // 0..31 (column within 32-col stripe)
     const int col     = cblk * 32 + lane;
 
-    __shared__ float sk[kGdnStateSize];
+    __shared__ float4 keys[4][8];
+    __shared__ float4 values[8];
     __shared__ float red_kv[4][32];
 
-    float* S_base = pv.d_gdn_state +
-        (((static_cast<size_t>(slot) * kNumGdnLayers + gdn_l) * kGdnVHeads + vh) * kGdnStateSize) * kGdnStateSize;
-
+    // A warp reads one contiguous 128-byte state row per instruction.
+    // Each lane retains one column for the ordered 32-term dot product.
+    float* state = pv.d_gdn_state + (((static_cast<size_t>(slot) * kNumGdnLayers + gdn_l)
+        * kGdnVHeads + vh) * kGdnStateSize + rg * 32) * kGdnStateSize + col;
     float s_reg[32];
     #pragma unroll
     for (int r = 0; r < 32; ++r) {
-        s_reg[r] = S_base[(rg * 32 + r) * kGdnStateSize + col];
+        s_reg[r] = state[r * kGdnStateSize];
     }
 
     for (int step = start; step < clamp_n; ++step) {
         const int node = d_accepted_indices ? d_accepted_indices[step] : step;
         if (node < 0 || node >= pv.max_tree_nodes) continue;
 
-        const float* kn_ptr = pv.d_spec_gdn_kn +
-            (((static_cast<size_t>(gdn_l) * pv.max_tree_nodes + node) * kGdnKHeads + qh) * kGdnStateSize);
-        const float* v_ptr  = pv.d_spec_gdn_v +
-            (((static_cast<size_t>(gdn_l) * pv.max_tree_nodes + node) * kGdnVHeads + vh) * kGdnStateSize);
-        const size_t gb_idx = (static_cast<size_t>(gdn_l) * pv.max_tree_nodes + node) * kGdnVHeads + vh;
+        const int row = gdn_l * pv.max_tree_nodes + node;
+        const int gb_idx = row * kGdnVHeads + vh;
+        const float* kn_ptr = pv.d_spec_gdn_kn + (row * kGdnKHeads + qh) * kGdnStateSize;
+        const float* v_ptr = pv.d_spec_gdn_v + gb_idx * kGdnStateSize;
 
-        sk[tid] = kn_ptr[tid];
-        __syncthreads();
+        // Each warp stages its own 32 keys. All four share one V stripe
+        // after the CTA barrier that publishes the partial dot products.
+        if (lane < 8) keys[rg][lane] = reinterpret_cast<const float4*>(kn_ptr)[rg * 8 + lane];
+        if (tid < 8) values[tid] = reinterpret_cast<const float4*>(v_ptr)[cblk * 8 + tid];
+        __syncwarp();
 
         const float g_val = expf(pv.d_spec_gdn_gate[gb_idx]);
         const float b_val = pv.d_spec_gdn_beta[gb_idx];
+        const float* sk = reinterpret_cast<const float*>(keys[rg]);
 
         float kv_part = 0.0f;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
-            kv_part = fmaf(s_reg[r], sk[rg * 32 + r], kv_part);
+            kv_part = fmaf(s_reg[r], sk[r], kv_part);
         }
         red_kv[rg][lane] = kv_part;
         __syncthreads();
 
         const float kv_col = red_kv[0][lane] + red_kv[1][lane] + red_kv[2][lane] + red_kv[3][lane];
-        const float delta  = (v_ptr[col] - g_val * kv_col) * b_val;
+        const float delta  = (reinterpret_cast<const float*>(values)[lane] - g_val * kv_col) * b_val;
 
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
-            s_reg[r] = fmaf(g_val, s_reg[r], sk[rg * 32 + r] * delta);
+            s_reg[r] = fmaf(g_val, s_reg[r], sk[r] * delta);
         }
         __syncthreads();
     }
 
     #pragma unroll
     for (int r = 0; r < 32; ++r) {
-        S_base[(rg * 32 + r) * kGdnStateSize + col] = s_reg[r];
+        state[r * kGdnStateSize] = s_reg[r];
     }
 }
 
@@ -159,6 +167,8 @@ __global__ void __launch_bounds__(256) commit_gdn_conv_kernel(
     const int32_t* __restrict__ d_n_accepted,
     int n_accepted_host
 ) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int n_acc = (n_accepted_host >= 0) ? n_accepted_host : (d_n_accepted ? *d_n_accepted : 0);
     if (n_acc <= 0) return;
     const int clamp_n = min(n_acc, pv.max_tree_nodes);
@@ -205,6 +215,8 @@ __global__ void __launch_bounds__(256) commit_qsa_kv_and_indexer_kernel(
     const int32_t* __restrict__ d_n_accepted,
     int n_accepted_host
 ) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int n_acc = (n_accepted_host >= 0) ? n_accepted_host : (d_n_accepted ? *d_n_accepted : 0);
     const int past_len = (past_len_arg >= 0) ? past_len_arg : pv.d_slot_seq_len[slot];
     if (n_acc <= 0) return;
@@ -811,20 +823,21 @@ void launch_attn_commit_accepted(
     AttnPoolDeviceView& pv = pool->view;
 
     // 1. Commit all 30 GDN recurrent states [30 * 32 * 4 = 3840 CTAs]
-    if (!gdn_root_committed || n_accepted_host != 1) {
-        commit_gdn_state_kernel<<<kNumGdnLayers * kGdnVHeads * 4, 128, 0, stream>>>(
-            pv, slot, d_accepted_indices, d_n_accepted, n_accepted_host, gdn_root_committed ? 1 : 0);
+    const int start = gdn_root_committed ? 1 : 0;
+    if (n_accepted_host < 0 || n_accepted_host > start) {
+        launch_pdl(kNumGdnLayers * kGdnVHeads * 4, 128, stream, commit_gdn_state_kernel,
+            pv, slot, d_accepted_indices, d_n_accepted, n_accepted_host, start);
     }
 
     // 2. Commit all 30 GDN 3-tap conv rings
     if (!conv_committed) {
         const dim3 conv_grid((kGdnConvChannels + 255) / 256, kNumGdnLayers);
-        commit_gdn_conv_kernel<<<conv_grid, 256, 0, stream>>>(
+        launch_pdl(conv_grid, 256, stream, commit_gdn_conv_kernel,
             pv, slot, d_accepted_indices, d_n_accepted, n_accepted_host);
     }
 
     // 3. Commit all 10 QSA paged KV cells + Block-4 Indexer + slot sequence length
-    commit_qsa_kv_and_indexer_kernel<<<kNumQsaLayers, 256, 0, stream>>>(
+    launch_pdl(kNumQsaLayers, 256, stream, commit_qsa_kv_and_indexer_kernel,
         pv, slot, past_len_before_verify, d_accepted_indices, d_n_accepted, n_accepted_host);
 }
 

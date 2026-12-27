@@ -130,6 +130,7 @@ struct GenerateRequest {
     // Optional proposal metadata only. Neither enters the prompt or target KV.
     std::vector<int32_t> prediction_tokens;
     std::shared_ptr<const std::vector<uint8_t>> sam_literals;
+    bool release_preparing_on_submit = false;
 };
 
 // Detailed per-request result & performance telemetry
@@ -260,6 +261,7 @@ public:
     // Non-blocking async submission returning request_id handle (can be cancelled via `cancel()`).
     uint64_t submit(GenerateRequest req, std::function<void(GenerateResult)> on_done);
     void cancel(uint64_t request_id);
+    void note_preparing_request(int delta) noexcept;
 
     // Clear Radix/Block Prefix Cache (useful between cold vs warm TTFT benchmarks).
     void clear_prefix_cache();

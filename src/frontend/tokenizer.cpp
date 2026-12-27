@@ -18,6 +18,7 @@
 #include <list>
 #include <mutex>
 #include <random>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -1775,13 +1776,81 @@ bool Tokenizer::encode_segments(std::string_view text,
     const size_t n = text.size();
 
     size_t next_cut = 0;
+    auto encode_plain_fast = [&](std::string_view sub) -> bool {
+        if (sub.size() < 32768) {
+            return encode_plain(sub, tls, out, err);
+        }
+        // Split large plain-text documents across up to 8 threads at provably BPE-invariant boundaries:
+        // In `pretokenize_qwen4`, any byte offset `p` where `sub[p - 1] == '\n'` and `sub[p]` is printable
+        // non-whitespace ASCII `[0x21..0x7E]` is guaranteed to terminate the preceding `\n` / punctuation+`\n`
+        // pretoken at `p` (Rules 1-7 never cross `\n` followed by non-whitespace ASCII!).
+        const size_t target_threads = std::min<size_t>(8, std::max<size_t>(2, sub.size() / 16384));
+        std::vector<size_t> bounds;
+        bounds.reserve(target_threads + 1);
+        bounds.push_back(0);
+        const size_t step = sub.size() / target_threads;
+        for (size_t t = 1; t < target_threads; ++t) {
+            size_t p = std::max(bounds.back() + 4096, t * step);
+            while (p + 1 < sub.size()) {
+                if (sub[p - 1] == '\n') {
+                    const uint8_t nxt = static_cast<uint8_t>(sub[p]);
+                    if (nxt >= 0x21u && nxt <= 0x7Eu) break;
+                }
+                ++p;
+            }
+            if (p + 4096 < sub.size() && p > bounds.back()) {
+                bounds.push_back(p);
+            }
+        }
+        bounds.push_back(sub.size());
+        const size_t nt = bounds.size() - 1;
+        if (nt <= 1) {
+            return encode_plain(sub, tls, out, err);
+        }
+
+        std::vector<std::vector<int32_t>> part_ids(nt);
+        std::vector<std::string> part_err(nt);
+        std::vector<std::thread> workers;
+        workers.reserve(nt - 1);
+        for (size_t t = 1; t < nt; ++t) {
+            workers.emplace_back([&, t] {
+                static thread_local ThreadScratch wtls;
+                wtls.reset_for(instance_id_);
+                const std::string_view chunk = sub.substr(bounds[t], bounds[t + 1] - bounds[t]);
+                part_ids[t].reserve(chunk.size() / 3 + 16);
+                (void)encode_plain(chunk, wtls, part_ids[t], part_err[t]);
+            });
+        }
+        {
+            const std::string_view chunk0 = sub.substr(bounds[0], bounds[1] - bounds[0]);
+            part_ids[0].reserve(chunk0.size() / 3 + 16);
+            (void)encode_plain(chunk0, tls, part_ids[0], part_err[0]);
+        }
+        for (auto& w : workers) w.join();
+        size_t add_total = 0;
+        for (size_t t = 0; t < nt; ++t) {
+            if (!part_err[t].empty()) {
+                err = std::move(part_err[t]);
+                return false;
+            }
+            add_total += part_ids[t].size();
+        }
+        if (out.size() + add_total > out.capacity()) {
+            out.reserve(std::max(out.size() + add_total, out.capacity() * 2));
+        }
+        for (size_t t = 0; t < nt; ++t) {
+            out.insert(out.end(), part_ids[t].begin(), part_ids[t].end());
+        }
+        return true;
+    };
+
     auto encode_run = [&](size_t a, size_t b) -> bool {
         while (next_cut < cuts.size() && cuts[next_cut] <= a) ++next_cut;
         for (; next_cut < cuts.size() && cuts[next_cut] < b; ++next_cut) {
-            if (!encode_plain(text.substr(a, cuts[next_cut] - a), tls, out, err)) return false;
+            if (!encode_plain_fast(text.substr(a, cuts[next_cut] - a))) return false;
             a = cuts[next_cut];
         }
-        return encode_plain(text.substr(a, b - a), tls, out, err);
+        return encode_plain_fast(text.substr(a, b - a));
     };
 
     const TextSpan* p_spans = nullptr;

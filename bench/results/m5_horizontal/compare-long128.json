@@ -50,9 +50,9 @@
           "ignore_eos": true
         }
       ],
-      "wall_speedup": 3.238767471620916,
-      "ttft_speedup": 3.247875957333125,
-      "decode_speedup": 1.9443268307790305
+      "wall_speedup": 4.545782912018881,
+      "ttft_speedup": 4.562644258346353,
+      "decode_speedup": 2.427980838760042
     },
     "sf/128k/repeat": {
       "comparable": true,
@@ -81,9 +81,9 @@
           "ignore_eos": true
         }
       ],
-      "wall_speedup": 1.765450009969407,
-      "ttft_speedup": 0.9038785770221686,
-      "decode_speedup": 1.7970641959317237
+      "wall_speedup": 2.4044215314024338,
+      "ttft_speedup": 2.3596622063025916,
+      "decode_speedup": 2.4324635306075257
     },
     "sf/128k/reask": {
       "comparable": true,
@@ -112,9 +112,9 @@
           "ignore_eos": true
         }
       ],
-      "wall_speedup": 2.798482918142941,
-      "ttft_speedup": 5.023322217096786,
-      "decode_speedup": 2.4340812103975757
+      "wall_speedup": 3.519428110428839,
+      "ttft_speedup": 5.732109034036641,
+      "decode_speedup": 3.1369411244033865
     }
   }
 }

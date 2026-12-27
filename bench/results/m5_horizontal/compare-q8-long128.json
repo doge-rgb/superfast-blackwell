@@ -1,0 +1,120 @@
+{
+  "strategies": [
+    "dflash2-tree",
+    "dflash2-tree"
+  ],
+  "errors": [],
+  "warnings": [],
+  "strict_output": false,
+  "exact_output_matches": 0,
+  "total_requests": 3,
+  "superfast_counter_deltas": [
+    {
+      "ll12_direct_dispatches": 0,
+      "ll12_group_dispatches": 0,
+      "ll12_tiled_dispatches": 0,
+      "bf16_fallback_dispatches": 0,
+      "emitted_tokens_total": 96
+    },
+    null
+  ],
+  "median_decode_tps": [
+    {},
+    {}
+  ],
+  "batches": {
+    "sf/128k/cold": {
+      "comparable": true,
+      "cached_fraction": {
+        "baseline": [
+          0.0
+        ],
+        "candidate": [
+          0.0
+        ]
+      },
+      "exact_output_match": false,
+      "quality": [
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 66,
+          "completion_tokens": [
+            32,
+            32
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        }
+      ],
+      "wall_speedup": 3.607647261301241,
+      "ttft_speedup": 3.6173063722403818,
+      "decode_speedup": 2.4186804318733386
+    },
+    "sf/128k/repeat": {
+      "comparable": true,
+      "cached_fraction": {
+        "baseline": [
+          1.0
+        ],
+        "candidate": [
+          1.0
+        ]
+      },
+      "exact_output_match": false,
+      "quality": [
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 66,
+          "completion_tokens": [
+            32,
+            32
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        }
+      ],
+      "wall_speedup": 2.2797152024528105,
+      "ttft_speedup": 1.8414426652050215,
+      "decode_speedup": 2.308830319648679
+    },
+    "sf/128k/reask": {
+      "comparable": true,
+      "cached_fraction": {
+        "baseline": [
+          0.9992941951471995
+        ],
+        "candidate": [
+          0.9997961008203021
+        ]
+      },
+      "exact_output_match": false,
+      "quality": [
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 0,
+          "completion_tokens": [
+            32,
+            32
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        }
+      ],
+      "wall_speedup": 2.4947633879565156,
+      "ttft_speedup": 3.5594487212709316,
+      "decode_speedup": 2.329136586731973
+    }
+  }
+}
