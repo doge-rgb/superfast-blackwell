@@ -80,7 +80,10 @@ def comparison_table(sf, basalt, clients, zh=False):
             ratio = b / a if metric in ("ready_s", "peak_gib", "ttft_ms") else a / b
             left.append(f"**{a:,.2f}**" if ratio > 1 else f"{a:,.2f}")
             right.append(f"**{b:,.2f}**" if ratio < 1 else f"{b:,.2f}")
-            ratios.append(f"**{ratio:.2f}×**" if ratio > 1 else f"{ratio:.2f}×")
+            # Keep close results distinguishable from a tie.
+            digits = 3 if ratio != 1 and round(ratio, 2) == 1 else 2
+            speedup = f"{ratio:.{digits}f}×"
+            ratios.append(f"**{speedup}**" if ratio > 1 else speedup)
         columns = [cn if zh else en, " / ".join(left), " / ".join(right), " / ".join(ratios)]
         lines.append("| " + " | ".join(columns) + " |")
 

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 
 namespace sf {
 
@@ -64,6 +65,21 @@ __global__ void fill_int32_array_kernel(int32_t* dst, int n, int32_t val, bool i
     if (i < n) {
         dst[i] = iota_mode ? i : val;
     }
+}
+
+// Q6_K costs less bandwidth for the short reads in verification. The
+// override compares both paths while keeping every graph bucket consistent.
+bool packed_dense(int reference_rows) {
+    static const bool all = std::getenv("SF_DENSE_INT8_DECODE") != nullptr;
+    return all || reference_rows > kNativeDenseRows;
+}
+
+// A PLE commit precedes the first compact row, and the output HC reads
+// only FP32. Select by request length so batching cannot change precision.
+kernels::HcPrefillResidual hc_prefill_residual(uint16_t* scratch, int ref,
+                                                int base, int layer, bool ffn) {
+    if (!scratch || ref < 512 || layer < kPleLayer) return {};
+    return {scratch + base * kHcDim, layer == kPleLayer && !ffn, layer == kNumLayers - 1 && ffn};
 }
 
 // Lookup DFlash2 tap slot [0..4] if layer `l` is `kDfTargetLayers[k] + 1` ({20, 24, 28, 32, 36}), else -1.
@@ -182,49 +198,48 @@ bool alloc_engine_gpu_buffers(
         dev_alloc(reinterpret_cast<void**>(&buf.d_df2_commit_taps), mt * kDfTapDim * sizeof(float),    "d_df2_commit_taps") &&
         dev_alloc(reinterpret_cast<void**>(&buf.d_df2_ctx),         dt * kHiddenSize * sizeof(float),  "d_df2_ctx") &&
         dev_alloc(reinterpret_cast<void**>(&buf.d_df2_ctx_norm),    dt * kHiddenSize * sizeof(float),  "d_df2_ctx_norm") &&
-        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_block_toks),  kDfBlockSize * sizeof(int32_t),    "d_df2_block_toks") &&
-        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_pos0),        sizeof(int32_t),                   "d_df2_pos0") &&
-        pinned_alloc(reinterpret_cast<void**>(&buf.h_df2_stage_pin),2 * sizeof(int32_t),               "h_df2_stage_pin") &&
+        dev_alloc(reinterpret_cast<void**>(&buf.d_draft), sizeof(DraftBatchInput), "d_draft") &&
+        pinned_alloc(reinterpret_cast<void**>(&buf.h_draft), sizeof(DraftBatchInput), "h_draft") &&
 
-        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_x),           kDfBlockSize * kHiddenSize * sizeof(float), "d_df2_x") &&
-        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_xn),          kDfBlockSize * kHiddenSize * sizeof(float), "d_df2_xn") &&
-        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_dyn),         kDfBlockSize * 512ULL * sizeof(float),      "d_df2_dyn") &&
-        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_conv_out),    kDfBlockSize * kHiddenSize * sizeof(float), "d_df2_conv_out") &&
-        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_q),           kDfBlockSize * kHiddenSize * sizeof(float), "d_df2_q") &&
+        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_x),           mt * kHiddenSize * sizeof(float), "d_df2_x") &&
+        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_xn),          mt * kHiddenSize * sizeof(float), "d_df2_xn") &&
+        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_dyn),         mt * 512ULL * sizeof(float),      "d_df2_dyn") &&
+        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_conv_out),    mt * kHiddenSize * sizeof(float), "d_df2_conv_out") &&
+        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_q),           mt * kHiddenSize * sizeof(float), "d_df2_q") &&
         dev_alloc(reinterpret_cast<void**>(&buf.d_df2_k),           dt * 256ULL * sizeof(float),                "d_df2_k") &&
         dev_alloc(reinterpret_cast<void**>(&buf.d_df2_v),           dt * 256ULL * sizeof(float),                "d_df2_v") &&
-        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_attn_out),    kDfBlockSize * kHiddenSize * sizeof(float), "d_df2_attn_out") &&
-        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_proj_out),    kDfBlockSize * kHiddenSize * sizeof(float), "d_df2_proj_out") &&
-        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_gate),        kDfBlockSize * kDfFfSize * sizeof(float),   "d_df2_gate") &&
-        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_up),          kDfBlockSize * kDfFfSize * sizeof(float),   "d_df2_up") &&
-        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_swiglu),      kDfBlockSize * kDfFfSize * sizeof(float),   "d_df2_swiglu") &&
-        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_final_norm),  (kDfBlockSize - 1) * kHiddenSize * sizeof(float), "d_df2_final_norm") &&
-        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_sel_h),       (kDfBlockSize - 1) * kDfRank * sizeof(float), "d_df2_sel_h") &&
+        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_attn_out),    mt * kHiddenSize * sizeof(float), "d_df2_attn_out") &&
+        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_proj_out),    mt * kHiddenSize * sizeof(float), "d_df2_proj_out") &&
+        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_gate),        mt * kDfFfSize * sizeof(float),   "d_df2_gate") &&
+        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_up),          mt * kDfFfSize * sizeof(float),   "d_df2_up") &&
+        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_swiglu),      mt * kDfFfSize * sizeof(float),   "d_df2_swiglu") &&
+        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_final_norm),  mt * kHiddenSize * sizeof(float), "d_df2_final_norm") &&
+        dev_alloc(reinterpret_cast<void**>(&buf.d_df2_sel_h),       mt * kDfRank * sizeof(float), "d_df2_sel_h") &&
 
         mapped_alloc(reinterpret_cast<void**>(&buf.h_df2_top_ids),
                      reinterpret_cast<void**>(&buf.d_df2_top_ids),
-                     (kDfBlockSize - 1) * kDfTopK * sizeof(int32_t), "df2_top_ids") &&
+                     mt * kDfTopK * sizeof(int32_t), "df2_top_ids") &&
         mapped_alloc(reinterpret_cast<void**>(&buf.h_df2_top_lps),
                      reinterpret_cast<void**>(&buf.d_df2_top_lps),
-                     (kDfBlockSize - 1) * kDfTopK * sizeof(float),   "df2_top_lps") &&
+                     mt * kDfTopK * sizeof(float),   "df2_top_lps") &&
         mapped_alloc(reinterpret_cast<void**>(&buf.h_df2_pairs),
                      reinterpret_cast<void**>(&buf.d_df2_pairs),
-                     (kDfBlockSize - 1) * kDfTopK * kDfTopK * sizeof(float), "df2_pairs") &&
+                     mt * kDfTopK * kDfTopK * sizeof(float), "df2_pairs") &&
         mapped_alloc(reinterpret_cast<void**>(&buf.h_df2_draft_ids),
                      reinterpret_cast<void**>(&buf.d_df2_draft_ids),
-                     (kDfBlockSize - 1) * sizeof(int32_t), "df2_draft_ids") &&
+                     mt * sizeof(int32_t), "df2_draft_ids") &&
         mapped_alloc(reinterpret_cast<void**>(&buf.h_df2_conf),
                      reinterpret_cast<void**>(&buf.d_df2_conf),
-                     (kDfBlockSize - 1) * sizeof(float), "df2_conf");
+                     mt * sizeof(float), "df2_conf");
 
     if (!ok) {
         free_engine_gpu_buffers(buf);
         return false;
     }
 
-    // Initialize `d_iota = [0, 1, ..., max_rows - 1]` and `d_df2_block_toks = [248077 x 8]` once!
+    // Initialize `d_iota = [0, 1, ..., max_rows - 1]` once!
     fill_int32_array_kernel<<<(buf.max_rows + 255) / 256, 256>>>(buf.d_iota, buf.max_rows, 0, true);
-    fill_int32_array_kernel<<<1, 32>>>(buf.d_df2_block_toks, kDfBlockSize, kDfMaskTokenId, false);
+    std::fill_n(buf.h_draft->tokens, kMaxTreeNodes, kDfMaskTokenId);
     cudaDeviceSynchronize();
 
     if (out_bytes) *out_bytes = total_b;
@@ -271,9 +286,8 @@ void free_engine_gpu_buffers(EngineGpuBuffers& buf) {
     dfree(buf.d_df2_commit_taps);
     dfree(buf.d_df2_ctx);
     dfree(buf.d_df2_ctx_norm);
-    dfree(buf.d_df2_block_toks);
-    dfree(buf.d_df2_pos0);
-    hfree(buf.h_df2_stage_pin);
+    dfree(buf.d_draft);
+    hfree(buf.h_draft);
 
     dfree(buf.d_df2_x);
     dfree(buf.d_df2_xn);
@@ -335,6 +349,7 @@ cudaError_t emit_target_decode_forward(
     bool scalar_order,
     bool capture
 ) {
+    const bool use_int8 = packed_dense(1);
     kernels::PdlScope pdl(capture);
     // The reference width selects arithmetic only. Storage and launches
     // always use the actual row count, including for unpadded M=1.
@@ -396,7 +411,7 @@ cudaError_t emit_target_decode_forward(
             buf.d_mixed,
             buf.d_inj_attn,
             M, gemm_ws, stream,
-            tap_dst, (tap_k >= 0) ? kDfTapDim : 0, hc_reference_rows);
+            tap_dst, (tap_k >= 0) ? kDfTapDim : 0, hc_reference_rows, gemm_cache);
         pending_ffn_write = false;
 
         // Sequence-Mixing Sublayer (GDN vs QSA)
@@ -404,7 +419,7 @@ cudaError_t emit_target_decode_forward(
             kernels::launch_linear_pair(
                 lw.gdn.attn_qkv,  buf.d_qkv_or_qfull,
                 lw.gdn.attn_gate, buf.d_z_or_gated,
-                buf.d_mixed, M, gemm_cache, gemm_ws, stream);
+                buf.d_mixed, M, gemm_cache, gemm_ws, stream, use_int8);
 
             kernels::launch_gdn_sequence(
                 lw.gdn, gdn_ord++, attn_pool,
@@ -413,13 +428,13 @@ cudaError_t emit_target_decode_forward(
 
             kernels::launch_linear(
                 lw.gdn.ssm_out, buf.d_gdn_y, buf.d_block_out,
-                M, gemm_cache, gemm_ws, stream);
+                M, gemm_cache, gemm_ws, stream, use_int8);
         } else {
             kernels::launch_linear_triple(
                 lw.qsa.attn_q, buf.d_qkv_or_qfull,
                 lw.qsa.attn_k, buf.d_qsa_k,
                 lw.qsa.attn_v, buf.d_qsa_v,
-                buf.d_mixed, M, gemm_cache, gemm_ws, stream);
+                buf.d_mixed, M, gemm_cache, gemm_ws, stream, use_int8);
 
             kernels::launch_qsa_attention(
                 lw.qsa, qsa_ord++, attn_pool,
@@ -428,7 +443,7 @@ cudaError_t emit_target_decode_forward(
 
             kernels::launch_linear(
                 lw.qsa.attn_output, buf.d_z_or_gated, buf.d_block_out,
-                M, gemm_cache, gemm_ws, stream);
+                M, gemm_cache, gemm_ws, stream, use_int8);
         }
 
         // Pre-FFN Hyper-Connection Read (fusing Attn `gr_write`!) + Fused MoE
@@ -439,7 +454,7 @@ cudaError_t emit_target_decode_forward(
             buf.d_inj_attn,
             buf.d_mixed,
             buf.d_inj_ffn,
-            M, gemm_ws, stream, nullptr, 0, hc_reference_rows);
+            M, gemm_ws, stream, nullptr, 0, hc_reference_rows, gemm_cache);
 
         const cudaError_t moe_status = kernels::launch_moe_layer(
             lw.moe, l, buf.d_mixed, buf.d_block_out,
@@ -456,7 +471,7 @@ cudaError_t emit_target_decode_forward(
         pending_ffn_write ? buf.d_inj_ffn   : nullptr,
         buf.d_head_mixed,
         /*d_out_inject=*/nullptr,
-        M, gemm_ws, stream, nullptr, 0, hc_reference_rows);
+        M, gemm_ws, stream, nullptr, 0, hc_reference_rows, gemm_cache);
 
     if (full_logits) {
         kernels::launch_lm_head_logits(
@@ -487,6 +502,7 @@ void emit_target_prefill_chunk(
     int tap_tail_rows,
     cudaStream_t stream
 ) {
+    const bool use_int8 = packed_dense(chunk_len);
     if (chunk_len <= 0) return;
     // A new checkpoint can make the whole next chunk eligible. Commit each
     // circular KV position at most once, retaining only its newest value.
@@ -501,6 +517,8 @@ void emit_target_prefill_chunk(
     kernels::launch_embedding_gather(
         weights.token_embd, buf.d_prefill_toks, chunk_len, /*d_out_emb=*/nullptr, buf.d_R, stream);
 
+    auto* hc_scratch = kernels::use_bf16_hc_prefill(weights, gemm_cache)
+        ? reinterpret_cast<uint16_t*>(buf.d_ple_norm_out) : nullptr;
     bool pending_ffn_write = false;
     int  gdn_ord           = 0;
     int  qsa_ord           = 0;
@@ -537,7 +555,8 @@ void emit_target_prefill_chunk(
             pending_ffn_write ? buf.d_inj_ffn   : nullptr,
             buf.d_mixed,
             buf.d_inj_attn,
-            chunk_len, gemm_ws, stream);
+            chunk_len, gemm_ws, stream, nullptr, 0, 0, gemm_cache,
+            hc_prefill_residual(hc_scratch, chunk_len, 0, l, false));
         pending_ffn_write = false;
 
         // Copy only the tail `<= 2048` rows' `d_mixed` into `d_df2_taps` via 2D async D2D memcpy!
@@ -560,21 +579,21 @@ void emit_target_prefill_chunk(
             kernels::launch_linear_pair(
                 lw.gdn.attn_qkv,  buf.d_qkv_or_qfull,
                 lw.gdn.attn_gate, buf.d_z_or_gated,
-                buf.d_mixed, chunk_len, gemm_cache, gemm_ws, stream);
+                buf.d_mixed, chunk_len, gemm_cache, gemm_ws, stream, use_int8);
 
             const auto projection = kernels::prepare_gdn_q6_projection(
-                lw.gdn.ssm_out, chunk_len, gemm_cache, gemm_ws);
+                lw.gdn.ssm_out, chunk_len, gemm_cache, gemm_ws, use_int8);
             kernels::launch_gdn_prefill(
                 lw.gdn, gdn_ord++, attn_pool, slot, pos0, chunk_len,
                 buf.d_mixed, buf.d_qkv_or_qfull, buf.d_z_or_gated,
-                buf.d_gdn_y, stream, projection.slabs);
+                buf.d_gdn_y, stream, projection.slabs, projection.i8);
 
-            if (projection.slabs) {
+            if (projection) {
                 kernels::launch_gdn_q6_projection(projection, buf.d_block_out, chunk_len, stream);
             } else {
                 kernels::launch_linear(
                     lw.gdn.ssm_out, buf.d_gdn_y, buf.d_block_out,
-                    chunk_len, gemm_cache, gemm_ws, stream);
+                    chunk_len, gemm_cache, gemm_ws, stream, use_int8);
             }
         } else {
             // Only KV and indexer state survive the last layer of an
@@ -582,7 +601,7 @@ void emit_target_prefill_chunk(
             if (l == kNumLayers - 1 && !eval_last_token_head) {
                 kernels::launch_linear_pair(
                     lw.qsa.attn_k, buf.d_qsa_k, lw.qsa.attn_v, buf.d_qsa_v,
-                    buf.d_mixed, chunk_len, gemm_cache, gemm_ws, stream);
+                    buf.d_mixed, chunk_len, gemm_cache, gemm_ws, stream, use_int8);
                 kernels::launch_qsa_prefill(
                     lw.qsa, qsa_ord, attn_pool, slot, pos0, chunk_len,
                     buf.d_mixed, nullptr, buf.d_qsa_k, buf.d_qsa_v, nullptr, stream);
@@ -592,7 +611,7 @@ void emit_target_prefill_chunk(
                 lw.qsa.attn_q, buf.d_qkv_or_qfull,
                 lw.qsa.attn_k, buf.d_qsa_k,
                 lw.qsa.attn_v, buf.d_qsa_v,
-                buf.d_mixed, chunk_len, gemm_cache, gemm_ws, stream);
+                buf.d_mixed, chunk_len, gemm_cache, gemm_ws, stream, use_int8);
 
             kernels::launch_qsa_prefill(
                 lw.qsa, qsa_ord++, attn_pool, slot, pos0, chunk_len,
@@ -601,7 +620,7 @@ void emit_target_prefill_chunk(
 
             kernels::launch_linear(
                 lw.qsa.attn_output, buf.d_z_or_gated, buf.d_block_out,
-                chunk_len, gemm_cache, gemm_ws, stream);
+                chunk_len, gemm_cache, gemm_ws, stream, use_int8);
         }
 
         kernels::launch_hc_read(
@@ -611,7 +630,8 @@ void emit_target_prefill_chunk(
             buf.d_inj_attn,
             buf.d_mixed,
             buf.d_inj_ffn,
-            chunk_len, gemm_ws, stream);
+            chunk_len, gemm_ws, stream, nullptr, 0, 0, gemm_cache,
+            hc_prefill_residual(hc_scratch, chunk_len, 0, l, true));
 
         kernels::launch_moe_layer(
             lw.moe, l, buf.d_mixed, buf.d_block_out,
@@ -667,6 +687,7 @@ void emit_target_batched_prefill(
     cudaStream_t stream
 ) {
     if (!slices || num_slices <= 0 || total_rows <= 0) return;
+    const bool use_int8 = packed_dense(slices[0].len);
 
     bool any_taps = false;
     if (weights.dflash2.loaded && total_rows <= buf.max_df2_tap_rows) {
@@ -681,7 +702,10 @@ void emit_target_batched_prefill(
     auto hc_class = [](int n) {
         return n < 6 ? 0 : n < 48 ? 1 : n <= 128 ? 2 : n < 512 ? 3 : 4;
     };
-    auto read_hc = [&](const HcWeights& hc, bool write_prev, const float* in_inj, float* out_inj) {
+    auto* hc_scratch = kernels::use_bf16_hc_prefill(weights, gemm_cache)
+        ? reinterpret_cast<uint16_t*>(buf.d_ple_norm_out) : nullptr;
+    auto read_hc = [&](const HcWeights& hc, bool write_prev, const float* in_inj, float* out_inj,
+                       int layer, bool ffn) {
         for (int s = 0; s < num_slices;) {
             const int ref = slices[s].len;
             const int base = slices[s].row_off;
@@ -697,7 +721,8 @@ void emit_target_batched_prefill(
                 write_prev ? buf.d_block_out + base * kHiddenSize : nullptr,
                 write_prev ? in_inj + base * kHcCount : nullptr,
                 buf.d_mixed + base * kHiddenSize, out_inj + base * kHcCount,
-                n, gemm_ws, stream, nullptr, 0, ref);
+                n, gemm_ws, stream, nullptr, 0, ref, gemm_cache,
+                hc_prefill_residual(hc_scratch, ref, base, layer, ffn));
         }
     };
 
@@ -736,7 +761,7 @@ void emit_target_batched_prefill(
             }
         }
 
-        read_hc(lw.hc_attn, pending_ffn_write, buf.d_inj_ffn, buf.d_inj_attn);
+        read_hc(lw.hc_attn, pending_ffn_write, buf.d_inj_ffn, buf.d_inj_attn, l, false);
         pending_ffn_write = false;
 
         if (any_taps) {
@@ -759,7 +784,7 @@ void emit_target_batched_prefill(
             kernels::launch_linear_pair(
                 lw.gdn.attn_qkv,  buf.d_qkv_or_qfull,
                 lw.gdn.attn_gate, buf.d_z_or_gated,
-                buf.d_mixed, total_rows, gemm_cache, gemm_ws, stream);
+                buf.d_mixed, total_rows, gemm_cache, gemm_ws, stream, use_int8);
 
             kernels::launch_gdn_batched_prefill(
                 lw.gdn, cur_gdn, attn_pool, slices, num_slices, total_rows,
@@ -767,14 +792,14 @@ void emit_target_batched_prefill(
 
             kernels::launch_linear(
                 lw.gdn.ssm_out, buf.d_gdn_y, buf.d_block_out,
-                total_rows, gemm_cache, gemm_ws, stream);
+                total_rows, gemm_cache, gemm_ws, stream, use_int8);
         } else {
             const int cur_qsa = qsa_ord++;
             kernels::launch_linear_triple(
                 lw.qsa.attn_q, buf.d_qkv_or_qfull,
                 lw.qsa.attn_k, buf.d_qsa_k,
                 lw.qsa.attn_v, buf.d_qsa_v,
-                buf.d_mixed, total_rows, gemm_cache, gemm_ws, stream);
+                buf.d_mixed, total_rows, gemm_cache, gemm_ws, stream, use_int8);
 
             for (int s = 0; s < num_slices; ++s) {
                 const size_t ro = static_cast<size_t>(slices[s].row_off);
@@ -790,24 +815,26 @@ void emit_target_batched_prefill(
 
             kernels::launch_linear(
                 lw.qsa.attn_output, buf.d_z_or_gated, buf.d_block_out,
-                total_rows, gemm_cache, gemm_ws, stream);
+                total_rows, gemm_cache, gemm_ws, stream, use_int8);
         }
 
-        read_hc(lw.hc_ffn, true, buf.d_inj_attn, buf.d_inj_ffn);
+        read_hc(lw.hc_ffn, true, buf.d_inj_attn, buf.d_inj_ffn, l, true);
 
         // Keep the single-row, narrow FP16 and wide NVFP4 paths distinct.
         for (int s = 0; s < num_slices;) {
             const int base = slices[s].row_off;
-            int n = slices[s++].len;
+            const int ref = slices[s++].len;
+            int n = ref;
             if (n > 24) {
-                while (s < num_slices && slices[s].len > 24) n += slices[s++].len;
+                while (s < num_slices && slices[s].len > 24 && (slices[s].len >= 512) == (ref >= 512))
+                    n += slices[s++].len;
             } else if (n > 1) {
                 while (s < num_slices && slices[s].len > 1 && n + slices[s].len <= 24)
                     n += slices[s++].len;
             }
             kernels::launch_moe_layer(
                 lw.moe, l, buf.d_mixed + base * kHiddenSize, buf.d_block_out + base * kHiddenSize,
-                n, gemm_cache, gemm_ws, stream);
+                n, gemm_cache, gemm_ws, stream, nullptr, false, false, ref);
         }
         pending_ffn_write = true;
     }
@@ -948,26 +975,30 @@ void emit_dflash2_commit_taps(
 }
 
 // ============================================================================
-// Full 5-Layer DFlash2 Block Draft Pass (`B = 8`, 100% CUDA-Graph Capturable!)
+// Full 5-Layer DFlash2 batched draft pass
 // ============================================================================
-void emit_dflash2_draft_forward(
+cudaError_t emit_dflash2_draft_forward(
     const ModelWeights& weights,
     const kernels::GemmWeightCache* gemm_cache,
     void* gemm_ws,
     kernels::AttnStatePool* attn_pool,
     EngineGpuBuffers& buf,
-    int slot,
-    cudaStream_t stream, bool compact
+    DraftShape shape,
+    cudaStream_t stream, bool capture
 ) {
     const DFlash2Weights& df = weights.dflash2;
-    if (!df.loaded) return;
+    if (!df.loaded) return cudaSuccess;
+    kernels::PdlScope pdl(capture);
 
-    constexpr int B  = kDfBlockSize;     // 8
-    constexpr int D1 = kDfBlockSize - 1; // 7
+    if (shape.count < 1 || shape.count > kMaxDraftSlots || shape.width < 2 ||
+        shape.width > kDfBlockSize || shape.compact < 0 || shape.compact > shape.count ||
+        shape.count * shape.width > kMaxTreeNodes) return cudaErrorInvalidValue;
+    const int B = shape.count * shape.width;
+    const int D1 = shape.width - 1;
 
-    // 1. Gather `[anchor, 7 x mask_id]` embeddings into `d_df2_x [8, 2048]`
+    // Gather one anchor and D1 masked rows per block.
     kernels::launch_embedding_gather(
-        weights.token_embd, buf.d_df2_block_toks, B, buf.d_df2_x, /*d_out_R=*/nullptr, stream);
+        weights.token_embd, buf.d_draft->tokens, B, buf.d_df2_x, /*d_out_R=*/nullptr, stream);
 
     // 2. All 5 DFlash2 Sliding-Window GQA + 2-Tap Dynamic Conv + SwiGLU Layers
     for (int l = 0; l < kDfLayers; ++l) {
@@ -980,7 +1011,7 @@ void emit_dflash2_draft_forward(
             dl.attn_conv_proj, buf.d_df2_xn, buf.d_df2_dyn, B, gemm_cache, gemm_ws, stream);
         kernels::launch_df_dyn_conv2(
             buf.d_df2_xn, buf.d_df2_dyn, dl.attn_conv_base,
-            buf.d_df2_conv_out, B, B, /*is_post_add=*/false, stream);
+            buf.d_df2_conv_out, B, shape.width, /*is_post_add=*/false, stream);
 
         kernels::launch_linear_triple(
             dl.q_proj, buf.d_df2_q,
@@ -989,16 +1020,16 @@ void emit_dflash2_draft_forward(
             buf.d_df2_conv_out, B, gemm_cache, gemm_ws, stream);
 
         kernels::launch_df_draft_attn(
-            dl, l, attn_pool, slot, /*pos0=*/0, buf.d_df2_pos0, B,
+            dl, l, attn_pool, 0, 0, buf.d_draft->positions, B,
             buf.d_df2_q, buf.d_df2_k, buf.d_df2_v,
-            /*d_tree_mask=*/nullptr, buf.d_df2_attn_out, stream);
+            /*d_tree_mask=*/nullptr, buf.d_df2_attn_out, stream, buf.d_draft->slots, shape.width);
 
         kernels::launch_linear(
             dl.o_proj, buf.d_df2_attn_out, buf.d_df2_proj_out, B, gemm_cache, gemm_ws, stream);
         // CRITICAL: Convolve `d_df2_proj_out` (o_proj output) and ADD into residual `d_df2_x`!
         kernels::launch_df_dyn_conv2(
             buf.d_df2_proj_out, buf.d_df2_dyn, dl.attn_conv_base,
-            buf.d_df2_x, B, B, /*is_post_add=*/true, stream);
+            buf.d_df2_x, B, shape.width, /*is_post_add=*/true, stream);
 
         // SwiGLU MLP half wrapped in dynamic 2-tap group conv
         kernels::launch_rms_norm_bf16w(
@@ -1007,7 +1038,7 @@ void emit_dflash2_draft_forward(
             dl.mlp_conv_proj, buf.d_df2_xn, buf.d_df2_dyn, B, gemm_cache, gemm_ws, stream);
         kernels::launch_df_dyn_conv2(
             buf.d_df2_xn, buf.d_df2_dyn, dl.mlp_conv_base,
-            buf.d_df2_conv_out, B, B, /*is_post_add=*/false, stream);
+            buf.d_df2_conv_out, B, shape.width, /*is_post_add=*/false, stream);
 
         kernels::launch_linear_pair(
             dl.gate_proj, buf.d_df2_gate,
@@ -1019,36 +1050,33 @@ void emit_dflash2_draft_forward(
             dl.down_proj, buf.d_df2_swiglu, buf.d_df2_proj_out, B, gemm_cache, gemm_ws, stream);
         kernels::launch_df_dyn_conv2(
             buf.d_df2_proj_out, buf.d_df2_dyn, dl.mlp_conv_base,
-            buf.d_df2_x, B, B, /*is_post_add=*/true, stream);
+            buf.d_df2_x, B, shape.width, /*is_post_add=*/true, stream);
     }
 
-    // 3. Final RMSNorm on draft candidate rows `1 .. 7` (`d_df2_x + kHiddenSize`)
-    kernels::launch_rms_norm_bf16w(
-        buf.d_df2_x + kHiddenSize, df.norm_bf16, buf.d_df2_final_norm,
-        D1, kHiddenSize, kRmsEps, stream);
-
-    // 4. Shared LM Head Top-16 Logprobs + Bilinear Candidate Selector `[7, 16, 16]` Transition Scores!
-    kernels::launch_lm_head_topk_logprobs(
-        weights.lm_head, buf.d_df2_final_norm,
-        buf.d_df2_top_ids, buf.d_df2_top_lps,
-        D1, kDfTopK, gemm_cache, gemm_ws, stream, compact);
-
+    // Exclude anchors and pack the rows of each vocabulary group together.
+    for (int i = 0; i < shape.count; ++i) {
+        kernels::launch_rms_norm_bf16w(
+            buf.d_df2_x + (i * shape.width + 1) * kHiddenSize, df.norm_bf16,
+            buf.d_df2_final_norm + i * D1 * kHiddenSize, D1, kHiddenSize, kRmsEps, stream);
+    }
+    for (int group = 0; group < 2; ++group) {
+        const int start = group ? shape.compact * D1 : 0;
+        const int rows = (group ? shape.count - shape.compact : shape.compact) * D1;
+        if (rows == 0) continue;
+        kernels::launch_lm_head_topk_logprobs(
+            weights.lm_head, buf.d_df2_final_norm + start * kHiddenSize,
+            buf.d_df2_top_ids + start * kDfTopK, buf.d_df2_top_lps + start * kDfTopK,
+            rows, kDfTopK, gemm_cache, gemm_ws, stream, group == 0);
+    }
     kernels::launch_linear(
         df.sel_hidden_proj, buf.d_df2_final_norm, buf.d_df2_sel_h,
-        D1, gemm_cache, gemm_ws, stream);
+        D1 * shape.count, gemm_cache, gemm_ws, stream);
 
     kernels::launch_df_candidate_select(
-        buf.d_df2_block_toks,
-        buf.d_df2_top_ids,
-        buf.d_df2_top_lps,
-        buf.d_df2_sel_h,
-        df.pred_codebook,
-        df.succ_codebook,
-        D1, kDfTopK, kDfRank,
-        buf.d_df2_draft_ids,
-        buf.d_df2_conf,
-        buf.d_df2_pairs,
-        stream);
+        buf.d_draft->tokens, buf.d_df2_top_ids, buf.d_df2_top_lps, buf.d_df2_sel_h,
+        df.pred_codebook, df.succ_codebook, D1, kDfTopK, kDfRank,
+        buf.d_df2_draft_ids, buf.d_df2_conf, buf.d_df2_pairs, stream, shape.count);
+    return pdl.status();
 }
 
 } // namespace sf

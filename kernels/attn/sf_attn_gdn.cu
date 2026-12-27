@@ -777,9 +777,12 @@ __global__ void __launch_bounds__(512, 1) gdn_tree_recurrence_norm_kernel(
 inline constexpr int kGdnChunk = 16;
 
 struct alignas(128) GdnPrefillQkChunk {
-    float q[kGdnChunk][kGdnStateSize]; // [16, 128] FP32
-    float k[kGdnChunk][kGdnStateSize]; // [16, 128] FP32
-}; // 16,384 B
+    uint16_t q_hi[kGdnChunk][kGdnStateSize];
+    uint16_t q_lo[kGdnChunk][kGdnStateSize];
+    uint16_t k_hi[kGdnChunk][kGdnStateSize];
+    uint16_t k_lo[kGdnChunk][kGdnStateSize];
+};
+static_assert(sizeof(GdnPrefillQkChunk) == 16384);
 
 struct alignas(128) GdnPrefillCtl {
     float solve[kGdnChunk][kGdnChunk]; // (I + L)^-1 diag(beta) [16, 16]
@@ -926,8 +929,9 @@ __global__ void __launch_bounds__(256) gdn_prefill_prepare_kernel(
     const int start = chunk * kGdnChunk;
     const int len   = min(kGdnChunk, max(0, T - start));
 
-    __shared__ float sm_q[kGdnChunk][kGdnStateSize];
-    __shared__ float sm_k[kGdnChunk][kGdnStateSize];
+    // Skew the aligned float4 loads used for the Gram matrices.
+    __shared__ float sm_q[kGdnChunk][kGdnStateSize + 4];
+    __shared__ float sm_k[kGdnChunk][kGdnStateSize + 4];
     __shared__ float sm_sumsq[8][kGdnChunk];
     __shared__ float sm_kk[kGdnChunk][kGdnChunk];
     __shared__ float sm_qk[kGdnChunk][kGdnChunk];
@@ -976,13 +980,17 @@ __global__ void __launch_bounds__(256) gdn_prefill_prepare_kernel(
     for (int r = 0; r < kGdnChunk; ++r) {
         const float ss  = sm_sumsq[w0][r] + sm_sumsq[w0 + 1][r] + sm_sumsq[w0 + 2][r] + sm_sumsq[w0 + 3][r];
         const float inv = (r < len) ? rsqrtf(ss + kRmsEps) : 0.0f;
-        const float vn  = vals[r] * inv;
+        const float vn  = __fmul_rn(vals[r], inv);
+        const auto hi = __float2bfloat16_rn(vn);
+        const auto lo = __float2bfloat16_rn(vn - __bfloat162float(hi));
         if (is_k) {
             sm_k[r][d]    = vn;
-            dst_qk.k[r][d] = vn;
+            dst_qk.k_hi[r][d] = __bfloat16_as_ushort(hi);
+            dst_qk.k_lo[r][d] = __bfloat16_as_ushort(lo);
         } else {
             sm_q[r][d]    = vn;
-            dst_qk.q[r][d] = vn;
+            dst_qk.q_hi[r][d] = __bfloat16_as_ushort(hi);
+            dst_qk.q_lo[r][d] = __bfloat16_as_ushort(lo);
         }
     }
 
@@ -1080,49 +1088,28 @@ __device__ __forceinline__ uint32_t gdn_pack_u16x2(uint16_t lo, uint16_t hi) {
     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
 }
 
-template <int K_DIM, int A_STRIDE, int B_STRIDE>
-__device__ __forceinline__ void warp_gemm_prepacked_2xbf16(
-    float (&c)[4],
-    const uint16_t (&sm_A_hi)[16][A_STRIDE],
-    const uint16_t (&sm_A_lo)[16][A_STRIDE],
-    const uint16_t (&sm_B_hi)[8][B_STRIDE],
-    const uint16_t (&sm_B_lo)[8][B_STRIDE],
-    int lane
-) {
-    const int gid = lane >> 2;
-    const int lid = lane & 3;
-    #pragma unroll
-    for (int k0 = 0; k0 < K_DIM; k0 += 16) {
-        const int kc = k0 + 2 * lid;
-        const uint32_t ah0 = *reinterpret_cast<const uint32_t*>(&sm_A_hi[gid][kc]);
-        const uint32_t ah1 = *reinterpret_cast<const uint32_t*>(&sm_A_hi[gid + 8][kc]);
-        const uint32_t ah2 = *reinterpret_cast<const uint32_t*>(&sm_A_hi[gid][kc + 8]);
-        const uint32_t ah3 = *reinterpret_cast<const uint32_t*>(&sm_A_hi[gid + 8][kc + 8]);
-
-        const uint32_t al0 = *reinterpret_cast<const uint32_t*>(&sm_A_lo[gid][kc]);
-        const uint32_t al1 = *reinterpret_cast<const uint32_t*>(&sm_A_lo[gid + 8][kc]);
-        const uint32_t al2 = *reinterpret_cast<const uint32_t*>(&sm_A_lo[gid][kc + 8]);
-        const uint32_t al3 = *reinterpret_cast<const uint32_t*>(&sm_A_lo[gid + 8][kc + 8]);
-
-        const uint32_t bh0 = *reinterpret_cast<const uint32_t*>(&sm_B_hi[gid][kc]);
-        const uint32_t bh1 = *reinterpret_cast<const uint32_t*>(&sm_B_hi[gid][kc + 8]);
-        const uint32_t bl0 = *reinterpret_cast<const uint32_t*>(&sm_B_lo[gid][kc]);
-        const uint32_t bl1 = *reinterpret_cast<const uint32_t*>(&sm_B_lo[gid][kc + 8]);
-
-        mma_m16n8k16_bf16_f32(c, al0, al1, al2, al3, bh0, bh1);
-        mma_m16n8k16_bf16_f32(c, ah0, ah1, ah2, ah3, bl0, bl1);
-        mma_m16n8k16_bf16_f32(c, ah0, ah1, ah2, ah3, bh0, bh1);
-    }
-}
-
 // 2c. Chunk-16 Tensor Core Register-Resident State-Streaming Recurrence Kernel!
 //     - Grid = (kGdnVHeads = 32, 4 = 128 / 32) = 128 CTAs (saturates all 48 Blackwell SMs!)
 //     - Block = 128 threads (4 warps: warp `w` in 0..3 owns an 8-column stripe `vstart + w*8 .. vstart + w*8 + 7`
 //       and keeps ALL 128 key rows x 8 cols of `S` in `st_reg[8][4]` = 32 registers across ALL chunks!)
-//     - Collaboratively pre-splits shared `K`, `Q`, `K^T`, `solve`, and `mqk` into bank-conflict-free 2xBF16 smem
-//       tiles ONCE per chunk across all 128 threads and fuses `pred = K*S` + `hist = Q*S` in a single `S` pass!
+//     - Transpose the 8x8 state fragments in registers so each warp can
+//       reuse its own high and residual operands for both K*S and Q*S.
+__device__ __forceinline__ uint32_t gdn_transpose8(uint32_t x) {
+    uint32_t t;
+    asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(t) : "r"(x));
+    return t;
+}
+
+__device__ __forceinline__ void gdn_transpose_pair(float x, float y, uint32_t& hi, uint32_t& lo) {
+    const auto b = __floats2bfloat162_rn(x, y);
+    const float2 f = __bfloat1622float2(b);
+    const auto l = __floats2bfloat162_rn(x - f.x, y - f.y);
+    hi = gdn_transpose8(*reinterpret_cast<const uint32_t*>(&b));
+    lo = gdn_transpose8(*reinterpret_cast<const uint32_t*>(&l));
+}
+
 template <typename Layout>
-__global__ void __launch_bounds__(128, 1) gdn_prefill_chunk_tc_kernel(
+__global__ void __launch_bounds__(128, 3) gdn_prefill_chunk_tc_kernel(
     float* __restrict__ d_gdn_state,               // [32, 128, 128] of slot & layer
     const float* __restrict__ d_conv_hist,         // [3, 8192]
     const float* __restrict__ d_qkv,               // [T, 8192]
@@ -1158,37 +1145,23 @@ __global__ void __launch_bounds__(128, 1) gdn_prefill_chunk_tc_kernel(
     const int gid    = lane >> 2;       // 0..7
     const int lid    = lane & 3;        // 0..3
 
-    union SharedStageA {
-        struct {
-            uint16_t q_hi[kGdnChunk][kStrK];
-            uint16_t q_lo[kGdnChunk][kStrK];
-        } q;
-        struct {
-            uint16_t kt_hi[8][kGdnChunk][kStrC];
-            uint16_t kt_lo[8][kGdnChunk][kStrC];
-        } kt;
-    };
-
     __shared__ __align__(16) uint16_t     sm_k_hi[kGdnChunk][kStrK];    // 4.25 KiB
     __shared__ __align__(16) uint16_t     sm_k_lo[kGdnChunk][kStrK];    // 4.25 KiB
-    __shared__ __align__(16) SharedStageA sm_stage;                     // 12.0 KiB
-    __shared__ __align__(16) uint16_t     sm_S_hi[4][8][kStrK];         // 8.50 KiB (col-major [warp][col][kr])
-    __shared__ __align__(16) uint16_t     sm_S_lo[4][8][kStrK];         // 8.50 KiB
+    __shared__ __align__(16) uint16_t     sm_q_hi[kGdnChunk][kStrK];
+    __shared__ __align__(16) uint16_t     sm_q_lo[kGdnChunk][kStrK];
     __shared__ __align__(16) uint16_t     sm_ctl_hi[kGdnChunk][kStrC];  // 0.75 KiB
     __shared__ __align__(16) uint16_t     sm_ctl_lo[kGdnChunk][kStrC];  // 0.75 KiB
-    __shared__ __align__(16) uint16_t     sm_w_hi[4][8][kStrC];         // 1.50 KiB (col-major [warp][col][tok])
-    __shared__ __align__(16) uint16_t     sm_w_lo[4][8][kStrC];         // 1.50 KiB
     __shared__ float                      sm_prefix[kGdnChunk];
     __shared__ float                      sm_suffix[kGdnChunk];
     __shared__ float                      sm_tot_dec;
-    __shared__ float                      sm_v_raw[kGdnChunk][DV];      // 2.00 KiB coalesced parallel DRAM staging
+    __shared__ float                      sm_v_raw[kGdnChunk + 3][DV];      // Three history rows, then 16 new rows
     __shared__ float                      sm_v_conv[kGdnChunk][DV];     // 2.00 KiB
 
     float* S_head = d_gdn_state + static_cast<size_t>(vh) * kGdnStateSize * kGdnStateSize;
     const int w_col0 = vstart + warp * 8;
     const int c0 = 2 * lid, c1 = 2 * lid + 1;
 
-    // Load warp's [128, 8] state slice ONCE into `st_reg[8][4]` (D-fragment layout) AND `sm_S_{hi,lo}[warp]`!
+    // Load warp's [128, 8] state slice ONCE into `st_reg[8][4]` (D-fragment layout)
     float st_reg[8][4];
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
@@ -1198,28 +1171,11 @@ __global__ void __launch_bounds__(128, 1) gdn_prefill_chunk_tc_kernel(
         st_reg[m][1] = S_head[kr0 * kGdnStateSize + w_col0 + c1];
         st_reg[m][2] = S_head[kr1 * kGdnStateSize + w_col0 + c0];
         st_reg[m][3] = S_head[kr1 * kGdnStateSize + w_col0 + c1];
-
-        uint16_t h0, l0, h1, l1, h2, l2, h3, l3;
-        gdn_split_2xbf16(st_reg[m][0], h0, l0);
-        gdn_split_2xbf16(st_reg[m][1], h1, l1);
-        gdn_split_2xbf16(st_reg[m][2], h2, l2);
-        gdn_split_2xbf16(st_reg[m][3], h3, l3);
-        sm_S_hi[warp][c0][kr0] = h0; sm_S_lo[warp][c0][kr0] = l0;
-        sm_S_hi[warp][c1][kr0] = h1; sm_S_lo[warp][c1][kr0] = l1;
-        sm_S_hi[warp][c0][kr1] = h2; sm_S_lo[warp][c0][kr1] = l2;
-        sm_S_hi[warp][c1][kr1] = h3; sm_S_lo[warp][c1][kr1] = l3;
     }
 
-    float4 w4_v = make_float4(0.f, 0.f, 0.f, 0.f);
-    float vx0 = 0.f, vx1 = 0.f, vx2 = 0.f;
     const int v_ch_base = 2 * kGdnQkDim + vh * kGdnStateSize + vstart;
-    if (tid < DV) {
-        const int ch = v_ch_base + tid;
-        w4_v = *reinterpret_cast<const float4*>(w_conv + static_cast<size_t>(ch) * 4);
-        vx0  = d_conv_hist[0 * kGdnConvChannels + ch];
-        vx1  = d_conv_hist[1 * kGdnConvChannels + ch];
-        vx2  = d_conv_hist[2 * kGdnConvChannels + ch];
-    }
+    const auto w4_v = *reinterpret_cast<const float4*>(w_conv + (v_ch_base + lane) * 4);
+    if (warp < 3) sm_v_raw[warp][lane] = d_conv_hist[warp * kGdnConvChannels + v_ch_base + lane];
     const float inv_sqrt_s = rsqrtf(static_cast<float>(kGdnStateSize));
 
     for (int chunk = 0; chunk < num_chunks; ++chunk) {
@@ -1229,26 +1185,22 @@ __global__ void __launch_bounds__(128, 1) gdn_prefill_chunk_tc_kernel(
         const GdnPrefillQkChunk& g_qk  = qk_in[static_cast<size_t>(qh) * num_chunks + chunk];
         const GdnPrefillCtl&     g_ctl = ctl_in[static_cast<size_t>(vh) * num_chunks + chunk];
 
-        // 1. Collaboratively load & pre-split K [16, 128] and Q [16, 128] into conflict-free 2xBF16 smem!
+        // Each normalized Q and K is used by eight blocks. The producer
+        // splits them once and we copy both terms into the shared tiles.
         #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int e   = p * 128 + tid; // 0..511 (512 float4s = 2048 floats)
-            const int r   = e >> 5;        // 0..15
-            const int col = (e & 31) * 4;  // 0..124
-            const float4 kv = *reinterpret_cast<const float4*>(&g_qk.k[r][col]);
-            const float4 qv = *reinterpret_cast<const float4*>(&g_qk.q[r][col]);
-
-            uint16_t h0, l0, h1, l1, h2, l2, h3, l3;
-            gdn_split_2xbf16(kv.x, h0, l0); gdn_split_2xbf16(kv.y, h1, l1);
-            gdn_split_2xbf16(kv.z, h2, l2); gdn_split_2xbf16(kv.w, h3, l3);
-            *reinterpret_cast<uint2*>(&sm_k_hi[r][col]) = make_uint2(gdn_pack_u16x2(h0, h1), gdn_pack_u16x2(h2, h3));
-            *reinterpret_cast<uint2*>(&sm_k_lo[r][col]) = make_uint2(gdn_pack_u16x2(l0, l1), gdn_pack_u16x2(l2, l3));
-
-            gdn_split_2xbf16(qv.x, h0, l0); gdn_split_2xbf16(qv.y, h1, l1);
-            gdn_split_2xbf16(qv.z, h2, l2); gdn_split_2xbf16(qv.w, h3, l3);
-            *reinterpret_cast<uint2*>(&sm_stage.q.q_hi[r][col]) = make_uint2(gdn_pack_u16x2(h0, h1), gdn_pack_u16x2(h2, h3));
-            *reinterpret_cast<uint2*>(&sm_stage.q.q_lo[r][col]) = make_uint2(gdn_pack_u16x2(l0, l1), gdn_pack_u16x2(l2, l3));
+        for (int p = 0; p < 2; ++p) {
+            const int r = p * 8 + (tid >> 4);
+            const int col = (tid & 15) * 8;
+            auto copy = [](uint16_t* dst, const uint16_t* src) {
+                const auto addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
+            };
+            copy(&sm_k_hi[r][col], &g_qk.k_hi[r][col]);
+            copy(&sm_k_lo[r][col], &g_qk.k_lo[r][col]);
+            copy(&sm_q_hi[r][col], &g_qk.q_hi[r][col]);
+            copy(&sm_q_lo[r][col], &g_qk.q_lo[r][col]);
         }
+        asm volatile("cp.async.commit_group;" ::: "memory");
 
         // Load solve [16, 16] + prefix/suffix/total_decay
         {
@@ -1267,48 +1219,36 @@ __global__ void __launch_bounds__(128, 1) gdn_prefill_chunk_tc_kernel(
             if (tid == 0) sm_tot_dec = g_ctl.total_decay;
         }
 
-        // All 4 warps (128 threads) issue all 16 strided DRAM row loads of V in parallel (16x MLP!),
-        // then warp 0 runs the 4-tap causal conv1d + SiLU purely from 1-cycle shared memory!
-        {
-            const int ch_l = v_ch_base + lane;
-            float vr[4];
-            #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const int r = p * 4 + warp;
-                vr[p] = (r < len) ? d_qkv[static_cast<size_t>(start + r) * kGdnConvChannels + ch_l] : 0.0f;
-            }
-            #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                sm_v_raw[p * 4 + warp][lane] = vr[p];
-            }
+        // Each warp convolves four consecutive rows. Cache the three
+        // trailing values for the next chunk after all readers finish.
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int r = p * 4 + warp;
+            sm_v_raw[r + 3][lane] = r < len ? d_qkv[(start + r) * kGdnConvChannels + v_ch_base + lane] : 0.0f;
+        }
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int r = warp * 4 + p;
+            const float s = fmaf(sm_v_raw[r + 3][lane], w4_v.w,
+                            fmaf(sm_v_raw[r + 2][lane], w4_v.z,
+                            fmaf(sm_v_raw[r + 1][lane], w4_v.y, sm_v_raw[r][lane] * w4_v.x)));
+            sm_v_conv[r][lane] = r < len ? s / (1.0f + expf(-s)) : 0.0f;
         }
         __syncthreads();
+        if (warp < 3) sm_v_raw[warp][lane] = sm_v_raw[kGdnChunk + warp][lane];
 
-        if (tid < DV) {
-            #pragma unroll
-            for (int r = 0; r < kGdnChunk; ++r) {
-                const float xc = sm_v_raw[r][tid];
-                if (r < len) {
-                    const float s = fmaf(xc, w4_v.w, fmaf(vx2, w4_v.z, fmaf(vx1, w4_v.y, vx0 * w4_v.x)));
-                    sm_v_conv[r][tid] = s / (1.0f + expf(-s));
-                } else {
-                    sm_v_conv[r][tid] = 0.0f;
-                }
-                vx0 = vx1; vx1 = vx2; vx2 = xc;
-            }
-        }
-        __syncthreads();
-
-        // 2. Single-pass fused `pred = K * S` AND `hist = Q * S` (loads `sm_S_{hi,lo}` ONCE!)
+        // 2. Single-pass fused `pred = K * S` AND `hist = Q * S` (reuse state fragments)
         float pred[4] = {0.f, 0.f, 0.f, 0.f};
         float hist[4] = {0.f, 0.f, 0.f, 0.f};
         #pragma unroll
         for (int k0 = 0; k0 < kGdnStateSize; k0 += 16) {
             const int kc = k0 + 2 * lid;
-            const uint32_t bh0 = *reinterpret_cast<const uint32_t*>(&sm_S_hi[warp][gid][kc]);
-            const uint32_t bh1 = *reinterpret_cast<const uint32_t*>(&sm_S_hi[warp][gid][kc + 8]);
-            const uint32_t bl0 = *reinterpret_cast<const uint32_t*>(&sm_S_lo[warp][gid][kc]);
-            const uint32_t bl1 = *reinterpret_cast<const uint32_t*>(&sm_S_lo[warp][gid][kc + 8]);
+            uint32_t bh0, bl0, bh1, bl1;
+            const float* state = st_reg[k0 / 16];
+            gdn_transpose_pair(state[0], state[1], bh0, bl0);
+            gdn_transpose_pair(state[2], state[3], bh1, bl1);
 
             const uint32_t kh0 = *reinterpret_cast<const uint32_t*>(&sm_k_hi[gid][kc]);
             const uint32_t kh1 = *reinterpret_cast<const uint32_t*>(&sm_k_hi[gid + 8][kc]);
@@ -1323,43 +1263,51 @@ __global__ void __launch_bounds__(128, 1) gdn_prefill_chunk_tc_kernel(
             mma_m16n8k16_bf16_f32(pred, kh0, kh1, kh2, kh3, bl0, bl1);
             mma_m16n8k16_bf16_f32(pred, kh0, kh1, kh2, kh3, bh0, bh1);
 
-            const uint32_t qh0 = *reinterpret_cast<const uint32_t*>(&sm_stage.q.q_hi[gid][kc]);
-            const uint32_t qh1 = *reinterpret_cast<const uint32_t*>(&sm_stage.q.q_hi[gid + 8][kc]);
-            const uint32_t qh2 = *reinterpret_cast<const uint32_t*>(&sm_stage.q.q_hi[gid][kc + 8]);
-            const uint32_t qh3 = *reinterpret_cast<const uint32_t*>(&sm_stage.q.q_hi[gid + 8][kc + 8]);
-            const uint32_t ql0 = *reinterpret_cast<const uint32_t*>(&sm_stage.q.q_lo[gid][kc]);
-            const uint32_t ql1 = *reinterpret_cast<const uint32_t*>(&sm_stage.q.q_lo[gid + 8][kc]);
-            const uint32_t ql2 = *reinterpret_cast<const uint32_t*>(&sm_stage.q.q_lo[gid][kc + 8]);
-            const uint32_t ql3 = *reinterpret_cast<const uint32_t*>(&sm_stage.q.q_lo[gid + 8][kc + 8]);
+            const uint32_t qh0 = *reinterpret_cast<const uint32_t*>(&sm_q_hi[gid][kc]);
+            const uint32_t qh1 = *reinterpret_cast<const uint32_t*>(&sm_q_hi[gid + 8][kc]);
+            const uint32_t qh2 = *reinterpret_cast<const uint32_t*>(&sm_q_hi[gid][kc + 8]);
+            const uint32_t qh3 = *reinterpret_cast<const uint32_t*>(&sm_q_hi[gid + 8][kc + 8]);
+            const uint32_t ql0 = *reinterpret_cast<const uint32_t*>(&sm_q_lo[gid][kc]);
+            const uint32_t ql1 = *reinterpret_cast<const uint32_t*>(&sm_q_lo[gid + 8][kc]);
+            const uint32_t ql2 = *reinterpret_cast<const uint32_t*>(&sm_q_lo[gid][kc + 8]);
+            const uint32_t ql3 = *reinterpret_cast<const uint32_t*>(&sm_q_lo[gid + 8][kc + 8]);
 
             mma_m16n8k16_bf16_f32(hist, ql0, ql1, ql2, ql3, bh0, bh1);
             mma_m16n8k16_bf16_f32(hist, qh0, qh1, qh2, qh3, bl0, bl1);
             mma_m16n8k16_bf16_f32(hist, qh0, qh1, qh2, qh3, bh0, bh1);
         }
 
-        // 3. Residual `R = V - diag(prefix) * pred` -> col-major `sm_w_{hi,lo}[warp][col][tok]`
+        // 3. Multiply a [16,16] control matrix by a [16,8] value
+        // fragment. Keep both BF16 terms of the latter in registers.
+        auto apply_control = [&](float (&acc)[4], float x0, float x1, float x2, float x3) {
+            uint32_t bh0, bl0, bh1, bl1;
+            gdn_transpose_pair(x0, x1, bh0, bl0);
+            gdn_transpose_pair(x2, x3, bh1, bl1);
+            const int kc = 2 * lid;
+            const auto ah0 = *reinterpret_cast<const uint32_t*>(&sm_ctl_hi[gid][kc]);
+            const auto ah1 = *reinterpret_cast<const uint32_t*>(&sm_ctl_hi[gid + 8][kc]);
+            const auto ah2 = *reinterpret_cast<const uint32_t*>(&sm_ctl_hi[gid][kc + 8]);
+            const auto ah3 = *reinterpret_cast<const uint32_t*>(&sm_ctl_hi[gid + 8][kc + 8]);
+            const auto al0 = *reinterpret_cast<const uint32_t*>(&sm_ctl_lo[gid][kc]);
+            const auto al1 = *reinterpret_cast<const uint32_t*>(&sm_ctl_lo[gid + 8][kc]);
+            const auto al2 = *reinterpret_cast<const uint32_t*>(&sm_ctl_lo[gid][kc + 8]);
+            const auto al3 = *reinterpret_cast<const uint32_t*>(&sm_ctl_lo[gid + 8][kc + 8]);
+            mma_m16n8k16_bf16_f32(acc, al0, al1, al2, al3, bh0, bh1);
+            mma_m16n8k16_bf16_f32(acc, ah0, ah1, ah2, ah3, bl0, bl1);
+            mma_m16n8k16_bf16_f32(acc, ah0, ah1, ah2, ah3, bh0, bh1);
+        };
+        // 4. Delta = solve * (V - diag(prefix) * pred)
         const float p_g0 = sm_prefix[gid];
         const float p_g8 = sm_prefix[gid + 8];
-        {
-            uint16_t h0, l0, h1, l1, h2, l2, h3, l3;
-            gdn_split_2xbf16(sm_v_conv[gid][warp * 8 + c0]     - p_g0 * pred[0], h0, l0);
-            gdn_split_2xbf16(sm_v_conv[gid][warp * 8 + c1]     - p_g0 * pred[1], h1, l1);
-            gdn_split_2xbf16(sm_v_conv[gid + 8][warp * 8 + c0] - p_g8 * pred[2], h2, l2);
-            gdn_split_2xbf16(sm_v_conv[gid + 8][warp * 8 + c1] - p_g8 * pred[3], h3, l3);
-            sm_w_hi[warp][c0][gid]     = h0; sm_w_lo[warp][c0][gid]     = l0;
-            sm_w_hi[warp][c1][gid]     = h1; sm_w_lo[warp][c1][gid]     = l1;
-            sm_w_hi[warp][c0][gid + 8] = h2; sm_w_lo[warp][c0][gid + 8] = l2;
-            sm_w_hi[warp][c1][gid + 8] = h3; sm_w_lo[warp][c1][gid + 8] = l3;
-        }
-        __syncwarp();
-
-        // 4. Tensor Core MMA: `Delta [16, 8] = solve [16, 16] * R [16, 8]`
-        float delta[4] = {0.f, 0.f, 0.f, 0.f};
-        warp_gemm_prepacked_2xbf16<kGdnChunk, kStrC, kStrC>(
-            delta, sm_ctl_hi, sm_ctl_lo, sm_w_hi[warp], sm_w_lo[warp], lane);
+        float delta[4] = {};
+        apply_control(delta,
+            sm_v_conv[gid][warp * 8 + c0]     - p_g0 * pred[0],
+            sm_v_conv[gid][warp * 8 + c1]     - p_g0 * pred[1],
+            sm_v_conv[gid + 8][warp * 8 + c0] - p_g8 * pred[2],
+            sm_v_conv[gid + 8][warp * 8 + c1] - p_g8 * pred[3]);
         __syncthreads();
 
-        // Stage `mqk [16, 16]` into `sm_ctl_{hi,lo}` AND transpose `sm_k_{hi,lo}` into `sm_stage.kt`
+        // Stage `mqk [16, 16]` into `sm_ctl_{hi,lo}`
         {
             const int r   = tid >> 3;
             const int col = (tid & 7) * 2;
@@ -1370,32 +1318,12 @@ __global__ void __launch_bounds__(128, 1) gdn_prefill_chunk_tc_kernel(
             *reinterpret_cast<uint32_t*>(&sm_ctl_hi[r][col]) = gdn_pack_u16x2(h0, h1);
             *reinterpret_cast<uint32_t*>(&sm_ctl_lo[r][col]) = gdn_pack_u16x2(l0, l1);
         }
-        #pragma unroll
-        for (int p = 0; p < 16; ++p) {
-            const int idx = p * 128 + tid; // 0..2047
-            const int tok = idx >> 7;      // 0..15
-            const int kr  = idx & 127;     // 0..127
-            sm_stage.kt.kt_hi[kr >> 4][kr & 15][tok] = sm_k_hi[tok][kr];
-            sm_stage.kt.kt_lo[kr >> 4][kr & 15][tok] = sm_k_lo[tok][kr];
-        }
-        {
-            uint16_t h0, l0, h1, l1, h2, l2, h3, l3;
-            gdn_split_2xbf16(delta[0], h0, l0);
-            gdn_split_2xbf16(delta[1], h1, l1);
-            gdn_split_2xbf16(delta[2], h2, l2);
-            gdn_split_2xbf16(delta[3], h3, l3);
-            sm_w_hi[warp][c0][gid]     = h0; sm_w_lo[warp][c0][gid]     = l0;
-            sm_w_hi[warp][c1][gid]     = h1; sm_w_lo[warp][c1][gid]     = l1;
-            sm_w_hi[warp][c0][gid + 8] = h2; sm_w_lo[warp][c0][gid + 8] = l2;
-            sm_w_hi[warp][c1][gid + 8] = h3; sm_w_lo[warp][c1][gid + 8] = l3;
-        }
         __syncthreads();
 
         // 5. Tensor Core MMA: `out [16, 8] = diag(prefix) * hist + mqk [16, 16] * Delta [16, 8]`
         hist[0] *= p_g0; hist[1] *= p_g0;
         hist[2] *= p_g8; hist[3] *= p_g8;
-        warp_gemm_prepacked_2xbf16<kGdnChunk, kStrC, kStrC>(
-            hist, sm_ctl_hi, sm_ctl_lo, sm_w_hi[warp], sm_w_lo[warp], lane);
+        apply_control(hist, delta[0], delta[1], delta[2], delta[3]);
 
         if (gid < len) {
             float* dst0 = d_o_out + ((static_cast<size_t>(start + gid) * kGdnVHeads + vh) * kGdnStateSize) + w_col0;
@@ -1411,24 +1339,9 @@ __global__ void __launch_bounds__(128, 1) gdn_prefill_chunk_tc_kernel(
         // 6. State Update in registers `st_reg`: `S = total_decay * S + K^T * (diag(suffix) * Delta)`
         const float sfx0 = sm_suffix[gid];
         const float sfx8 = sm_suffix[gid + 8];
-        __syncwarp();
-        {
-            uint16_t h0, l0, h1, l1, h2, l2, h3, l3;
-            gdn_split_2xbf16(delta[0] * sfx0, h0, l0);
-            gdn_split_2xbf16(delta[1] * sfx0, h1, l1);
-            gdn_split_2xbf16(delta[2] * sfx8, h2, l2);
-            gdn_split_2xbf16(delta[3] * sfx8, h3, l3);
-            sm_w_hi[warp][c0][gid]     = h0; sm_w_lo[warp][c0][gid]     = l0;
-            sm_w_hi[warp][c1][gid]     = h1; sm_w_lo[warp][c1][gid]     = l1;
-            sm_w_hi[warp][c0][gid + 8] = h2; sm_w_lo[warp][c0][gid + 8] = l2;
-            sm_w_hi[warp][c1][gid + 8] = h3; sm_w_lo[warp][c1][gid + 8] = l3;
-        }
-        __syncwarp();
-
-        const uint32_t wh0 = *reinterpret_cast<const uint32_t*>(&sm_w_hi[warp][gid][2 * lid]);
-        const uint32_t wh1 = *reinterpret_cast<const uint32_t*>(&sm_w_hi[warp][gid][2 * lid + 8]);
-        const uint32_t wl0 = *reinterpret_cast<const uint32_t*>(&sm_w_lo[warp][gid][2 * lid]);
-        const uint32_t wl1 = *reinterpret_cast<const uint32_t*>(&sm_w_lo[warp][gid][2 * lid + 8]);
+        uint32_t wh0, wl0, wh1, wl1;
+        gdn_transpose_pair(delta[0] * sfx0, delta[1] * sfx0, wh0, wl0);
+        gdn_transpose_pair(delta[2] * sfx8, delta[3] * sfx8, wh1, wl1);
         const float dec = sm_tot_dec;
 
         #pragma unroll
@@ -1436,33 +1349,20 @@ __global__ void __launch_bounds__(128, 1) gdn_prefill_chunk_tc_kernel(
             st_reg[m][0] *= dec; st_reg[m][1] *= dec;
             st_reg[m][2] *= dec; st_reg[m][3] *= dec;
 
-            const int kc = 2 * lid;
-            const uint32_t ah0 = *reinterpret_cast<const uint32_t*>(&sm_stage.kt.kt_hi[m][gid][kc]);
-            const uint32_t ah1 = *reinterpret_cast<const uint32_t*>(&sm_stage.kt.kt_hi[m][gid + 8][kc]);
-            const uint32_t ah2 = *reinterpret_cast<const uint32_t*>(&sm_stage.kt.kt_hi[m][gid][kc + 8]);
-            const uint32_t ah3 = *reinterpret_cast<const uint32_t*>(&sm_stage.kt.kt_hi[m][gid + 8][kc + 8]);
-            const uint32_t al0 = *reinterpret_cast<const uint32_t*>(&sm_stage.kt.kt_lo[m][gid][kc]);
-            const uint32_t al1 = *reinterpret_cast<const uint32_t*>(&sm_stage.kt.kt_lo[m][gid + 8][kc]);
-            const uint32_t al2 = *reinterpret_cast<const uint32_t*>(&sm_stage.kt.kt_lo[m][gid][kc + 8]);
-            const uint32_t al3 = *reinterpret_cast<const uint32_t*>(&sm_stage.kt.kt_lo[m][gid + 8][kc + 8]);
+            // Transpose each 8x8 tile of the shared K operand in registers.
+            const int kc = m * 16 + 2 * lid;
+            const uint32_t ah0 = gdn_transpose8(*reinterpret_cast<const uint32_t*>(&sm_k_hi[gid][kc]));
+            const uint32_t ah1 = gdn_transpose8(*reinterpret_cast<const uint32_t*>(&sm_k_hi[gid][kc + 8]));
+            const uint32_t ah2 = gdn_transpose8(*reinterpret_cast<const uint32_t*>(&sm_k_hi[gid + 8][kc]));
+            const uint32_t ah3 = gdn_transpose8(*reinterpret_cast<const uint32_t*>(&sm_k_hi[gid + 8][kc + 8]));
+            const uint32_t al0 = gdn_transpose8(*reinterpret_cast<const uint32_t*>(&sm_k_lo[gid][kc]));
+            const uint32_t al1 = gdn_transpose8(*reinterpret_cast<const uint32_t*>(&sm_k_lo[gid][kc + 8]));
+            const uint32_t al2 = gdn_transpose8(*reinterpret_cast<const uint32_t*>(&sm_k_lo[gid + 8][kc]));
+            const uint32_t al3 = gdn_transpose8(*reinterpret_cast<const uint32_t*>(&sm_k_lo[gid + 8][kc + 8]));
 
             mma_m16n8k16_bf16_f32(st_reg[m], al0, al1, al2, al3, wh0, wh1);
             mma_m16n8k16_bf16_f32(st_reg[m], ah0, ah1, ah2, ah3, wl0, wl1);
             mma_m16n8k16_bf16_f32(st_reg[m], ah0, ah1, ah2, ah3, wh0, wh1);
-
-            if (chunk + 1 < num_chunks) {
-                const int kr0 = m * 16 + gid;
-                const int kr1 = kr0 + 8;
-                uint16_t h0, l0, h1, l1, h2, l2, h3, l3;
-                gdn_split_2xbf16(st_reg[m][0], h0, l0);
-                gdn_split_2xbf16(st_reg[m][1], h1, l1);
-                gdn_split_2xbf16(st_reg[m][2], h2, l2);
-                gdn_split_2xbf16(st_reg[m][3], h3, l3);
-                sm_S_hi[warp][c0][kr0] = h0; sm_S_lo[warp][c0][kr0] = l0;
-                sm_S_hi[warp][c1][kr0] = h1; sm_S_lo[warp][c1][kr0] = l1;
-                sm_S_hi[warp][c0][kr1] = h2; sm_S_lo[warp][c0][kr1] = l2;
-                sm_S_hi[warp][c1][kr1] = h3; sm_S_lo[warp][c1][kr1] = l3;
-            }
         }
         __syncthreads();
     }
@@ -1514,7 +1414,8 @@ __global__ void __launch_bounds__(256) gdn_prefill_out_norm_kernel(
     const float* __restrict__ d_z,      // [T, 32, 128]
     const float* __restrict__ ssm_norm, // [128]
     int T,
-    gemm_internal::Q6ActSlab<64>* slabs = nullptr
+    gemm_internal::Q6ActSlab<64>* slabs = nullptr,
+    GdnInt8Activation i8 = {}
 ) {
     const int row  = blockIdx.x;
     const int t    = min(row, T - 1);
@@ -1538,7 +1439,7 @@ __global__ void __launch_bounds__(256) gdn_prefill_out_norm_kernel(
     out4.y = o4.y * rscale * g4.y * (1.0f / (1.0f + expf(-z4.y)));
     out4.z = o4.z * rscale * g4.z * (1.0f / (1.0f + expf(-z4.z)));
     out4.w = o4.w * rscale * g4.w * (1.0f / (1.0f + expf(-z4.w)));
-    if (!slabs) {
+    if (!slabs && !i8.codes) {
         *reinterpret_cast<float4*>(d_y_inout + base + lane * 4) = out4;
         return;
     }
@@ -1549,11 +1450,24 @@ __global__ void __launch_bounds__(256) gdn_prefill_out_norm_kernel(
     mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4, 8));
     mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1, 8));
     mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2, 8));
+    if (i8.codes) {
+        // The cached projection shares one scale across the whole head.
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
+    }
     const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
     auto q = [&](float v) { return unsigned(max(-127, min(127, __float2int_rn(v * inv)))) & 255u; };
     const unsigned lo = q(out4.x) | (q(out4.y) << 8) | (q(out4.z) << 16) | (q(out4.w) << 24);
     const unsigned hi = __shfl_xor_sync(0xffffffffu, lo, 4);
     static_assert(kGdnStateSize == 128);
+    if (i8.codes) {
+        // Match dense_i8_pack's [tile, head, K/32, token, lane] layout.
+        const int group = (row / 8) * kGdnVHeads + vh;
+        const int idx = group * 128 + (lane / 8) * 32 + (row & 7) * 4 + (lane & 3);
+        if (!(lane & 4)) i8.codes[idx] = make_uint2(lo, hi);
+        if (!lane) i8.scales[group * 8 + (row & 7)] = mx * (1.0f / 127.0f);
+        return;
+    }
     auto& slab = slabs[(row / 64) * (kGdnValueDim / 256) + vh / 2];
     const int p = (vh & 1) * 4 + lane / 8;
     if (!(lane & 4)) slab.q[p][(row / 8) & 7][(row & 7) * 4 + (lane & 3)] = make_uint2(lo, hi);
@@ -1636,7 +1550,8 @@ void launch_gdn_prefill(
     const float* d_z,
     float* d_y_out,
     cudaStream_t stream,
-    gemm_internal::Q6ActSlab<64>* slabs
+    gemm_internal::Q6ActSlab<64>* slabs,
+    GdnInt8Activation i8
 ) {
     (void)pos0;
     if (!pool || M <= 0 || gdn_layer_idx < 0 || gdn_layer_idx >= kNumGdnLayers ||
@@ -1694,16 +1609,17 @@ void launch_gdn_prefill(
             d_conv, sub_qkv, T, GdnSingle{});
 
         // 5. Output RMSNorm * ssm_norm * sigmoid(z)
-        if (!slabs) {
+        if (!slabs && !i8.codes) {
             gdn_prefill_out_norm_kernel<<<dim3(T, kGdnVHeads / 8), 256, 0, stream>>>(
                 sub_y, sub_z, w.ssm_norm, T);
         }
     }
-    if (slabs) {
-        // Pack once across sub-batches so only the final 64-row tile is padded.
-        const int padded = ((M + 63) / 64) * 64;
+    if (slabs || i8.codes) {
+        // Pack once across sub-batches so only the final tile is padded.
+        const int tile = i8.codes ? 8 : 64;
+        const int padded = ((M + tile - 1) / tile) * tile;
         gdn_prefill_out_norm_kernel<<<dim3(padded, kGdnVHeads / 8), 256, 0, stream>>>(
-            d_y_out, d_z, w.ssm_norm, M, slabs);
+            d_y_out, d_z, w.ssm_norm, M, slabs, i8);
     }
 }
 

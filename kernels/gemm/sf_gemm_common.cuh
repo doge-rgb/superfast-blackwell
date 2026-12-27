@@ -173,11 +173,31 @@ struct GemmWorkspaceView {
 namespace sf::kernels {
 
 struct GemmWeightCache {
+    bool bf16_moe_scratch = false;
     std::vector<void*> device_allocs;
     std::unordered_map<const void*, gemm_internal::SwizzledQ6_K> q6k_map;
     std::unordered_map<const void*, gemm_internal::SwizzledQ8_0> q80_map;
     std::unordered_map<const void*, gemm_internal::DraftNvfp4Head> draft_head_map;
     gemm_internal::GemmWorkspaceView ws_host{};
+
+    // HC uses the same FP16 values as the native HC8 HMMA kernel.
+    // Q6_K attention weights use a separate symmetric INT8 image.
+    struct Projection {
+        const uint4* fragments;
+        const float* scales;
+        const uint16_t* hc8_scale;
+        TensorDType dtype;
+        int rows, cols;
+    };
+    std::unordered_map<const void*, Projection> projections;
+
+    const Projection* find_projection(const LinearWeight& w) const noexcept {
+        const auto it = projections.find(w.data);
+        if (it == projections.end()) return nullptr;
+        const auto& p = it->second;
+        return p.dtype == w.dtype && p.rows == w.rows && p.cols == w.cols &&
+               p.hc8_scale == w.hc8_scale ? &p : nullptr;
+    }
 
     struct DraftProjection {
         const uint8_t* packed;
@@ -218,6 +238,12 @@ struct GemmWeightCache {
 } // namespace sf::kernels
 
 namespace sf::kernels::gemm_internal {
+
+bool launch_dense_i8(const float* x, int M, const GemmWeightCache* cache, void* workspace,
+                     cudaStream_t stream, const LinearWeight& a, float* ya,
+                     const LinearWeight* b = nullptr, float* yb = nullptr,
+                     const LinearWeight* c = nullptr, float* yc = nullptr);
+void launch_gdn_i8_projection(GdnQ6Projection input, float* y, int M, cudaStream_t stream);
 
 // Extract host-side GemmWorkspaceView from opaque `workspace` pointer WITHOUT any device-to-host sync!
 // Note: We embed an aligned host-readable / mirrored header OR compute deterministic offsets directly from base ptr!

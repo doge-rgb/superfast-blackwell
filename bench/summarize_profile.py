@@ -44,7 +44,7 @@ def segments(lines):
             region = "tap_commit"
         elif name.startswith(("commit_gdn_", "commit_qsa_")):
             region = "state_commit"
-        elif name.startswith(("repack_", "build_", "pack_target_centers", "target_error_norms")):
+        elif name.startswith(("repack_", "build_", "pack_hc8_", "pack_q6_", "pack_target_centers", "target_error_norms")):
             region = "setup"
         elif name.startswith(("copy_phys_page", "set_slot_seq_len", "fill_int32_array")):
             region = "cache"
@@ -133,6 +133,8 @@ def stages(label, launches):
             name.startswith("quantize_q8_") and following.startswith(("pack_head", "swizzled_q8_", "cert_head_"))
         ):
             yield "target_head"
+        elif name.startswith("dense_i8_"):
+            yield "dense_q6"
         elif name.startswith(("quantize_q6_", "quantize_q8_", "swizzled_q6_", "direct_q6_", "swiglu_")):
             yield "shared_expert" if shared_expert else "dense_q6"
         else:

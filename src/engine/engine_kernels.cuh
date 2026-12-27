@@ -29,6 +29,30 @@ struct alignas(64) DecodeStepMetaBlob {
     uint8_t  pad[64]{};
 };
 
+// Verification must use one precision for every bucket, including one-row
+// references. Short prompts share the native Q6_K path. Classify requests
+// before batching so unrelated arrivals cannot affect their arithmetic.
+inline constexpr int kNativeDenseRows = 256;
+
+// Contiguous causal blocks, compact-vocabulary requests first. Graphs read
+// positions and ring indices here so a graph can serve any set of slots.
+inline constexpr int kMaxDraftSlots = 16;
+struct DraftBatchInput {
+    int32_t tokens[kMaxTreeNodes];
+    int32_t positions[kMaxDraftSlots];
+    int32_t slots[kMaxDraftSlots];
+};
+
+struct DraftShape {
+    int count;
+    int width;    // anchor plus causal mask tokens
+    int compact;  // number of leading blocks scored against the compact head
+
+    static constexpr int stride = kMaxDraftSlots + 1;
+    static constexpr int capacity = (kDfBlockSize - 1) * stride * stride;
+    int index() const { return ((width - 2) * stride + count) * stride + compact; }
+};
+
 // Pre-allocated GPU activation & graph-capture workspace (fixed device pointers!)
 struct EngineGpuBuffers {
     // 1. Step metadata (device + pinned host staging)
@@ -77,35 +101,34 @@ struct EngineGpuBuffers {
     float*              d_df2_ctx        = nullptr; // [max_df2_tap_rows, kHiddenSize(2048)]
     float*              d_df2_ctx_norm   = nullptr; // [max_df2_tap_rows, kHiddenSize(2048)]
 
-    int32_t*            d_df2_block_toks = nullptr; // [kDfBlockSize(8)]: [anchor, 7 x 248077]
-    int32_t*            d_df2_pos0       = nullptr; // [1]
-    int32_t*            h_df2_stage_pin  = nullptr; // pinned [2]: {anchor, pos0}
+    DraftBatchInput*    h_draft = nullptr;
+    DraftBatchInput*    d_draft = nullptr;
 
-    float*              d_df2_x          = nullptr; // [kDfBlockSize(8), 2048]
-    float*              d_df2_xn         = nullptr; // [kDfBlockSize(8), 2048]
-    float*              d_df2_dyn        = nullptr; // [kDfBlockSize(8), 512]
-    float*              d_df2_conv_out   = nullptr; // [kDfBlockSize(8), 2048]
-    float*              d_df2_q          = nullptr; // [kDfBlockSize(8), 2048]
+    float*              d_df2_x          = nullptr; // [kMaxTreeNodes, 2048]
+    float*              d_df2_xn         = nullptr; // [kMaxTreeNodes, 2048]
+    float*              d_df2_dyn        = nullptr; // [kMaxTreeNodes, 512]
+    float*              d_df2_conv_out   = nullptr; // [kMaxTreeNodes, 2048]
+    float*              d_df2_q          = nullptr; // [kMaxTreeNodes, 2048]
     float*              d_df2_k          = nullptr; // [max_df2_tap_rows, 256] (shared w/ commit!)
     float*              d_df2_v          = nullptr; // [max_df2_tap_rows, 256] (shared w/ commit!)
-    float*              d_df2_attn_out   = nullptr; // [kDfBlockSize(8), 2048]
-    float*              d_df2_proj_out   = nullptr; // [kDfBlockSize(8), 2048]
-    float*              d_df2_gate       = nullptr; // [kDfBlockSize(8), 6144]
-    float*              d_df2_up         = nullptr; // [kDfBlockSize(8), 6144]
-    float*              d_df2_swiglu     = nullptr; // [kDfBlockSize(8), 6144]
-    float*              d_df2_final_norm = nullptr; // [kDfBlockSize - 1 (7), 2048]
-    float*              d_df2_sel_h      = nullptr; // [7, kDfRank(256)]
+    float*              d_df2_attn_out   = nullptr; // [kMaxTreeNodes, 2048]
+    float*              d_df2_proj_out   = nullptr; // [kMaxTreeNodes, 2048]
+    float*              d_df2_gate       = nullptr; // [kMaxTreeNodes, 6144]
+    float*              d_df2_up         = nullptr; // [kMaxTreeNodes, 6144]
+    float*              d_df2_swiglu     = nullptr; // [kMaxTreeNodes, 6144]
+    float*              d_df2_final_norm = nullptr; // [kMaxTreeNodes, 2048]
+    float*              d_df2_sel_h      = nullptr; // [kMaxTreeNodes, kDfRank(256)]
 
-    // Mapped zero-copy outputs of DFlash2 (~8.1 KiB total -> instant CPU L1 read after stream sync!)
-    int32_t*            h_df2_top_ids    = nullptr; // [7 * 16]
+    // Mapped draft outputs, indexed by proposal row (without anchors).
+    int32_t*            h_df2_top_ids    = nullptr; // [kMaxTreeNodes * 16]
     int32_t*            d_df2_top_ids    = nullptr;
-    float*              h_df2_top_lps    = nullptr; // [7 * 16]
+    float*              h_df2_top_lps    = nullptr; // [kMaxTreeNodes * 16]
     float*              d_df2_top_lps    = nullptr;
-    float*              h_df2_pairs      = nullptr; // [7 * 16 * 16]
+    float*              h_df2_pairs      = nullptr; // [kMaxTreeNodes * 16 * 16]
     float*              d_df2_pairs      = nullptr;
-    int32_t*            h_df2_draft_ids  = nullptr; // [7]
+    int32_t*            h_df2_draft_ids  = nullptr; // [kMaxTreeNodes]
     int32_t*            d_df2_draft_ids  = nullptr;
-    float*              h_df2_conf       = nullptr; // [7]
+    float*              h_df2_conf       = nullptr; // [kMaxTreeNodes]
     float*              d_df2_conf       = nullptr;
 };
 
@@ -224,16 +247,15 @@ void emit_dflash2_commit_taps(
     cudaStream_t stream
 );
 
-// Emit full 5-layer `DFlash2` parallel block draft pass (`B = 8`) for `slot`, reading `d_df2_block_toks[0]` (anchor)
-// and `d_df2_pos0[0]` from device memory -> 100% CUDA-Graph capturable per slot!
-void emit_dflash2_draft_forward(
+// All draft segments share projection GEMMs and retain independent rings.
+cudaError_t emit_dflash2_draft_forward(
     const ModelWeights& weights,
     const kernels::GemmWeightCache* gemm_cache,
     void* gemm_ws,
     kernels::AttnStatePool* attn_pool,
     EngineGpuBuffers& buf,
-    int slot,
-    cudaStream_t stream, bool compact = false
+    DraftShape shape,
+    cudaStream_t stream, bool capture = false
 );
 
 } // namespace sf

@@ -767,6 +767,11 @@ int main(int argc, char** argv) {
                        "C=4 untagged stream %d diverged from the single-request reference", i);
             total4 += res4[i].generated_tokens;
         }
+        CHECK_TRUE(engine.stats().captured_dflash2_graphs > st0.captured_dflash2_graphs,
+                   "No additional DFlash2 graph captured for batched speculation");
+        CHECK_TRUE(std::count_if(res4.begin(), res4.end(), [](const auto& result) {
+                       return result.dflash2_accepted > 0 && result.decode_steps < result.generated_tokens - 1;
+                   }) >= 2, "Expected verified neural proposals on multiple streams");
         CHECK_TRUE(decoder.decode(res4[0].output_tokens).find("42") != std::string::npos,
                    "C=4 hybrid stream 0 math check failed");
         CHECK_TRUE(decoder.decode(res4[1].output_tokens).find("double x") != std::string::npos,

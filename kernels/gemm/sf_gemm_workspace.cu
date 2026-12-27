@@ -385,9 +385,134 @@ bool prepare_target_bounds(const LinearWeight& w, GemmWeightCache& cache, cudaSt
     return cudaGetLastError() == cudaSuccess;
 }
 
-struct PendingLinear {
-    const LinearWeight* w;
-};
+// The existing HC8 path rounds each scaled code to FP16 before its
+// HMMA. Cache that same value in the lane order used by both projections.
+__global__ void pack_hc8_hmma(const int8_t* codes, const uint16_t* scales,
+                              int stride, uint4* dst) {
+    const int lane = threadIdx.x;
+    const int r = blockIdx.y * 16 + lane / 4;
+    const int k = blockIdx.x * 16 + 4 * (lane & 3);
+    auto unpack = [&](int row) {
+        const float scale = fp16_bits_to_f32(scales[row * stride + k / 32]);
+        const int8_t* x = codes + row * (gridDim.x * 16) + k;
+        auto half2_bits = [&](int pair) {
+            const __half2_raw v = __floats2half2_rn(scale * x[pair], scale * x[pair+1]);
+            return unsigned(v.x) | (unsigned(v.y) << 16);
+        };
+        return make_uint2(half2_bits(0), half2_bits(2));
+    };
+    const uint2 a = unpack(r), b = unpack(r + 8);
+    dst[(blockIdx.y * gridDim.x + blockIdx.x) * 32 + lane] = make_uint4(a.x, b.x, a.y, b.y);
+}
+
+// Each half of a Q6_K superblock shares a new symmetric INT8 scale.
+// Fold the signed sub-block scales into the codes before requantizing.
+// One block builds four k32 A fragments for a strip of sixteen channels.
+__global__ void pack_q6_imma(const BlockQ6_K* raw, uint4* q, float2* scales) {
+    const int lane = threadIdx.x & 31, step = threadIdx.x >> 5;
+    const int r = blockIdx.y * 16 + (lane >> 2);
+    const int k = (blockIdx.x & 1) * 128 + step * 32 + (lane & 3) * 4;
+    const int tile = blockIdx.y * gridDim.x + blockIdx.x;
+    __shared__ int maxima[2][4][8];
+    int z[2][8];
+    float d[2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const BlockQ6_K& b = raw[(r + 8*i) * (gridDim.x / 2) + blockIdx.x / 2];
+        d[i] = fp16_bits_to_f32(b.d);
+        int mx = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int p = k + (j / 4) * 16 + j % 4;
+            z[i][j] = (int(q6k_extract_u6(b, p)) - 32) * int(b.scales[p >> 4]);
+            mx = max(mx, abs(z[i][j]));
+        }
+        mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, 1, 4));
+        mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, 2, 4));
+        if ((lane & 3) == 0) maxima[i][step][lane >> 2] = mx;
+    }
+    __syncthreads();
+    uint2 bits[2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int mx = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) mx = max(mx, maxima[i][j][lane >> 2]);
+        const float inv = mx ? 127.0f / mx : 0.0f;
+        d[i] *= float(mx) * (1.0f / 127.0f);
+        auto pack = [&](int off) {
+            unsigned v = 0;
+            #pragma unroll
+            for (int t = 0; t < 4; ++t)
+                v |= (unsigned(__float2int_rn(z[i][off + t] * inv)) & 255u) << (t * 8);
+            return v;
+        };
+        bits[i] = make_uint2(pack(0), pack(4));
+    }
+    q[tile * 128 + threadIdx.x] = make_uint4(bits[0].x, bits[1].x, bits[0].y, bits[1].y);
+    if ((lane & 3) == 0 && step == 0) scales[tile * 8 + (lane >> 2)] = make_float2(d[0], d[1]);
+}
+
+bool cache_target_projections(const ModelWeights& model, GemmWeightCache& cache, cudaStream_t stream) {
+    std::vector<const LinearWeight*> weights;
+    std::unordered_set<const void*> seen;
+    size_t bytes = 0;
+    const bool dense = !std::getenv("SF_DISABLE_DENSE_CACHE");
+    const bool hc = !std::getenv("SF_DISABLE_HC_CACHE");
+    auto add = [&](const LinearWeight& w) {
+        if (!w.data || w.rows <= 0 || w.cols <= 0) return;
+        const size_t n = static_cast<size_t>(w.rows) * w.cols;
+        if (w.dtype == TensorDType::HC8) {
+            if (!hc || !w.hc8_scale || w.srow < w.cols / 32 ||
+                !((w.rows == kHcDim && w.cols == kHcLowRank) ||
+                  (w.rows == kHcLowRank && w.cols == kHcDim))) return;
+            if (!seen.insert(w.data).second) return;
+            bytes += 2 * n;
+        } else if (w.dtype == TensorDType::Q6_K) {
+            if (!dense || (w.cols != 2048 && w.cols != 4096) || w.rows % 64 || w.rows > 16384) return;
+            if (!seen.insert(w.data).second) return;
+            bytes += n + n / 128 * sizeof(float);
+        } else return;
+        weights.push_back(&w);
+    };
+    for (const auto& l : model.layers) {
+        add(l.hc_attn.down_hc8); add(l.hc_attn.up_hc8);
+        add(l.hc_ffn.down_hc8); add(l.hc_ffn.up_hc8);
+        if (l.is_qsa) {
+            add(l.qsa.attn_q); add(l.qsa.attn_k); add(l.qsa.attn_v); add(l.qsa.attn_output);
+        } else {
+            add(l.gdn.attn_qkv); add(l.gdn.attn_gate); add(l.gdn.ssm_out);
+        }
+    }
+    add(model.output_hc.down_hc8); add(model.output_hc.up_hc8);
+    if (!bytes) return true;
+    uint8_t* p = nullptr;
+    const auto status = cudaMalloc(&p, bytes);
+    if (status == cudaErrorMemoryAllocation) {
+        cudaGetLastError();
+        return true;
+    }
+    if (status != cudaSuccess) return false;
+    cache.device_allocs.push_back(p);
+    for (const auto* w : weights) {
+        const size_t n = static_cast<size_t>(w->rows) * w->cols;
+        auto* fragments = reinterpret_cast<uint4*>(p);
+        float* scales = nullptr;
+        if (w->dtype == TensorDType::HC8) {
+            pack_hc8_hmma<<<dim3(w->cols / 16, w->rows / 16), 32, 0, stream>>>(
+                static_cast<const int8_t*>(w->data), w->hc8_scale, w->srow, fragments);
+            p += 2 * n;
+        } else {
+            scales = reinterpret_cast<float*>(p + n);
+            pack_q6_imma<<<dim3(w->cols / 128, w->rows / 16), 128, 0, stream>>>(
+                static_cast<const BlockQ6_K*>(w->data), fragments, reinterpret_cast<float2*>(scales));
+            p += n + n / 128 * sizeof(float);
+        }
+        cache.projections.emplace(w->data, GemmWeightCache::Projection{
+            fragments, scales, w->hc8_scale, w->dtype, w->rows, w->cols});
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
 
 void collect_cacheable_weights(const ModelWeights& m, std::vector<const LinearWeight*>& out) {
     std::unordered_set<const void*> seen;
@@ -430,7 +555,8 @@ void collect_cacheable_weights(const ModelWeights& m, std::vector<const LinearWe
 } // namespace
 
 bool gemm_init_workspace(const ModelWeights& weights, int max_tokens, GemmWeightCache** out_cache,
-                         void** out_workspace, size_t* out_workspace_bytes, cudaStream_t stream) {
+                         void** out_workspace, size_t* out_workspace_bytes, cudaStream_t stream,
+                         bool pack_target_projections) {
     (void)max_tokens; // Chunked internally at kWorkspaceChunkM (512) so any max_tokens works in fixed L2-friendly memory!
 
     if (out_cache) *out_cache = nullptr;
@@ -451,6 +577,7 @@ bool gemm_init_workspace(const ModelWeights& weights, int max_tokens, GemmWeight
 
     auto* cache = new GemmWeightCache();
     cache->ws_host = make_workspace_view(d_ws, nullptr);
+    cache->bf16_moe_scratch = pack_target_projections && !std::getenv("SF_DISABLE_MOE_BF16");
 
     // Collect all unique Q6_K and Q8_0 (lm_head) matrices present in `weights` and pack into one contiguous cudaMalloc slab
     std::vector<const LinearWeight*> to_pack;
@@ -555,6 +682,10 @@ bool gemm_init_workspace(const ModelWeights& weights, int max_tokens, GemmWeight
     }
 
     if (out_cache && !prepare_target_bounds(weights.lm_head, *cache, stream)) {
+        gemm_free_workspace(cache, d_ws);
+        return false;
+    }
+    if (pack_target_projections && out_cache && !cache_target_projections(weights, *cache, stream)) {
         gemm_free_workspace(cache, d_ws);
         return false;
     }

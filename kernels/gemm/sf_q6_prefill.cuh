@@ -1,5 +1,6 @@
 #pragma once
 #include <cuda_runtime.h>
+#include "sf_pdl.cuh"
 
 namespace sf::kernels::gemm_internal {
 
@@ -20,6 +21,8 @@ __global__ void quantize_q6_prefill_kernel(const float* __restrict__ x,
     const int m = blockIdx.y * Tokens + tid / 4;
     const int p = blockIdx.x & 7;
     const int t = tid & 3;
+    pdl_wait();
+    pdl_launch_dependents();
     const float* row = x + min(m, M - 1) * cols + blockIdx.x * 32 + t * 4;
     const auto a = *reinterpret_cast<const float4*>(row);
     const auto b = *reinterpret_cast<const float4*>(row + 16);

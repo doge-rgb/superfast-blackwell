@@ -77,6 +77,14 @@ class PairedTest(unittest.TestCase):
                 self.assertIn("1,280.00", table)
                 for row in table.splitlines():
                     self.assertEqual(row.count("|"), 5)
+            sf = results["runs"]["superfast"]
+            baseline = results["runs"]["basalt_multi"]
+            close = {**sf, "peak_gib": baseline["peak_gib"] / 0.996,
+                     "ready_s": baseline["ready_s"] / 1.004}
+            for zh in (False, True):
+                table = report_1m.comparison_table(close, baseline, bench.CLIENTS, zh)
+                self.assertIn("| 0.996× |", table)
+                self.assertIn("| **1.004×** |", table)
             for mode in bench.MODES:
                 (out / (mode + ".json")).unlink()
             report_1m.render(*args)

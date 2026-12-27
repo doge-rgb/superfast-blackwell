@@ -150,7 +150,7 @@ def server_command(mode, model, port, slots):
         "--fit-max-tokens"]
     if sf:
         cmd += ["--kv-pool-tokens", str(CONTEXT), "--drafter", "hybrid", "--spec", "32",
-                "--spec-chain", "31", "--two-block-df"]
+                "--spec-chain", "31", "--no-two-block-df"]
     else:
         cmd += ["--drafter", "dflash2", "--spec", "8", "--ple-io", "ram", "--image-remote-only",
                 "--totals-file", "off"]

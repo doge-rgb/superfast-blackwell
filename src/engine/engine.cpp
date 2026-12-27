@@ -186,7 +186,7 @@ struct Engine::Impl {
 
     // Static Captured CUDA Graphs:
     //   target_graphs_[bucket_idx][bit 0 = full logits, bit 1 = independent roots]
-    //   df2_graphs_[2 * slot_id + compact]
+    //   df2_graphs_[DraftShape::index()]
     cudaGraphExec_t                     target_graphs_[11][4]{};
     bool                                target_graph_tried_[11][4]{};
     std::vector<cudaGraphExec_t>        df2_graphs_;
@@ -281,7 +281,8 @@ struct Engine::Impl {
 
         // 2. Initialize GEMM / MoE workspace & optional Tensor Core repacked weight cache
         prefill_chunk_ = std::clamp<int>(cfg_.prefill_chunk_size, 256, 4096);
-        if (!kernels::gemm_init_workspace(weights_, prefill_chunk_, &gemm_cache_, &gemm_ws_, &gemm_ws_bytes_, stream_)) {
+        if (!kernels::gemm_init_workspace(weights_, prefill_chunk_, &gemm_cache_, &gemm_ws_, &gemm_ws_bytes_, stream_,
+                                          !cfg_.scalar_order)) {
             return fail("gemm_init_workspace failed");
         }
 
@@ -360,8 +361,8 @@ struct Engine::Impl {
         for (int i = 0; i < active_slots_; ++i) {
             slots_[static_cast<size_t>(i)].slot_id = i;
         }
-        df2_graphs_.assign(2 * static_cast<size_t>(active_slots_), nullptr);
-        df2_graph_tried_.assign(2 * static_cast<size_t>(active_slots_), 0u);
+        df2_graphs_.assign(DraftShape::capacity, nullptr);
+        df2_graph_tried_.assign(DraftShape::capacity, 0u);
 
         // 6. Warmup & Pre-Capture Full-Model CUDA Graphs (40-layer Target + 5-layer DFlash2)
         if (cfg_.enable_cuda_graphs && cfg_.warmup_graphs) {
@@ -533,10 +534,10 @@ struct Engine::Impl {
         return exec;
     }
 
-    cudaGraphExec_t get_or_capture_df2_graph(int slot, bool compact) {
-        const size_t idx = 2 * static_cast<size_t>(slot) + compact;
+    cudaGraphExec_t get_or_capture_df2_graph(DraftShape shape) {
+        const size_t idx = shape.index();
         if (!cfg_.enable_cuda_graphs || !weights_.dflash2.loaded ||
-            slot < 0 || idx >= df2_graphs_.size()) {
+            idx >= df2_graphs_.size()) {
             return nullptr;
         }
         if (df2_graphs_[idx] != nullptr) {
@@ -547,15 +548,15 @@ struct Engine::Impl {
         }
         df2_graph_tried_[idx] = 1u;
 
-        cudaStreamSynchronize(stream_);
         cudaGraph_t graph = nullptr;
         if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
             (void)cudaGetLastError();
             return nullptr;
         }
-        emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, slot, stream_, compact);
+        const cudaError_t emitted = emit_dflash2_draft_forward(
+            weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, shape, stream_, /*capture=*/true);
         const cudaError_t ce = cudaStreamEndCapture(stream_, &graph);
-        if (ce != cudaSuccess || graph == nullptr) {
+        if (emitted != cudaSuccess || ce != cudaSuccess || graph == nullptr) {
             if (graph) cudaGraphDestroy(graph);
             (void)cudaGetLastError();
             return nullptr;
@@ -569,7 +570,6 @@ struct Engine::Impl {
             return nullptr;
         }
         (void)cudaGraphUpload(exec, stream_);
-        cudaStreamSynchronize(stream_);
         df2_graphs_[idx] = exec;
         captured_df2_cnt_.fetch_add(1, std::memory_order_relaxed);
         return exec;
@@ -582,11 +582,11 @@ struct Engine::Impl {
         emit_target_decode_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, 1,  false, weights_.dflash2.loaded, stream_, false, cfg_.scalar_order);
         emit_target_decode_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, 16, true,  weights_.dflash2.loaded, stream_, false, cfg_.scalar_order);
         if (weights_.dflash2.loaded) {
-            gpu_buf_.h_df2_stage_pin[0] = kTokImStart;
-            gpu_buf_.h_df2_stage_pin[1] = 0;
-            cudaMemcpyAsync(gpu_buf_.d_df2_block_toks, &gpu_buf_.h_df2_stage_pin[0], sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-            cudaMemcpyAsync(gpu_buf_.d_df2_pos0,       &gpu_buf_.h_df2_stage_pin[1], sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-            emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, 0, stream_);
+            gpu_buf_.h_draft->tokens[0] = kTokImStart;
+            cudaMemcpyAsync(gpu_buf_.d_draft, gpu_buf_.h_draft, sizeof(DraftBatchInput),
+                            cudaMemcpyHostToDevice, stream_);
+            emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
+                                       {1, kDfBlockSize, 0}, stream_);
         }
         kernels::attn_slot_reset(attn_pool_, 0, stream_);
         zero_slot_ple_history(gpu_buf_, 0, stream_);
@@ -603,8 +603,8 @@ struct Engine::Impl {
             if (active_slots_ >= b) (void)get_or_capture_target_graph(b, false, true);
         }
         if (weights_.dflash2.loaded) {
-            (void)get_or_capture_df2_graph(0, false);
-            (void)get_or_capture_df2_graph(0, true);
+            (void)get_or_capture_df2_graph({1, kDfBlockSize, 0});
+            (void)get_or_capture_df2_graph({1, kDfBlockSize, 1});
             kernels::attn_slot_reset(attn_pool_, 0, stream_);
         }
         cudaStreamSynchronize(stream_);
@@ -642,18 +642,19 @@ struct Engine::Impl {
         }
     }
 
-    void run_df2_draft_slot(int slot, int32_t anchor_tok, int32_t pos0, bool compact) {
-        gpu_buf_.h_df2_stage_pin[0] = anchor_tok;
-        gpu_buf_.h_df2_stage_pin[1] = pos0;
-        cudaMemcpyAsync(gpu_buf_.d_df2_block_toks, &gpu_buf_.h_df2_stage_pin[0],
-                        sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-        cudaMemcpyAsync(gpu_buf_.d_df2_pos0, &gpu_buf_.h_df2_stage_pin[1],
-                        sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-        if (cudaGraphExec_t g = get_or_capture_df2_graph(slot, compact)) {
-            if (cudaGraphLaunch(g, stream_) == cudaSuccess) return;
+    bool run_df2_batch(DraftShape shape) {
+        const auto start = Clock::now();
+        const auto graph = get_or_capture_df2_graph(shape);
+        auto rc = cudaMemcpyAsync(gpu_buf_.d_draft, gpu_buf_.h_draft, sizeof(DraftBatchInput),
+                                  cudaMemcpyHostToDevice, stream_);
+        if (rc == cudaSuccess && (!graph || cudaGraphLaunch(graph, stream_) != cudaSuccess)) {
             (void)cudaGetLastError();
+            rc = emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, shape, stream_);
         }
-        emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, slot, stream_, compact);
+        // One fence protects both the pinned inputs and every mapped output.
+        if (cudaStreamSynchronize(stream_) != cudaSuccess || rc != cudaSuccess) return false;
+        if (shape.count == 1) bucket_costs_.observe_draft_ms(elapsed_ms(start, Clock::now()));
+        return true;
     }
 
     // ------------------------------------------------------------------------
@@ -1316,7 +1317,8 @@ struct Engine::Impl {
 
             while (cur < cands.size() && sub_B < kMaxTreeNodes) {
                 const BatchCand& bc = cands[cur];
-                if (sub_B > 0 && sub_rows + bc.rem > prefill_chunk_) break;
+                if (sub_B > 0 && (sub_rows + bc.rem > prefill_chunk_ ||
+                    (bc.rem <= kNativeDenseRows) != (slices[0].len <= kNativeDenseRows))) break;
 
                 const auto& prompt = bc.st->req.prompt_tokens;
                 const int32_t df2_win_start = std::max<int32_t>(0, bc.N_p - kDfWindow);
@@ -1470,38 +1472,35 @@ struct Engine::Impl {
     // ------------------------------------------------------------------------
     // Step 2: Extract a target-conditioned draft and optional continuation.
     // ------------------------------------------------------------------------
-    void populate_dflash2_lattice(ActiveSlot& st, int budget, int remaining, DFlash2Lattice& lat) {
-        constexpr int horizon = kDfBlockSize - 1;
-        static_assert(2 * horizon <= DFlash2Lattice::kMaxPositions && kDfTopK == DFlash2Lattice::kMaxTopK);
+    static bool draft_covered(int32_t id) {
+        return id >= 0 && (id < kDraftCommonRows || (id >= kDraftTailStart && id < kVocabSize));
+    }
+
+    static bool compact_draft(const ActiveSlot& st) {
+        static const bool force_full = std::getenv("SF_DFLASH_FULL_HEAD") != nullptr;
+        const auto first = st.seq_tokens.end() - std::min<size_t>(31, st.seq_tokens.size());
+        return !force_full && draft_covered(st.pending_anchor) &&
+               std::all_of(first, st.seq_tokens.end(), draft_covered);
+    }
+
+    void read_draft(DFlash2Lattice& lat, int start, int rows, int offset = 0) const {
+        static_assert(2 * (kDfBlockSize - 1) <= DFlash2Lattice::kMaxPositions &&
+                      kDfTopK == DFlash2Lattice::kMaxTopK);
         lat.top_k = kDfTopK;
         lat.has_pairs = lat.pairs_include_unary = lat.has_primary_path = true;
+        lat.num_positions = offset + rows;
+        std::copy_n(gpu_buf_.h_df2_draft_ids + start, rows, lat.primary_ids + offset);
+        std::copy_n(gpu_buf_.h_df2_conf + start, rows, lat.primary_conf + offset);
+        std::memcpy(lat.cand_id + offset, gpu_buf_.h_df2_top_ids + start * kDfTopK,
+                    rows * sizeof(lat.cand_id[0]));
+        std::memcpy(lat.cand_lp + offset, gpu_buf_.h_df2_top_lps + start * kDfTopK,
+                    rows * sizeof(lat.cand_lp[0]));
+        std::memcpy(lat.pairs + offset, gpu_buf_.h_df2_pairs + start * kDfTopK * kDfTopK,
+                    rows * sizeof(lat.pairs[0]));
+    }
 
-        // Compact only the proposal distribution. Include the pending anchor
-        // and the speculative history of block two in the coverage check.
-        static const bool force_full = std::getenv("SF_DFLASH_FULL_HEAD") != nullptr;
-        auto covered = [](int32_t id) {
-            return id >= 0 && (id < kDraftCommonRows || (id >= kDraftTailStart && id < kVocabSize));
-        };
-        const auto first = st.seq_tokens.end() - std::min<size_t>(31, st.seq_tokens.size());
-        const bool common = !force_full && covered(st.pending_anchor) &&
-                            std::all_of(first, st.seq_tokens.end(), covered);
-        auto draft = [&](int offset, int anchor) {
-            const auto start = Clock::now();
-            const bool compact = common && std::all_of(lat.primary_ids, lat.primary_ids + offset, covered);
-            run_df2_draft_slot(st.slot_id, anchor, st.committed_len + offset, compact);
-            cudaStreamSynchronize(stream_);
-            bucket_costs_.observe_draft_ms(elapsed_ms(start, Clock::now()));
-            lat.num_positions = offset + horizon;
-            std::copy_n(gpu_buf_.h_df2_draft_ids, horizon, lat.primary_ids + offset);
-            std::copy_n(gpu_buf_.h_df2_conf, horizon, lat.primary_conf + offset);
-            for (int p = 0; p < horizon; ++p) {
-                std::copy_n(gpu_buf_.h_df2_top_ids + p * kDfTopK, kDfTopK, lat.cand_id[offset + p]);
-                std::copy_n(gpu_buf_.h_df2_top_lps + p * kDfTopK, kDfTopK, lat.cand_lp[offset + p]);
-                std::memcpy(lat.pairs[offset + p], gpu_buf_.h_df2_pairs + p * kDfTopK * kDfTopK,
-                            sizeof(lat.pairs[0]));
-            }
-        };
-        draft(0, st.pending_anchor);
+    void maybe_extend_draft(const ActiveSlot& st, int budget, int remaining, DFlash2Lattice& lat) {
+        constexpr int horizon = kDfBlockSize - 1;
         if (!cfg_.allow_two_block_df || budget < 2 * horizon + 1 || remaining <= 2 * horizon ||
             cfg_.spec_max_chain < 2 * horizon || st.req.sampling.temperature > 0) return;
 
@@ -1515,7 +1514,13 @@ struct Engine::Impl {
             // graph replay if the first block continues a verified span.
             if (st.edits && st.edits->copy.continuation(lat.primary_ids, horizon, 8, 6).size() >= 7)
                 return;
-            draft(horizon, lat.primary_ids[horizon - 1]);
+            auto& in = *gpu_buf_.h_draft;
+            in.tokens[0] = lat.primary_ids[horizon - 1];
+            in.positions[0] = st.committed_len + horizon;
+            const bool compact = compact_draft(st) &&
+                std::all_of(lat.primary_ids, lat.primary_ids + horizon, draft_covered);
+            if (run_df2_batch({1, kDfBlockSize, compact}))
+                read_draft(lat, 0, horizon, horizon);
         }
     }
 
@@ -1606,8 +1611,8 @@ struct Engine::Impl {
             return true;
         };
 
-        // Only a single slot runs DFlash2. Up to 16 slots can use suffix
-        // matches. Larger batches allocate one target row per slot.
+        // Bound the sum of the per-slot budgets by the 64-bit ancestry mask.
+        // Larger batches keep the independent-root attention fast path.
         DrafterMode eff_drafter = cfg_.drafter;
         int eff_budget          = cfg_.spec_tree_budget;
         const bool scoring = C == 1 && batch[0]->req.sampling.logprobs >= 0;
@@ -1620,8 +1625,8 @@ struct Engine::Impl {
         int per_slot_budget = 1;
         if (spec_enabled) {
             if (C == 1)       per_slot_budget = std::clamp<int>(eff_budget, 2, kMaxSpecTreeNodes);
-            else if (C <= 4)  per_slot_budget = std::min<int>({eff_budget, 8,  kMaxTreeNodes / C});
-            else if (C <= 16) per_slot_budget = std::min<int>({eff_budget, 4,  kMaxTreeNodes / C});
+            else if (C <= kMaxDraftSlots)
+                per_slot_budget = std::min<int>({eff_budget, 4, kMaxTreeNodes / C});
             else              per_slot_budget = 1;
         }
 
@@ -1640,6 +1645,18 @@ struct Engine::Impl {
         bool batch_any_logprobs   = false;
 
         DecodeStepMetaBlob& hm = *gpu_buf_.h_meta_pinned;
+        struct Proposal {
+            int budget = 0;
+            int draft_index = -1;
+            bool suffix = false;
+            bool neural = false;
+            bool compact = false;
+        } proposals[kMaxTreeNodes]{};
+        DraftShape shape{0, std::min(kDfBlockSize, per_slot_budget), 0};
+        static const int draft_limit = [] {
+            const char* value = std::getenv("SF_DFLASH_BATCH_LIMIT");
+            return value ? std::clamp(std::atoi(value), 1, kMaxDraftSlots) : kMaxDraftSlots;
+        }();
 
         for (int i = 0; i < C; ++i) {
             ActiveSlot& st = *batch[static_cast<size_t>(i)];
@@ -1653,7 +1670,7 @@ struct Engine::Impl {
             needs_df2_history[i] = slot_b > 1 &&
                 (slot_mode == DrafterMode::Hybrid || slot_mode == DrafterMode::DFlash2 || slot_mode == DrafterMode::Mtp);
             slot_b = std::min({slot_b, per_slot_budget, rem_gen});
-            const bool slot_df2 = C == 1 && weights_.dflash2.loaded && needs_df2_history[i];
+            const bool slot_df2 = C <= draft_limit && weights_.dflash2.loaded && needs_df2_history[i];
             bool slot_sfx = use_suffix &&
                 (slot_mode == DrafterMode::Hybrid || slot_mode == DrafterMode::Suffix);
 
@@ -1700,12 +1717,50 @@ struct Engine::Impl {
                     }
                 }
 
+                auto& plan = proposals[i];
+                plan.budget = slot_b;
+                plan.suffix = slot_sfx;
+                plan.neural = slot_df2 && !skip_df2_for_sfx_lockon;
+                if (plan.neural) {
+                    plan.compact = compact_draft(st);
+                    shape.compact += plan.compact;
+                    ++shape.count;
+                }
+            }
+        }
+
+        if (shape.count) {
+            // Cluster by vocabulary coverage without reordering the verifier.
+            // Each slot's convolution starts at a fresh anchor.
+            auto& in = *gpu_buf_.h_draft;
+            int common = 0, full = shape.compact;
+            std::fill_n(in.tokens, shape.width * shape.count, kDfMaskTokenId);
+            for (int i = 0; i < C; ++i) {
+                auto& plan = proposals[i];
+                if (!plan.neural) continue;
+                const auto& st = *batch[i];
+                const int j = plan.draft_index = plan.compact ? common++ : full++;
+                in.tokens[j * shape.width] = st.pending_anchor;
+                in.positions[j] = st.committed_len;
+                in.slots[j] = st.slot_id;
+            }
+            // Never feed the planner a previous batch's mapped output.
+            if (!run_df2_batch(shape)) {
+                for (int i = 0; i < C; ++i) proposals[i].neural = false;
+            }
+        }
+
+        for (int i = 0; i < C; ++i) {
+            auto& st = *batch[i];
+            const auto& plan = proposals[i];
+            const int slot_b = plan.budget;
+            if (slot_b > 1) {
+                const int rem_gen = st.req.max_new_tokens - st.res.generated_tokens;
+                const int cap = std::min(slot_b - 1, std::clamp(cfg_.spec_max_chain, 1, kMaxSpecTreeNodes - 1));
                 DFlash2Lattice lat{};
-                const DFlash2Lattice* lat_ptr = nullptr;
-                const bool run_df2_now = slot_df2 && !skip_df2_for_sfx_lockon;
-                if (run_df2_now) {
-                    populate_dflash2_lattice(st, slot_b, rem_gen, lat);
-                    lat_ptr = &lat;
+                if (plan.neural) {
+                    read_draft(lat, plan.draft_index * (shape.width - 1), shape.width - 1);
+                    if (C == 1) maybe_extend_draft(st, slot_b, rem_gen, lat);
                 }
                 SamplingParams proposal = st.req.sampling;
                 proposal.seed = st.effective_seed;
@@ -1715,11 +1770,11 @@ struct Engine::Impl {
                     std::min(slot_b, kMaxTreeNodes - total_rows - (C - 1 - i)),
                     std::min(rem_gen, 1 + std::clamp(cfg_.spec_max_chain, 1, kMaxSpecTreeNodes - 1)),
                     proposal,
-                    lat_ptr,
-                    slot_sfx ? &st.suffix : nullptr,
+                    plan.neural ? &lat : nullptr,
+                    plan.suffix ? &st.suffix : nullptr,
                     bucket_costs_,
-                    run_df2_now);
-                if (run_df2_now) {
+                    plan.neural);
+                if (plan.neural) {
                     neural_offered[i] = std::min(st.step_plan.primary_depth, kDfBlockSize - 1);
                     extend_neural_plan(st, cap);
                 }

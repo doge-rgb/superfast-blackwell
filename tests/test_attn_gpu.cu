@@ -798,6 +798,46 @@ void run_suite_gdn(AttnStatePool* pool, cudaStream_t stream) {
         std::printf("[PASS] GDN fused Q6_K prefill matches separate quantization bitwise\n");
     }
 
+    // Check the cached INT8 projection layout independently, including
+    // all seven padding rows of the final eight-token tile.
+    {
+        constexpr int padded = (kPfLen + 7) / 8 * 8;
+        constexpr int heads = padded * kGdnVHeads;
+        std::vector<int8_t> codes(heads * kGdnStateSize);
+        std::vector<float> scales(heads);
+        GdnInt8Activation packed{};
+        CUDA_CHECK(cudaMalloc(&packed.codes, codes.size()));
+        CUDA_CHECK(cudaMalloc(&packed.scales, scales.size() * sizeof(float)));
+        attn_slot_reset(pool, 1, stream);
+        launch_gdn_prefill(gw, 0, pool, 1, 0, kPfLen, d_px, d_pqkv, d_pz, d_py, stream, nullptr, packed);
+        CUDA_CHECK(cudaMemcpyAsync(codes.data(), packed.codes, codes.size(), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(scales.data(), packed.scales, scales.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaFree(packed.codes));
+        CUDA_CHECK(cudaFree(packed.scales));
+        bool exact = true;
+        for (int t = 0; t < padded; ++t) {
+            for (int h = 0; h < kGdnVHeads; ++h) {
+                const int group = t / 8 * kGdnVHeads + h;
+                const float* x = h_pgot.data() + (std::min(t, kPfLen - 1) * kGdnVHeads + h) * kGdnStateSize;
+                float mx = 0;
+                for (int k = 0; k < kGdnStateSize; ++k) mx = std::max(mx, std::abs(x[k]));
+                exact &= scales[group * 8 + t % 8] == mx * (1.0f / 127.0f);
+                const float inv = mx > 0 ? 127.0f / mx : 0;
+                for (int k = 0; k < kGdnStateSize; ++k) {
+                    const int lane = (t % 8) * 4 + (k % 16) / 4;
+                    const int idx = ((group * 4 + k / 32) * 32 + lane) * 8 + (k % 32) / 16 * 4 + k % 4;
+                    exact &= codes[idx] == std::nearbyint(x[k] * inv);
+                }
+            }
+        }
+        if (!exact) {
+            std::fprintf(stderr, "FAIL: GDN fused INT8 prefill activation mismatch\n");
+            std::exit(1);
+        }
+        std::printf("[PASS] GDN fused INT8 prefill matches separate quantization bitwise\n");
+    }
+
     // Compare independent calls with one ragged batch. Reverse the slot order
     // and start the second slice inside a 16-row tile. Both slices end in
     // partial chunks, and the second has one more chunk than the first.
@@ -1621,6 +1661,39 @@ void run_suite_dflash2_and_cuda_graph(AttnStatePool* pool, cudaStream_t stream) 
     CUDA_CHECK(cudaMemcpy(h_got.data(), d_out, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
     const DiffStats df_diff = compare_buffers(h_got.data(), h_ref.data(), h_ref.size());
 
+    // A captured batch must follow the uploaded ring indices and positions
+    // even when the scheduler compacts, reorders, or retires slots.
+    constexpr int block = kB / 2;
+    const std::vector<int32_t> slots{1, 0}, starts{19, kCtxLen};
+    auto* d_slots = dev_alloc_copy(slots);
+    auto* d_starts = dev_alloc_copy(starts);
+    attn_slot_reset(pool, 1, stream);
+    launch_df_kv_commit(dw, 0, pool, 1, 0, nullptr, starts[0], d_kc, d_vc, stream);
+    for (int i = 0; i < 2; ++i) {
+        const int q = i * block * kDfHeads * kDfHeadDim;
+        const int kv = i * block * kDfKvHeads * kDfHeadDim;
+        launch_df_draft_attn(dw, 0, pool, slots[i], starts[i], nullptr, block,
+                             d_dq + q, d_dk + kv, d_dv + kv, nullptr, d_out + q, stream);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaMemcpy(h_ref.data(), d_out, h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaGraphExecDestroy(gexec));
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    launch_df_draft_attn(dw, 0, pool, 0, 0, d_starts, kB, d_dq, d_dk, d_dv, nullptr, d_out,
+                         stream, d_slots, block);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiateWithFlags(&gexec, graph, 0));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    CUDA_CHECK(cudaMemsetAsync(d_out, 0xff, h_ref.size() * sizeof(float), stream));
+    CUDA_CHECK(cudaGraphLaunch(gexec, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaMemcpy(h_got.data(), d_out, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    if (h_got != h_ref) {
+        std::fprintf(stderr, "FAIL: batched DFlash2 ring isolation\n");
+        std::exit(1);
+    }
+    cudaFree(d_slots);
+    cudaFree(d_starts);
     cudaGraphExecDestroy(gexec);
     cudaFree(d_kc); cudaFree(d_vc); cudaFree(d_dq); cudaFree(d_dk); cudaFree(d_dv);
     cudaFree(d_pos0); cudaFree(d_out); cudaFree(d_qn); cudaFree(d_kn);

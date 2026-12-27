@@ -23,7 +23,8 @@ struct GemmWeightCache;
 
 // Initialize / destroy optional Tensor Core weight cache & persistent GEMM/MoE workspace (`max_tokens` covers prefill chunks)
 bool gemm_init_workspace(const ModelWeights& weights, int max_tokens, GemmWeightCache** out_cache,
-                         void** out_workspace, size_t* out_workspace_bytes, cudaStream_t stream);
+                         void** out_workspace, size_t* out_workspace_bytes, cudaStream_t stream,
+                         bool pack_target_projections = false);
 void gemm_free_workspace(GemmWeightCache* cache, void* workspace);
 
 // 1. Token Embedding Gather + 4-Stream Hyper-Connection Broadcast (CUDA-Graph safe! Reads `d_token_ids` on device!)
@@ -31,6 +32,15 @@ void gemm_free_workspace(GemmWeightCache* cache, void* workspace);
 //    - `d_out_R`  : optional [M, 4, 2048] = [M, 8192] FP32 (`R[m, c, d] = emb[m, d]` for c=0..3)
 void launch_embedding_gather(const LinearWeight& token_embd, const int32_t* d_token_ids, int M,
                              float* d_out_emb, float* d_out_R, cudaStream_t stream);
+
+// A long prompt can reuse its PLE allocation for the intermediate
+// residual between the first and last prefill projections.
+struct HcPrefillResidual {
+    uint16_t* data = nullptr;
+    bool first = false;
+    bool last = false;
+};
+bool use_bf16_hc_prefill(const ModelWeights& weights, const GemmWeightCache* cache);
 
 // 2. Hyper-Connection Read & Optional Fused Previous Write (`gr_read` + optional `gr_write` of previous sublayer)
 //    - If `d_prev_block_out != nullptr && d_prev_inject != nullptr`:
@@ -43,7 +53,8 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
                     float* d_out_mixed, float* d_out_inject,
                     int M, void* workspace, cudaStream_t stream,
                     float* d_df2_tap_out = nullptr, int df2_tap_stride = 0,
-                    int reference_rows = 0);
+                    int reference_rows = 0, const GemmWeightCache* cache = nullptr,
+                    HcPrefillResidual compact = {});
 
 // Standalone Hyper-Connection Write (`R[m, c, d] += block_out[m, d] * 2 * sigmoid(inject[m, c] / 4)`)
 void launch_hc_write(float* d_R_inout, const float* d_block_out, const float* d_inject,
@@ -73,27 +84,29 @@ void launch_ple_commit(float* d_ple_hist, int slot, const float* d_ple_norm_out,
 //    Supports `Q6_K`, `Q8_0`, `BF16`, `NVFP4_PLANES`, `HC8` (and auto-uses `GemmWeightCache` if repacked!).
 //    Input `d_x` is FP32 `[M, W.cols]`, output `d_y` is FP32 `[M, W.rows]`.
 void launch_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
-                   const GemmWeightCache* cache, void* workspace, cudaStream_t stream);
+                   const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool use_int8 = true);
 
 // Fused Pair / Triple Linear Projections sharing the same quantized activation `d_x[M, K]` (e.g. GDN `qkv + gate`, QSA `q + k + v`, DFlash2 `q+k+v` or `gate+up`)
 void launch_linear_pair(const LinearWeight& W0, float* d_y0,
                         const LinearWeight& W1, float* d_y1,
                         const float* d_x, int M,
-                        const GemmWeightCache* cache, void* workspace, cudaStream_t stream);
+                        const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool use_int8 = true);
 
 void launch_linear_triple(const LinearWeight& W0, float* d_y0,
                           const LinearWeight& W1, float* d_y1,
                           const LinearWeight& W2, float* d_y2,
                           const float* d_x, int M,
-                          const GemmWeightCache* cache, void* workspace, cudaStream_t stream);
+                          const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool use_int8 = true);
 
 // 5. Fused GPU-Resident MoE Sublayer (Router BF16 + Softmax-256 + Top-8 + Renorm + NVFP4 Grouped Gate/Up/SwiGLU/Down + Gated Shared Expert!)
 //    100% GPU-resident, zero host sync, 100% CUDA-Graph capturable for M=1, M=8..64 tree verify, and large-M prefill!
+// Set reference_rows to the constituent prompt length for packed prefill
+// so adding other requests cannot change down-projection precision.
 // Pass capture=true only during target graph capture. Discard the graph on dependency errors.
 cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const float* d_mixed, float* d_block_out,
                              int M, const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
                              const uint8_t* active_rows = nullptr, bool scalar_order = false,
-                             bool capture = false);
+                             bool capture = false, int reference_rows = 0);
 
 // 6. Plain RMSNorm (`y[m, i] = x[m, i] * rsqrt(mean(x[m]^2) + eps) * w[i]`; supports F32 or BF16 `w`)
 void launch_rms_norm_f32w(const float* d_x, const float* d_w_f32, float* d_y, int M, int cols, float eps, cudaStream_t stream);
@@ -127,11 +140,13 @@ void launch_lm_head_topk_logprobs(const LinearWeight& lm_head, const float* d_no
 //    - DFlash2 Candidate Selector Rescoring (`score[p, k] = logprob[p, k] + sum_i bf16(pred[prev, i]) * sel_h[p, i] * bf16(succ[cand, i])`)
 //      Computes both greedy linear draft path `d_out_draft_ids[D1]` + `d_out_conf[D1]` AND optional full `[D1, top_k, top_k]` transition
 //      scores `d_out_pair_scores` so the tree planner can expand multi-branch speculative trees at low-confidence positions!
+//      For multiple slots, anchors are at d_anchor_id[slot * (D1 + 1)] in the original masked blocks.
+//      All candidate arrays use contiguous D1-row segments per slot, excluding anchors.
 void launch_df_candidate_select(const int32_t* d_anchor_id, const int32_t* d_top_ids, const float* d_top_logprobs,
                                 const float* d_sel_h, const uint16_t* d_pred_codebook, const uint16_t* d_succ_codebook,
                                 int D1, int top_k, int rank,
                                 int32_t* d_out_draft_ids, float* d_out_conf, float* d_out_pair_scores,
-                                cudaStream_t stream);
+                                cudaStream_t stream, int slots = 1);
 
 
 // ===========================================================================
@@ -213,23 +228,33 @@ template<int Tokens> struct Q6ActSlab;
 struct SwizzledQ6_K;
 }
 
+// Eight interleaved tokens per tile, with one INT8 scale per 128 channels.
+struct GdnInt8Activation {
+    uint2* codes = nullptr;
+    float* scales = nullptr;
+};
+
 // A nonempty projection lets the GDN epilogue write straight into the
 // existing GEMM workspace. Consume it before reusing that workspace.
 struct GdnQ6Projection {
     gemm_internal::Q6ActSlab<64>* slabs = nullptr;
     const gemm_internal::SwizzledQ6_K* weight = nullptr;
+    GdnInt8Activation i8{};
+    const uint4* fragments = nullptr;
+    const float2* scales = nullptr;
+    explicit operator bool() const { return slabs || i8.codes; }
 };
 GdnQ6Projection prepare_gdn_q6_projection(const LinearWeight& w, int M,
-                                          const GemmWeightCache* cache, void* workspace);
+                                          const GemmWeightCache* cache, void* workspace, bool use_int8 = true);
 void launch_gdn_q6_projection(GdnQ6Projection input, float* y, int M, cudaStream_t stream);
 
-// With slabs supplied, d_y_out is recurrence scratch and the normalized,
-// gated result is quantized directly into slabs.
+// With slabs or i8 supplied, d_y_out is recurrence scratch and the normalized,
+// gated result is quantized directly into that destination.
 // High-throughput Prefill GDN Chunk (`M` contiguous tokens of `slot` starting at `pos0`, mutating `slot`'s state directly)
 void launch_gdn_prefill(const GdnLayerWeights& w, int gdn_layer_idx, AttnStatePool* pool, int slot, int pos0, int M,
                         const float* d_mixed, const float* d_qkv, const float* d_z,
                         float* d_y_out, cudaStream_t stream,
-                        gemm_internal::Q6ActSlab<64>* slabs = nullptr);
+                        gemm_internal::Q6ActSlab<64>* slabs = nullptr, GdnInt8Activation i8 = {});
 
 // 2. QSA (Qwen Sparse GQA Attention + Block-4 Indexer) Sequence Mixer (`qsa_layer_idx` in 0..9)
 //    Inputs already projected by the GEMM kernels:
@@ -276,6 +301,7 @@ void launch_df_kv_commit(const DFlash2LayerWeights& w, int df_layer_idx, AttnSta
 void launch_df_draft_attn(const DFlash2LayerWeights& w, int df_layer_idx, AttnStatePool* pool, int slot,
                           int pos0, const int32_t* d_pos0, int B,
                           const float* d_q, const float* d_k, const float* d_v,
-                          const uint64_t* d_tree_mask, float* d_attn_out, cudaStream_t stream);
+                          const uint64_t* d_tree_mask, float* d_attn_out, cudaStream_t stream,
+                          const int32_t* d_slots = nullptr, int block_rows = 0);
 
 } // namespace sf::kernels

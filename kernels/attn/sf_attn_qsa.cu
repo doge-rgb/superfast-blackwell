@@ -17,6 +17,7 @@
 // ============================================================================
 
 #include "sf_attn_internal.cuh"
+#include "sf_pdl.cuh"
 
 #include <algorithm>
 #include <cfloat>
@@ -79,11 +80,21 @@ __global__ void __launch_bounds__(256) qsa_idx_proj_verify_kernel(
     const int warp    = tid >> 5;   // 0..7
     const int lane    = tid & 31;
 
+    // Key rows always run. Defer the larger Q projection until the sparse
+    // predicate is known so dense decode still skips those weight reads.
+    const bool is_q = row_idx >= kQsaIdxKeyDim;
+    const int out_d = is_q ? (row_idx - kQsaIdxKeyDim) : row_idx;
+    const uint16_t* w_base = is_q ? w_idx_q : w_idx_k;
+    const size_t offset = static_cast<size_t>(out_d) * (kHiddenSize / 8) + tid;
+    uint4 wv = make_uint4(0, 0, 0, 0);
+    if (!is_q && w_base) wv = __ldg(reinterpret_cast<const uint4*>(w_base) + offset);
+    pdl_wait();
+    pdl_launch_dependents();
+
     if (row_idx == 0 && tid == 0 && pv.d_qsa_idx_k_norm_ptrs != nullptr) {
         pv.d_qsa_idx_k_norm_ptrs[qsa_layer_idx] = idx_k_norm;
     }
 
-    const bool is_q = (row_idx >= kQsaIdxKeyDim);
     // Dense rows never consume an index query. A graph bucket may cross
     // the sparse threshold, so check the actual positions on every replay.
     // All eight warps use the same predicate before the shared weight load.
@@ -92,15 +103,8 @@ __global__ void __launch_bounds__(256) qsa_idx_proj_verify_kernel(
             (lane + 32 < meta.M && meta.d_pos[lane + 32] >= kQsaSelectionMaxCells);
         if (!__any_sync(0xffffffffu, sparse)) return;
     }
-    const int out_d = is_q ? (row_idx - kQsaIdxKeyDim) : row_idx;
-    const uint16_t* w_base = is_q ? w_idx_q : w_idx_k;
-
-    if (w_base != nullptr && tid < kHiddenSize / 8) {
-        const uint4* w_src = reinterpret_cast<const uint4*>(w_base + static_cast<size_t>(out_d) * kHiddenSize);
-        sm_w[tid] = __ldg(w_src + tid);
-    } else if (tid < kHiddenSize / 8) {
-        sm_w[tid] = make_uint4(0, 0, 0, 0);
-    }
+    if (is_q && w_base) wv = __ldg(reinterpret_cast<const uint4*>(w_base) + offset);
+    sm_w[tid] = wv;
     __syncthreads();
 
     for (int m = warp; m < meta.M; m += 8) {
@@ -182,6 +186,12 @@ __global__ void __launch_bounds__(256) qsa_prepare_qk_kv_idx_kernel(
     const int d  = threadIdx.x; // 0..255
     if (m >= meta.M) return;
 
+    const float* gain = hj < kQsaHeads ? attn_q_norm :
+                         hj < kQsaHeads + kQsaKvHeads ? attn_k_norm : nullptr;
+    const float gw = gain ? gain[d] : 1.0f;
+    pdl_wait();
+    pdl_launch_dependents();
+
     __shared__ float sm_vec[256];
     __shared__ float sm_red[8];
 
@@ -208,7 +218,6 @@ __global__ void __launch_bounds__(256) qsa_prepare_qk_kv_idx_kernel(
         #pragma unroll
         for (int w = 0; w < 8; ++w) ss += sm_red[w];
         const float rscale = rsqrtf(ss / static_cast<float>(kQsaHeadDim) + kRmsEps);
-        const float gw = attn_q_norm ? attn_q_norm[d] : 1.0f;
         sm_vec[d] = qx * rscale * gw;
         __syncthreads();
 
@@ -245,7 +254,6 @@ __global__ void __launch_bounds__(256) qsa_prepare_qk_kv_idx_kernel(
         #pragma unroll
         for (int w = 0; w < 8; ++w) ss += sm_red[w];
         const float rscale = rsqrtf(ss / static_cast<float>(kQsaHeadDim) + kRmsEps);
-        const float gw = attn_k_norm ? attn_k_norm[d] : 1.0f;
         sm_vec[d] = kx * rscale * gw;
         __syncthreads();
 
@@ -519,6 +527,8 @@ __global__ void __launch_bounds__(256) qsa_score_blocks_verify_kernel(
     int qsa_layer_idx,
     VerifyTreeMeta meta
 ) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int m    = blockIdx.y;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;   // 0..7
@@ -780,6 +790,8 @@ __global__ void __launch_bounds__(1024, 1) qsa_radix_topk_verify_kernel(
     AttnPoolDeviceView pv,
     VerifyTreeMeta meta
 ) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ int hist[32][256];
     __shared__ int s_gt[32];
     __shared__ int s_eq[32];
@@ -822,6 +834,8 @@ __global__ void __launch_bounds__(256, 4) qsa_split_kv_gqa_kernel(
     int qsa_layer_idx,
     VerifyTreeMeta meta
 ) {
+    pdl_wait();
+    pdl_launch_dependents();
     constexpr int kTileKv = 8;
     __shared__ __align__(16) float sm_k[kTileKv][kQsaHeadDim]; // 8 KiB
     __shared__ __align__(16) float sm_v[kTileKv][kQsaHeadDim]; // 8 KiB
@@ -970,6 +984,8 @@ __global__ void __launch_bounds__(256) qsa_split_kv_merge_gate_kernel(
     float* __restrict__ d_gated_out,       // [M, 4096] F32
     VerifyTreeMeta meta
 ) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int qh = blockIdx.x; // 0..15
     const int m  = blockIdx.y; // 0..M-1
     const int d  = threadIdx.x;
@@ -2209,37 +2225,40 @@ void launch_qsa_attention(
     const auto* w_idx_q = static_cast<const uint16_t*>(w.idx_q_proj.data);
 
     // 1. Fused BF16 `idx_k_proj [128, 2048]` + `idx_q_proj [512, 2048]`
-    qsa_idx_proj_verify_kernel<<<kQsaIdxKeyDim + kQsaIdxHeads * kQsaIdxKeyDim, 256, 0, stream>>>(
+    launch_pdl(kQsaIdxKeyDim + kQsaIdxHeads * kQsaIdxKeyDim, 256, stream, qsa_idx_proj_verify_kernel,
         pv, qsa_layer_idx, w_idx_k, w_idx_q, w.idx_k_norm, d_mixed, m_run);
 
     // 2. Q / K / Idx-Q RMSNorm + Partial NeoX-64 RoPE + KV Write + Block-4 Indexer Pool
-    qsa_prepare_qk_kv_idx_kernel<<<dim3(static_cast<unsigned>(m_run.M), 20u), 256, 0, stream>>>(
+    launch_pdl(dim3(static_cast<unsigned>(m_run.M), 20u), 256, stream, qsa_prepare_qk_kv_idx_kernel,
         pv, qsa_layer_idx, w.attn_q_norm, w.attn_k_norm, w.idx_q_norm, w.idx_k_norm,
         d_q_full, d_k, d_v, m_run);
 
     // 3. Strided Block-4 ReLU Scoring (instant exit when n_kv <= 2051)
-    qsa_score_blocks_verify_kernel<<<dim3(64u, static_cast<unsigned>(m_run.M)), 256, 0, stream>>>(
+    launch_pdl(dim3(64u, static_cast<unsigned>(m_run.M)), 256, stream, qsa_score_blocks_verify_kernel,
         pv, qsa_layer_idx, m_run);
 
     // 4. Exact 1024-thread Radix Top-2051 Cell Selection (sets sel_cnt = -1 bypass when n_kv <= 2051)
-    qsa_radix_topk_verify_kernel<<<static_cast<unsigned>(m_run.M), 1024, 0, stream>>>(
+    launch_pdl(static_cast<unsigned>(m_run.M), 1024, stream, qsa_radix_topk_verify_kernel,
         pv, m_run);
 
     // 5. 32-Way Split-KV GQA Flash-Decoding + Fused Sigmoid Output Gate Merge
     const dim3 grid(kQsaDecodeSplits, kQsaKvHeads, m_run.M);
     switch (pv.kv_precision) {
         case KvPrecision::INT8:
-            qsa_split_kv_gqa_kernel<KvPrecision::INT8><<<grid, 256, 0, stream>>>(pv, qsa_layer_idx, m_run);
+            launch_pdl(grid, 256, stream, qsa_split_kv_gqa_kernel<KvPrecision::INT8>,
+                pv, qsa_layer_idx, m_run);
             break;
         case KvPrecision::FP8:
-            qsa_split_kv_gqa_kernel<KvPrecision::FP8><<<grid, 256, 0, stream>>>(pv, qsa_layer_idx, m_run);
+            launch_pdl(grid, 256, stream, qsa_split_kv_gqa_kernel<KvPrecision::FP8>,
+                pv, qsa_layer_idx, m_run);
             break;
         case KvPrecision::BF16:
-            qsa_split_kv_gqa_kernel<KvPrecision::BF16><<<grid, 256, 0, stream>>>(pv, qsa_layer_idx, m_run);
+            launch_pdl(grid, 256, stream, qsa_split_kv_gqa_kernel<KvPrecision::BF16>,
+                pv, qsa_layer_idx, m_run);
             break;
     }
 
-    qsa_split_kv_merge_gate_kernel<<<dim3(kQsaHeads, static_cast<unsigned>(m_run.M)), 256, 0, stream>>>(
+    launch_pdl(dim3(kQsaHeads, static_cast<unsigned>(m_run.M)), 256, stream, qsa_split_kv_merge_gate_kernel,
         pv, d_q_full, d_gated_out, m_run);
 }
 

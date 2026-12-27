@@ -605,7 +605,7 @@ void test_agent_prefix_stability(const sf::Tokenizer& tok) {
                 {"type":"web_search_tool_result","content":"hidden-data"},
                 {"type":"mcp_tool_use","input":{}},{"type":"mcp_tool_result","content":[]},
                 {"type":"future_metadata","text":"hidden-data"},{"type":"text","text":"first answer"}]},
-            {"role":"system","content":[{"type":"text","text":"# Environment\nWorking dir: /tmp"}]},
+            {"role":"system","content":[{"type":"text","text":"# Environment\nWorking dir: ."}]},
             {"role":"developer","content":{"type":"text","text":"new instructions"}},
             {"role":"user","content":"next question"}],
         "tools":[{"name":"ZLookup","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},
@@ -640,7 +640,7 @@ void test_agent_prefix_stability(const sf::Tokenizer& tok) {
           "Pin only the changing billing fields");
     CHECK(first.text.find("hidden-data") == std::string::npos && first.text.find("saved analysis") != std::string::npos,
           "Keep ordinary thinking and ignore metadata");
-    CHECK(first.text.find("first answer<|im_end|>\n<|im_start|>user\n# Environment\nWorking dir: /tmp<|im_end|>\n"
+    CHECK(first.text.find("first answer<|im_end|>\n<|im_start|>user\n# Environment\nWorking dir: .<|im_end|>\n"
                           "<|im_start|>user\nnew instructions<|im_end|>\n<|im_start|>user\nnext question")
           != std::string::npos, "Late instructions must stay in place");
     CHECK(first.tools_json.find("ZLookup") < first.tools_json.find("ARead") &&

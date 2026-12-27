@@ -1,6 +1,7 @@
 // kernels/gemm/sf_dense_linear.cu — Blackwell sm_121a Dense Linear Kernels (Q6_K, Q8_0, NVFP4_PLANES, BF16, HC8, F16, F32)
 
 #include "sf_gemm_common.cuh"
+#include "sf_pdl.cuh"
 #include "sf_q6_prefill.cuh"
 #include <cstdlib>
 #include <type_traits>
@@ -15,6 +16,8 @@ namespace gemm_internal {
 __global__ void quantize_q8_1_kernel(const float* __restrict__ x,
                                      SfQ8_1* __restrict__ out_q8,
                                      int M, int cols) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int num_kb = cols >> 5;
     const int total_blks = M * num_kb;
     const int sub_warp_global = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x)) >> 3;
@@ -35,7 +38,7 @@ void launch_quantize_q8_1(const float* d_x, SfQ8_1* d_q8, int M, int cols, cudaS
     const int total_blks = M * num_kb;
     constexpr int kThreads = 256; // 32 sub-warps of 8 threads
     const int blocks = min((total_blks + 31) / 32, kBlackwellSms * 16);
-    quantize_q8_1_kernel<<<blocks, kThreads, 0, stream>>>(d_x, d_q8, M, cols);
+    launch_pdl(blocks, kThreads, stream, quantize_q8_1_kernel, d_x, d_q8, M, cols);
 }
 
 // ===========================================================================
@@ -298,6 +301,8 @@ void swizzled_q6_k_multi_mma_kernel(Q6KMultiTarget tgt,
                                     const SfQ8_1* __restrict__ q8_act,
                                     int q8_row_stride,
                                     int cols, int M) {
+    pdl_wait();
+    pdl_launch_dependents();
     constexpr int kMCols   = 8 * MTile;
     constexpr int kStageSb = (8 / MTile >= 1) ? (8 / MTile) : 1; // 1-shot K=2048 at MTile=1 (~18 KiB smem always!)
     constexpr int kStageKb = kStageSb * 8;
@@ -518,6 +523,8 @@ void swizzled_q6_k_decode_kernel(Q6KMultiTarget tgt,
     const float d_sup0 = fp16_bits_to_f32(static_cast<uint16_t>(d_pair & 0xFFFFu));
     const float d_sup1 = fp16_bits_to_f32(static_cast<uint16_t>(d_pair >> 16));
 
+    pdl_wait();
+    pdl_launch_dependents();
     float sb_acc[TileCount][4] = {};
     #pragma unroll
     for (int p = 0; p < 8; ++p) {
@@ -587,9 +594,8 @@ static void launch_q6k_split(const Q6KMultiTarget& tgt, SfQ8_1* scratch,
     constexpr int cols = 256 * Superblocks;
     const int tiles = tgt.rt0 + tgt.rt1 + tgt.rt2;
     auto* slabs = reinterpret_cast<Q6ActSlab<tokens>*>(scratch);
-    quantize_q6_prefill_kernel<tokens><<<cols / 32, tokens * 4, 0, stream>>>(src, slabs, cols, M);
-    swizzled_q6_k_decode_kernel<Superblocks, TileCount>
-        <<<tiles, Superblocks * 32, 0, stream>>>(tgt, slabs, M);
+    launch_pdl(cols / 32, tokens * 4, stream, quantize_q6_prefill_kernel<tokens>, src, slabs, cols, M);
+    launch_pdl(tiles, Superblocks * 32, stream, swizzled_q6_k_decode_kernel<Superblocks, TileCount>, tgt, slabs, M);
 }
 
 // One warp covers 16 weight rows by 64 tokens. Keep both 16-element
@@ -617,6 +623,8 @@ __global__ __launch_bounds__(kQ6Threads, Wide ? 1 : 2)
 void swizzled_q6_k_prefill_kernel(Q6KMultiTarget tgt,
                                      const Q6ActSlab<kQ6Tokens>* __restrict__ q8_act,
                                      int cols, int M) {
+    pdl_wait();
+    pdl_launch_dependents();
     // Full projection tiles need no inactive warps. Shorter offsets leave
     // register space to issue loads for two consecutive scale pairs.
     using Index = std::conditional_t<FullRows, int, size_t>;
@@ -835,11 +843,11 @@ static void launch_q6k_prefill(const Q6KMultiTarget& tgt, const Q6ActSlab<kQ6Tok
     if (full && (M == 128 || (M > 128 && force_wide))) {
         grid.x *= 2;
         grid.y = (grid.y + 1) / 2;
-        swizzled_q6_k_prefill_kernel<true, true><<<grid, kQ6Threads, 0, stream>>>(tgt, slabs, cols, M);
+        launch_pdl(grid, kQ6Threads, stream, swizzled_q6_k_prefill_kernel<true, true>, tgt, slabs, cols, M);
     } else if (full) {
-        swizzled_q6_k_prefill_kernel<true><<<grid, kQ6Threads, 0, stream>>>(tgt, slabs, cols, M);
+        launch_pdl(grid, kQ6Threads, stream, swizzled_q6_k_prefill_kernel<true>, tgt, slabs, cols, M);
     } else {
-        swizzled_q6_k_prefill_kernel<false><<<grid, kQ6Threads, 0, stream>>>(tgt, slabs, cols, M);
+        launch_pdl(grid, kQ6Threads, stream, swizzled_q6_k_prefill_kernel<false>, tgt, slabs, cols, M);
     }
 }
 
@@ -851,20 +859,20 @@ static void launch_q6k_multi_target(const Q6KMultiTarget& tgt, const SfQ8_1* d_q
     if (M <= 8) {
         if (total_rt <= 64) {
             dim3 grid(total_rt, 1);
-            swizzled_q6_k_multi_mma_kernel<1, 1><<<grid, 32, 0, stream>>>(tgt, d_q8, q8_row_stride, cols, M);
+            launch_pdl(grid, 32, stream, swizzled_q6_k_multi_mma_kernel<1, 1>, tgt, d_q8, q8_row_stride, cols, M);
         } else {
             constexpr int kWarps = 4;
             dim3 grid((total_rt + kWarps - 1) / kWarps, 1);
-            swizzled_q6_k_multi_mma_kernel<1, kWarps><<<grid, kWarps * 32, 0, stream>>>(tgt, d_q8, q8_row_stride, cols, M);
+            launch_pdl(grid, kWarps * 32, stream, swizzled_q6_k_multi_mma_kernel<1, kWarps>, tgt, d_q8, q8_row_stride, cols, M);
         }
     } else if (M <= 16) {
         constexpr int kWarps = 4;
         dim3 grid((total_rt + kWarps - 1) / kWarps, 1);
-        swizzled_q6_k_multi_mma_kernel<2, kWarps><<<grid, kWarps * 32, 0, stream>>>(tgt, d_q8, q8_row_stride, cols, M);
+        launch_pdl(grid, kWarps * 32, stream, swizzled_q6_k_multi_mma_kernel<2, kWarps>, tgt, d_q8, q8_row_stride, cols, M);
     } else {
         constexpr int kWarps = 4;
         dim3 grid((total_rt + kWarps - 1) / kWarps, (M + 31) / 32);
-        swizzled_q6_k_multi_mma_kernel<4, kWarps><<<grid, kWarps * 32, 0, stream>>>(tgt, d_q8, q8_row_stride, cols, M);
+        launch_pdl(grid, kWarps * 32, stream, swizzled_q6_k_multi_mma_kernel<4, kWarps>, tgt, d_q8, q8_row_stride, cols, M);
     }
 }
 
@@ -885,7 +893,7 @@ static void launch_q6k_from_float(const Q6KMultiTarget& tgt, SfQ8_1* d_q8, int q
     if (M > 32) {
         auto* slabs = reinterpret_cast<Q6ActSlab<kQ6Tokens>*>(d_q8);
         dim3 qgrid(cols / 32, (M + kQ6Tokens - 1) / kQ6Tokens);
-        quantize_q6_prefill_kernel<kQ6Tokens><<<qgrid, kQ6Tokens * 4, 0, stream>>>(src, slabs, cols, M);
+        launch_pdl(qgrid, kQ6Tokens * 4, stream, quantize_q6_prefill_kernel<kQ6Tokens>, src, slabs, cols, M);
         launch_q6k_prefill(tgt, slabs, cols, M, stream);
         return;
     }
@@ -1189,7 +1197,9 @@ __global__ void bf16_gemv_multi_m_kernel(const uint16_t* __restrict__ w_bf16,
                                          float* __restrict__ y,
                                          int rows, int cols, int M,
                                          int warps_per_row) {
-    extern __shared__ float smem_red[];
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ float smem_red[8 * 4];
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1286,6 +1296,8 @@ __device__ __forceinline__ uint4 pack_draft_bf16(float4 v) {
 __global__ __launch_bounds__(32)
 void draft_bf16_mma8_kernel(const uint4* __restrict__ w, const float* __restrict__ x,
                             float* __restrict__ y, int cols, int M) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int lane = threadIdx.x;
     const int g = lane >> 2;
     const int c = lane & 3;
@@ -1327,6 +1339,8 @@ void bf16_mma_hilo_kernel(const uint16_t* __restrict__ w_bf16,
                           const float* __restrict__ x,
                           float* __restrict__ y,
                           int rows, int cols, int M) {
+    pdl_wait();
+    pdl_launch_dependents();
     constexpr int kWarps  = MTile == 1 ? 1 : 4;
     constexpr int kMCols  = 8 * MTile;
     constexpr int kStageK = 64; // 64 cols = 4 k16 steps
@@ -1479,6 +1493,8 @@ void bf16_small_rows_fused_m_kernel(const uint16_t* __restrict__ w_bf16,
                                     const float* __restrict__ x,
                                     float* __restrict__ y,
                                     int rows, int cols, int M) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ float smem_warp[8][8]; // [warp][row <= 8]
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -1519,7 +1535,7 @@ void launch_bf16_linear(const LinearWeight& W, const float* d_x, float* d_y, int
     const int shape = reference_rows > 0 ? reference_rows : M;
     if (M <= 0 || W.rows <= 0 || W.cols <= 0) return;
     if (W.rows <= 8 && (W.cols % 4) == 0 && shape >= 4) {
-        bf16_small_rows_fused_m_kernel<<<M, 256, 0, stream>>>(
+        launch_pdl(M, 256, stream, bf16_small_rows_fused_m_kernel,
             static_cast<const uint16_t*>(W.data), d_x, d_y, W.rows, W.cols, M);
         return;
     }
@@ -1527,11 +1543,11 @@ void launch_bf16_linear(const LinearWeight& W, const float* d_x, float* d_y, int
         const int num_rt = W.rows >> 4;
         if ((W.cols % 256) == 0 && (shape <= 32 || (shape <= 256 && W.rows <= 512))) {
             dim3 grid(num_rt, (M + 7) / 8);
-            bf16_mma_hilo_kernel<1><<<grid, 32, 0, stream>>>(
+            launch_pdl(grid, 32, stream, bf16_mma_hilo_kernel<1>,
                 static_cast<const uint16_t*>(W.data), d_x, d_y, W.rows, W.cols, M);
         } else {
             dim3 grid((num_rt + 3) / 4, (M + 31) / 32);
-            bf16_mma_hilo_kernel<4><<<grid, 128, 0, stream>>>(
+            launch_pdl(grid, 128, stream, bf16_mma_hilo_kernel<4>,
                 static_cast<const uint16_t*>(W.data), d_x, d_y, W.rows, W.cols, M);
         }
     } else {
@@ -1543,8 +1559,7 @@ void launch_bf16_linear(const LinearWeight& W, const float* d_x, float* d_y, int
         constexpr int kBlockWarps = 8;
         const int rows_per_cta = kBlockWarps / warps_per_row;
         dim3 grid((W.rows + rows_per_cta - 1) / rows_per_cta, (M + 3) / 4);
-        const size_t smem_bytes = kBlockWarps * 4 * sizeof(float);
-        bf16_gemv_multi_m_kernel<<<grid, kBlockWarps * 32, smem_bytes, stream>>>(
+        launch_pdl(grid, kBlockWarps * 32, stream, bf16_gemv_multi_m_kernel,
             static_cast<const uint16_t*>(W.data), d_x, d_y, W.rows, W.cols, M, warps_per_row);
     }
 }
@@ -1559,6 +1574,8 @@ __global__ void nvfp4_planes_gemv_kernel(const uint8_t* __restrict__ base_ptr,
                                          const float* __restrict__ x,
                                          float* __restrict__ y,
                                          int rows, int cols, int M) {
+    pdl_wait();
+    pdl_launch_dependents();
     constexpr int kWarps = 4;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -1652,6 +1669,8 @@ void nvfp4_planes_mma_kernel(const uint8_t* __restrict__ base_ptr,
     const float global_scale = d_scale_ptr ? (*d_scale_ptr) : h_scale;
     const uint8_t* scales_base = base_ptr + static_cast<size_t>(rows) * (cols >> 1);
 
+    pdl_wait();
+    pdl_launch_dependents();
     float acc[MTile][4];
     #pragma unroll
     for (int mt = 0; mt < MTile; ++mt) {
@@ -1758,6 +1777,8 @@ void nvfp4_planes_mma_kernel(const uint8_t* __restrict__ base_ptr,
 // output warp. Pack their 64-column stages once, directly in MMA B order.
 __global__ void planes_pack8_kernel(const float* __restrict__ x, uint32_t* __restrict__ packed,
                                     float* __restrict__ scales, int cols, int M) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int m = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int kb = blockIdx.x;
@@ -1811,6 +1832,8 @@ __global__ void planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutpu
     const int stride = cols >> 1;
     const uint8_t* w_scales = w + static_cast<size_t>(rows) * stride;
     const float multiplier = a.scale ? *a.scale : a.multiplier;
+    pdl_wait();
+    pdl_launch_dependents();
     float acc[4] = {};
     #pragma unroll 4
     for (int kb = 0; kb < (cols >> 6); ++kb) {
@@ -1886,6 +1909,8 @@ void draft_planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutput thi
     const auto* w = reinterpret_cast<const uint4*>(a.w);
     const auto* sw = reinterpret_cast<const uint2*>(a.w + rows * (cols / 2));
     const int nk = cols >> 6;
+    pdl_wait();
+    pdl_launch_dependents();
     float acc[4] = {};
     constexpr int chunk = 32;
     __shared__ float4 partials[chunk][32];
@@ -1947,6 +1972,8 @@ void quantize_row_scaled_f16_kernel(const float* __restrict__ x,
                                     uint32_t* __restrict__ out_f16x2,
                                     float* __restrict__ out_row_scale,
                                     int M, int cols) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ float smem_max[8];
     __shared__ float smem_inv;
     const int m    = static_cast<int>(blockIdx.x);
@@ -1995,6 +2022,8 @@ void nvfp4_planes_prefill_bm64_bn64_kernel(const uint8_t* __restrict__ base_ptr,
                                            const float* __restrict__ x_row_scale,
                                            float* __restrict__ y,
                                            int rows, int cols, int M) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ uint32_t smem_w[64][33]; // 64 weight rows x 32 f16x2 (64 K-elems) = 8.25 KiB
     __shared__ uint32_t smem_x[64][33]; // 64 token  rows x 32 f16x2 (64 K-elems) = 8.25 KiB
 
@@ -2138,7 +2167,7 @@ static bool launch_planes_group(const float* x, int M, const GemmWeightCache* ca
     PlaneOutput b = w1 ? output(*w1, y1) : PlaneOutput{};
     PlaneOutput c = w2 ? output(*w2, y2) : PlaneOutput{};
     const GemmWorkspaceView ws = make_workspace_view(workspace);
-    planes_pack8_kernel<<<cols / 64, 256, 0, stream>>>(
+    launch_pdl(cols / 64, 256, stream, planes_pack8_kernel,
         x, reinterpret_cast<uint32_t*>(ws.f16_act), ws.f16_row_scale, cols, M);
     const int tiles = (a.rows + b.rows + c.rows) / 16;
     const auto* packed = reinterpret_cast<const uint2*>(ws.f16_act);
@@ -2150,9 +2179,9 @@ static bool launch_planes_group(const float* x, int M, const GemmWeightCache* ca
         a.w = p0;
         b.w = p1;
         c.w = p2;
-        draft_planes_mma8_kernel<<<tiles, 128, 0, stream>>>(a, b, c, packed, scales, cols, M);
+        launch_pdl(tiles, 128, stream, draft_planes_mma8_kernel, a, b, c, packed, scales, cols, M);
     } else {
-        planes_mma8_kernel<<<tiles, 32, 0, stream>>>(a, b, c, packed, scales, cols, M);
+        launch_pdl(tiles, 32, stream, planes_mma8_kernel, a, b, c, packed, scales, cols, M);
     }
     return true;
 }
@@ -2164,7 +2193,7 @@ static void launch_nvfp4_planes_linear(const LinearWeight& W, const float* d_x, 
         for (int m0 = 0; m0 < M; m0 += 2) {
             const int cur_m = min(2, M - m0);
             dim3 grid((W.rows + 3) / 4, 1);
-            nvfp4_planes_gemv_kernel<<<grid, 128, 0, stream>>>(
+            launch_pdl(grid, 128, stream, nvfp4_planes_gemv_kernel,
                 static_cast<const uint8_t*>(W.data), W.d_scale, W.h_scale,
                 d_x + static_cast<size_t>(m0) * W.cols,
                 d_y + static_cast<size_t>(m0) * W.rows,
@@ -2175,22 +2204,22 @@ static void launch_nvfp4_planes_linear(const LinearWeight& W, const float* d_x, 
     } else if (M <= 8) {
         const int num_rt = W.rows >> 4;
         dim3 grid((num_rt + 3) / 4, 1);
-        nvfp4_planes_mma_kernel<1><<<grid, 128, 0, stream>>>(
+        launch_pdl(grid, 128, stream, nvfp4_planes_mma_kernel<1>,
             static_cast<const uint8_t*>(W.data), W.d_scale, W.h_scale, d_x, d_y, W.rows, W.cols, M);
     } else if (M <= 16) {
         const int num_rt = W.rows >> 4;
         dim3 grid((num_rt + 3) / 4, 1);
-        nvfp4_planes_mma_kernel<2><<<grid, 128, 0, stream>>>(
+        launch_pdl(grid, 128, stream, nvfp4_planes_mma_kernel<2>,
             static_cast<const uint8_t*>(W.data), W.d_scale, W.h_scale, d_x, d_y, W.rows, W.cols, M);
     } else if (workspace != nullptr && W.cols <= kMaxQ8Cols) {
         const GemmWorkspaceView ws = make_workspace_view(workspace);
         for (int m0 = 0; m0 < M; m0 += kWorkspaceChunkM) {
             const int cur_m = min(kWorkspaceChunkM, M - m0);
             uint32_t* d_xf16 = reinterpret_cast<uint32_t*>(ws.f16_act);
-            quantize_row_scaled_f16_kernel<<<cur_m, 256, 0, stream>>>(
+            launch_pdl(cur_m, 256, stream, quantize_row_scaled_f16_kernel,
                 d_x + static_cast<size_t>(m0) * W.cols, d_xf16, ws.f16_row_scale, cur_m, W.cols);
             dim3 grid((W.rows + 63) / 64, (cur_m + 63) / 64);
-            nvfp4_planes_prefill_bm64_bn64_kernel<<<grid, 256, 0, stream>>>(
+            launch_pdl(grid, 256, stream, nvfp4_planes_prefill_bm64_bn64_kernel,
                 static_cast<const uint8_t*>(W.data), W.d_scale, W.h_scale,
                 d_xf16, ws.f16_row_scale, d_y + static_cast<size_t>(m0) * W.rows,
                 W.rows, W.cols, cur_m);
@@ -2198,7 +2227,7 @@ static void launch_nvfp4_planes_linear(const LinearWeight& W, const float* d_x, 
     } else {
         const int num_rt = W.rows >> 4;
         dim3 grid((num_rt + 3) / 4, (M + 31) / 32);
-        nvfp4_planes_mma_kernel<4><<<grid, 128, 0, stream>>>(
+        launch_pdl(grid, 128, stream, nvfp4_planes_mma_kernel<4>,
             static_cast<const uint8_t*>(W.data), W.d_scale, W.h_scale, d_x, d_y, W.rows, W.cols, M);
     }
 }
@@ -2237,7 +2266,7 @@ __global__ void dense_fp_fallback_kernel(const WT* __restrict__ w, const float* 
 // Public Entry Points: launch_linear / launch_linear_pair / launch_linear_triple
 // ===========================================================================
 void launch_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
-                   const GemmWeightCache* cache, void* workspace, cudaStream_t stream) {
+                   const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool use_int8) {
     using namespace gemm_internal;
     if (M <= 0 || W.rows <= 0 || W.cols <= 0 || !W.data || !d_x || !d_y) return;
 
@@ -2245,7 +2274,7 @@ void launch_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
         case TensorDType::BF16:
             if (cache && M >= 5 && M <= 8) {
                 if (const auto* packed = cache->find_draft_projection(W)) {
-                    draft_bf16_mma8_kernel<<<W.rows / 16, 32, 0, stream>>>(
+                    launch_pdl(W.rows / 16, 32, stream, draft_bf16_mma8_kernel,
                         reinterpret_cast<const uint4*>(packed), d_x, d_y, W.cols, M);
                     return;
                 }
@@ -2271,6 +2300,7 @@ void launch_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
             break;
     }
 
+    if (use_int8 && launch_dense_i8(d_x, M, cache, workspace, stream, W, d_y)) return;
     // Q6_K, Q8_0, HC8 require Q8_1 quantized activations in workspace (chunked at kWorkspaceChunkM = 512)
     const GemmWorkspaceView ws = make_workspace_view(workspace);
     const int num_kb = W.cols >> 5;
@@ -2301,10 +2331,17 @@ void launch_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
 }
 
 GdnQ6Projection prepare_gdn_q6_projection(const LinearWeight& w, int M,
-                                          const GemmWeightCache* cache, void* workspace) {
+                                          const GemmWeightCache* cache, void* workspace, bool use_int8) {
     using namespace gemm_internal;
     if (!workspace || !cache || M <= 32 || M > kWorkspaceChunkM ||
         w.dtype != TensorDType::Q6_K || w.cols != kGdnValueDim || w.rows != kHiddenSize) return {};
+    if (const auto* p = use_int8 ? cache->find_projection(w) : nullptr) {
+        if (!p->scales) return {};
+        const auto ws = make_workspace_view(workspace);
+        return {nullptr, nullptr,
+                {reinterpret_cast<uint2*>(ws.f16_act), reinterpret_cast<float*>(ws.q8_act)},
+                p->fragments, reinterpret_cast<const float2*>(p->scales)};
+    }
     const auto* swiz = cache->find_q6k(w.data);
     if (!swiz) return {};
     return {reinterpret_cast<Q6ActSlab<kQ6Tokens>*>(make_workspace_view(workspace).q8_act), swiz};
@@ -2312,6 +2349,10 @@ GdnQ6Projection prepare_gdn_q6_projection(const LinearWeight& w, int M,
 
 void launch_gdn_q6_projection(GdnQ6Projection input, float* y, int M, cudaStream_t stream) {
     using namespace gemm_internal;
+    if (input.i8.codes) {
+        launch_gdn_i8_projection(input, y, M, stream);
+        return;
+    }
     Q6KMultiTarget tgt{};
     tgt.s0 = *input.weight;
     tgt.rt0 = tgt.s0.rows / 16;
@@ -2322,13 +2363,14 @@ void launch_gdn_q6_projection(GdnQ6Projection input, float* y, int M, cudaStream
 void launch_linear_pair(const LinearWeight& W0, float* d_y0,
                         const LinearWeight& W1, float* d_y1,
                         const float* d_x, int M,
-                        const GemmWeightCache* cache, void* workspace, cudaStream_t stream) {
+                        const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool use_int8) {
     using namespace gemm_internal;
     if (M <= 0) return;
 
     if (W0.dtype == TensorDType::NVFP4_PLANES &&
         launch_planes_group(d_x, M, cache, workspace, stream, W0, d_y0, &W1, d_y1)) return;
 
+    if (use_int8 && launch_dense_i8(d_x, M, cache, workspace, stream, W0, d_y0, &W1, d_y1)) return;
     // Fast fused single-quantize + single-kernel path when both are Q6_K of same K!
     if (W0.dtype == TensorDType::Q6_K && W1.dtype == TensorDType::Q6_K && W0.cols == W1.cols && workspace != nullptr) {
         const GemmWorkspaceView ws = make_workspace_view(workspace);
@@ -2356,21 +2398,22 @@ void launch_linear_pair(const LinearWeight& W0, float* d_y0,
         return;
     }
 
-    launch_linear(W0, d_x, d_y0, M, cache, workspace, stream);
-    launch_linear(W1, d_x, d_y1, M, cache, workspace, stream);
+    launch_linear(W0, d_x, d_y0, M, cache, workspace, stream, use_int8);
+    launch_linear(W1, d_x, d_y1, M, cache, workspace, stream, use_int8);
 }
 
 void launch_linear_triple(const LinearWeight& W0, float* d_y0,
                           const LinearWeight& W1, float* d_y1,
                           const LinearWeight& W2, float* d_y2,
                           const float* d_x, int M,
-                          const GemmWeightCache* cache, void* workspace, cudaStream_t stream) {
+                          const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool use_int8) {
     using namespace gemm_internal;
     if (M <= 0) return;
 
     if (W0.dtype == TensorDType::NVFP4_PLANES &&
         launch_planes_group(d_x, M, cache, workspace, stream, W0, d_y0, &W1, d_y1, &W2, d_y2)) return;
 
+    if (use_int8 && launch_dense_i8(d_x, M, cache, workspace, stream, W0, d_y0, &W1, d_y1, &W2, d_y2)) return;
     // Fast fused single-quantize + single-kernel path when all 3 are Q6_K of same K (e.g. QSA q + k + v!)
     if (W0.dtype == TensorDType::Q6_K && W1.dtype == TensorDType::Q6_K && W2.dtype == TensorDType::Q6_K &&
         W0.cols == W1.cols && W0.cols == W2.cols && workspace != nullptr) {
@@ -2403,9 +2446,9 @@ void launch_linear_triple(const LinearWeight& W0, float* d_y0,
         return;
     }
 
-    launch_linear(W0, d_x, d_y0, M, cache, workspace, stream);
-    launch_linear(W1, d_x, d_y1, M, cache, workspace, stream);
-    launch_linear(W2, d_x, d_y2, M, cache, workspace, stream);
+    launch_linear(W0, d_x, d_y0, M, cache, workspace, stream, use_int8);
+    launch_linear(W1, d_x, d_y1, M, cache, workspace, stream, use_int8);
+    launch_linear(W2, d_x, d_y2, M, cache, workspace, stream, use_int8);
 }
 
 } // namespace sf::kernels

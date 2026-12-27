@@ -693,7 +693,7 @@ void check_claude_betas(int port) {
             {"role":"user","content":"first question"},
             {"role":"assistant","content":[{"type":"redacted_thinking","data":"unused"},
                 {"type":"text","text":"first answer"}]},
-            {"role":"system","content":[{"type":"text","text":"# Environment\nWorking dir: /tmp"}]},
+            {"role":"system","content":[{"type":"text","text":"# Environment\nWorking dir: ."}]},
             {"role":"developer","content":{"type":"input_text","text":"new instructions"}},
             {"role":"user","content":{"type":"text","text":"second question"}}],
         "tools":[{"type":"web_search_20250305","name":"web_search"},

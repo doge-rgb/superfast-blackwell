@@ -8,6 +8,7 @@
 
 #include "sf_pdl.cuh"
 #include "sf_gemm_common.cuh"
+#include <cstdlib>
 
 namespace sf::kernels {
 
@@ -147,6 +148,113 @@ void bf16_router_kernel(const uint16_t* __restrict__ w,
                 const int idx = m * kNumExperts + row + tid / 4;
                 y[idx] = acc[t];
                 y[idx + 8] = acc[t + 2];
+            }
+        }
+    }
+}
+
+// Wide 256-way router. Share each rounded activation and its residual
+// across all expert rows in the CTA, with one packed vector per K=4.
+// The K order and low-then-high products match bf16_mma_hilo_kernel.
+__global__ __launch_bounds__(128)
+void bf16_wide_router_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x,
+                              float* __restrict__ y, int M) {
+    // Each of four warps computes 32 experts for 16 tokens.
+    constexpr int Threads = 128, NT = 64, MT = 32, K = 32;
+    constexpr int A = 2, B = 2, V = 2;
+    static_assert(kNumExperts % NT == 0 && kHiddenSize % K == 0);
+    __shared__ __align__(128) uint4 weights[2][NT * K / 8];
+    __shared__ __align__(128) uint4 activations[2][MT * K / 4];
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int e0 = (tid / 32 % 2) * 32;
+    const int m0 = (tid / 64) * 16;
+    const int g = lane / 4, c = lane % 4;
+    const int row0 = blockIdx.x * NT;
+    const int tok0 = blockIdx.y * MT;
+
+    // Load the next weight tile asynchronously. Prefetch FP32 inputs
+    // into registers, then pack them after consuming the current stage.
+    float4 raw[V];
+    auto stage = [&](int s, int k) {
+        #pragma unroll
+        for (int i = tid; i < NT * K / 8; i += Threads) {
+            const int row = i / 4;
+            const int col = i & 3;
+            cp_async16_cg(weights[s] + (i ^ ((row >> 1) & 3)),
+                          w + (row0 + row) * kHiddenSize + k + 8 * col);
+        }
+        cp_async_commit();
+        #pragma unroll
+        for (int j = 0; j < V; ++j) {
+            const int i = tid + j * Threads;
+            const int tok = min(tok0 + i / 8, M - 1);
+            raw[j] = *reinterpret_cast<const float4*>(x + tok * kHiddenSize + k + 4 * (i % 8));
+        }
+    };
+    auto convert = [&](int s) {
+        #pragma unroll
+        for (int j = 0; j < V; ++j) {
+            const int i = tid + j * Threads;
+            const float4 v = raw[j];
+            const auto h0 = __floats2bfloat162_rn(v.x, v.y);
+            const auto h1 = __floats2bfloat162_rn(v.z, v.w);
+            const float2 x0 = __bfloat1622float2(h0);
+            const float2 x1 = __bfloat1622float2(h1);
+            const auto l0 = __floats2bfloat162_rn(v.x - x0.x, v.y - x0.y);
+            const auto l1 = __floats2bfloat162_rn(v.z - x1.x, v.w - x1.y);
+            activations[s][i ^ (((i >> 3) & 1) << 2)] =
+                make_uint4(*reinterpret_cast<const uint32_t*>(&l0),
+                           *reinterpret_cast<const uint32_t*>(&l1),
+                           *reinterpret_cast<const uint32_t*>(&h0),
+                           *reinterpret_cast<const uint32_t*>(&h1));
+        }
+    };
+
+    float acc[A][B][4] = {};
+    stage(0, 0);
+    convert(0);
+    #pragma unroll 1
+    for (int k = 0; k < kHiddenSize; k += K) {
+        const int s = (k / K) & 1;
+        cp_async_wait<0>();
+        __syncthreads();
+        if (k + K < kHiddenSize) stage(1 - s, k + K);
+        #pragma unroll
+        for (int j = 0; j < K / 16; ++j) {
+            uint4 act[B];
+            #pragma unroll
+            for (int i = 0; i < B; ++i) {
+                const int t = m0 + i * 8 + g;
+                act[i] = activations[s][8 * t + ((4 * j + c) ^ ((t & 1) << 2))];
+            }
+            #pragma unroll
+            for (int r = 0; r < A; ++r) {
+                const int row = e0 + 16 * r + g;
+                const int slot = 4 * row + ((2 * j + c / 2) ^ ((row >> 1) & 3));
+                const uint2 a0 = reinterpret_cast<const uint2*>(weights[s] + slot)[c & 1];
+                const uint2 a1 = reinterpret_cast<const uint2*>(weights[s] + slot + 32)[c & 1];
+                #pragma unroll
+                for (int i = 0; i < B; ++i) {
+                    const auto b = act[i];
+                    mma_bf16_m16n8k16(acc[r][i], a0.x, a1.x, a0.y, a1.y, b.x, b.y);
+                    mma_bf16_m16n8k16(acc[r][i], a0.x, a1.x, a0.y, a1.y, b.z, b.w);
+                }
+            }
+        }
+        if (k + K < kHiddenSize) convert(1 - s);
+    }
+    #pragma unroll
+    for (int i = 0; i < B; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int tok = tok0 + m0 + i * 8 + c * 2 + j;
+            if (tok < M) {
+                #pragma unroll
+                for (int r = 0; r < A; ++r) {
+                    const int idx = tok * kNumExperts + row0 + e0 + 16 * r + g;
+                    y[idx] = acc[r][i][j];
+                    y[idx + 8] = acc[r][i][j + 2];
+                }
             }
         }
     }
@@ -1098,7 +1206,9 @@ void moe_fp4_stream_kernel(const uint8_t* __restrict__ experts_base,
 }
 
 // Wide prefill. Four warps use BK=128 to retain two CTAs per SM.
-template <bool IsGateUp>
+// Optional BF16 storage halves the traffic between down and combine.
+// Both GEMMs and the weighted sum still accumulate in FP32.
+template <bool IsGateUp, bool Bf16Down = false>
 __global__ __launch_bounds__(128)
 void moe_fp4_grouped_mxf4_kernel(const uint8_t* __restrict__ experts_base,
                                  uint64_t expert_stride,
@@ -1302,11 +1412,17 @@ void moe_fp4_grouped_mxf4_kernel(const uint8_t* __restrict__ experts_base,
                 // Scatter Down output to pair_idx = sorted_pairs[brow0 + t]
                 const int pair_idx = sorted_pairs[brow0 + t];
                 const float sd = g * tail.z;
-                float* out = out_dst + static_cast<size_t>(pair_idx) * kHiddenSize + rb * kRowsBlock + warp_n * 32 + 2 * tig;
+                const int offset = pair_idx * kHiddenSize + rb * kRowsBlock + warp_n * 32 + 2 * tig;
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    *reinterpret_cast<float2*>(out + 8 * r) =
-                        make_float2(acc[mt][r][2 * h] * sd, acc[mt][r][2 * h + 1] * sd);
+                    const float x = acc[mt][r][2 * h] * sd;
+                    const float y = acc[mt][r][2 * h + 1] * sd;
+                    if constexpr (Bf16Down) {
+                        reinterpret_cast<__nv_bfloat162*>(out_dst)[offset / 2 + 4 * r] =
+                            __floats2bfloat162_rn(x, y);
+                    } else {
+                        *reinterpret_cast<float2*>(out_dst + offset + 8 * r) = make_float2(x, y);
+                    }
                 }
             }
         }
@@ -1317,6 +1433,7 @@ void moe_fp4_grouped_mxf4_kernel(const uint8_t* __restrict__ experts_base,
 // ===========================================================================
 // 6. Deterministic k=0..7 Weighted Routed-Expert Sum + Gated Shared Expert
 // ===========================================================================
+template<bool Bf16Down>
 __global__ __launch_bounds__(256)
 void moe_deterministic_combine_kernel(const float* __restrict__ routed_down,
                                       const float* __restrict__ topk_w,
@@ -1342,8 +1459,16 @@ void moe_deterministic_combine_kernel(const float* __restrict__ routed_down,
     #pragma unroll
     for (int k = 0; k < kNumExpertsUsed; ++k) {
         const float w = topk_w[m * kNumExpertsUsed + k];
-        const float4 rv = *reinterpret_cast<const float4*>(
-            routed_down + static_cast<size_t>(m * kNumExpertsUsed + k) * kHiddenSize + d4);
+        const int offset = (m * kNumExpertsUsed + k) * kHiddenSize + d4;
+        float4 rv;
+        if constexpr (Bf16Down) {
+            const auto raw = reinterpret_cast<const uint2*>(routed_down)[offset / 4];
+            const auto lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+            const auto hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+            rv = make_float4(lo.x, lo.y, hi.x, hi.y);
+        } else {
+            rv = *reinterpret_cast<const float4*>(routed_down + offset);
+        }
         acc.x += w * rv.x;
         acc.y += w * rv.y;
         acc.z += w * rv.z;
@@ -1373,7 +1498,7 @@ cudaError_t capture_tail(cudaStream_t stream, cudaGraphNode_t& tail) {
 // ===========================================================================
 cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const float* d_mixed, float* d_block_out,
                              int M, const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
-                             const uint8_t* active_rows, bool scalar_order, bool capture) {
+                             const uint8_t* active_rows, bool scalar_order, bool capture, int reference_rows) {
     using namespace gemm_internal;
     (void)layer_idx;
     if (M <= 0 || !d_mixed || !d_block_out || !workspace) return cudaSuccess;
@@ -1389,9 +1514,9 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
         // Scalar order fixes the BF16 reduction to the single-row GEMV
         // while still processing all rows in one grid.
         const auto* gate_w = static_cast<const uint16_t*>(moe.shexp_gate_inp.data);
-        const bool narrow_router = !scalar_order && (active || cur_m >= 5) && cur_m <= 64 &&
-            moe.router.dtype == TensorDType::BF16 && moe.router.rows == kNumExperts &&
-            moe.router.cols == kHiddenSize && moe.router.data;
+        const bool bf16_router = !scalar_order && moe.router.dtype == TensorDType::BF16 &&
+            moe.router.rows == kNumExperts && moe.router.cols == kHiddenSize && moe.router.data;
+        const bool narrow_router = bf16_router && (active || cur_m >= 5) && cur_m <= 64;
 
         // Both branches read mixed. The BF16 router writes logits, picks and
         // the gate scale. The Q6_K expert writes q8_act, shexp_gu and out_chunk.
@@ -1419,7 +1544,11 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
                 ws.moe_logits, gate_w, x_chunk, ws.moe_topk_ids,
                 ws.moe_topk_w, ws.moe_shexp_scale, cur_m);
         } else {
-            if (scalar_order && moe.router.dtype == TensorDType::BF16 && moe.router.data) {
+            if (bf16_router && cur_m > 64) {
+                const dim3 grid(kNumExperts / 64, (cur_m + 31) / 32);
+                bf16_wide_router_kernel<<<grid, 128, 0, stream>>>(
+                    static_cast<const uint16_t*>(moe.router.data), x_chunk, ws.moe_logits, cur_m);
+            } else if (scalar_order && moe.router.dtype == TensorDType::BF16 && moe.router.data) {
                 launch_bf16_linear(moe.router, x_chunk, ws.moe_logits, cur_m, stream, 1);
             } else {
                 launch_linear(moe.router, x_chunk, ws.moe_logits, cur_m, cache, workspace, stream);
@@ -1523,7 +1652,7 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
                 d_xf16, ws.f16_row_scale, ws.moe_routed_down);
 
             const int total_vec4 = cur_m * (kHiddenSize >> 2);
-            launch_pdl((total_vec4 + 255) / 256, 256, stream, moe_deterministic_combine_kernel,
+            launch_pdl((total_vec4 + 255) / 256, 256, stream, moe_deterministic_combine_kernel<false>,
                 ws.moe_routed_down, ws.moe_topk_w, ws.moe_shexp_scale, out_chunk, cur_m, active);
             if (pdl.status() != cudaSuccess) return pdl.status();
         } else {
@@ -1563,6 +1692,10 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
             uint8_t* a4_codes_dn  = reinterpret_cast<uint8_t*>(ws.f16_act);
             uint8_t* a4_scales_dn = a4_codes_dn + static_cast<size_t>(n_pairs) * kExpertFfSize;
 
+            // A 4096-token chunk produces 256 MiB of routed FP32 outputs
+            // per layer. Only round this scratch buffer on long prefill.
+            const bool bf16_down = !active && cur_m >= 512 && (!reference_rows || reference_rows >= 512) &&
+                                   cache && cache->bf16_moe_scratch;
             dim3 dn_grid(kHiddenSize / rows_block, max_blks);
             if (tile_m == 16) {
                 moe_fp4_quantize_2term_kernel<1, kExpertFfSize, true><<<(n_pairs + 3) / 4, 128, 0, stream>>>(
@@ -1574,14 +1707,18 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
             } else {
                 moe_fp4_quantize_2term_kernel<1, kExpertFfSize><<<(n_pairs + 3) / 4, 128, 0, stream>>>(
                     ws.moe_routed_interm, a4_codes_dn, a4_scales_dn, ws.f16_row_scale, n_pairs);
-                moe_fp4_grouped_mxf4_kernel<false><<<dn_grid, 128, 0, stream>>>(
+                auto down = bf16_down ? moe_fp4_grouped_mxf4_kernel<false, true>
+                                      : moe_fp4_grouped_mxf4_kernel<false, false>;
+                down<<<dn_grid, 128, 0, stream>>>(
                     moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
                     ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
                     a4_codes_dn, a4_scales_dn, ws.f16_row_scale, ws.moe_routed_down);
             }
 
             const int total_vec4 = cur_m * (kHiddenSize >> 2);
-            moe_deterministic_combine_kernel<<<(total_vec4 + 255) / 256, 256, 0, stream>>>(
+            auto combine = bf16_down ? moe_deterministic_combine_kernel<true>
+                                     : moe_deterministic_combine_kernel<false>;
+            combine<<<(total_vec4 + 255) / 256, 256, 0, stream>>>(
                 ws.moe_routed_down, ws.moe_topk_w, ws.moe_shexp_scale, out_chunk, cur_m, active);
         }
     }

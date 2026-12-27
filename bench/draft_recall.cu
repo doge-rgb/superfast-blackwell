@@ -51,7 +51,7 @@ void measure_draft_recall(const LinearWeight& head, const float* x,
     std::vector<int32_t> full_ids(M * K), screen_ids(M * K);
     std::vector<float> full_lp(M * K), screen_lp(M * K);
     std::vector<float> logits(M * head.rows);
-    propose(&exact);
+    launch_lm_head_topk_logprobs(head, x, ids, lp, M, K, &exact, workspace, stream, false);
     download(full_ids, ids, stream);
     download(full_lp, lp, stream);
     // The full head materializes logits in this scratch buffer before Top-K.
