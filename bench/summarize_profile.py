@@ -95,17 +95,18 @@ def stages(label, launches):
         elif name.startswith("embedding_"):
             yield "embedding"
         elif label.startswith("draft_"):
-            if name.startswith(("draft_", "cert_head_", "quantize_draft_", "quantize_q8_", "swizzled_q8_")):
-                yield "draft_head"
-            elif name.startswith(("df_window_", "df_qk_")):
+            if name.startswith(("df_window_", "df_qk_")):
                 yield "draft_attention"
             elif name.startswith("df_candidate_") or following.startswith("df_candidate_"):
                 yield "draft_selector"
-            elif name.startswith(("planes_", "nvfp4_planes_", "bf16_")):
+            elif name.startswith(("planes_", "nvfp4_planes_", "bf16_", "draft_planes_", "draft_bf16_")):
                 yield "draft_projections"
+            elif name.startswith(("draft_", "cert_head_", "quantize_draft_", "quantize_q8_", "swizzled_q8_")):
+                yield "draft_head"
             else:
                 yield "draft_norm_conv_activation"
-        elif name.startswith(("planes_", "nvfp4_planes_", "df_kv_commit", "quantize_row_scaled_", "rms_norm_kernel")):
+        elif name.startswith(("planes_", "nvfp4_planes_", "draft_planes_", "df_kv_commit",
+                              "quantize_row_scaled_", "rms_norm_kernel")):
             yield "tap_commit"
         elif name.startswith(("hc", "gather_hc_")):
             yield "hc"

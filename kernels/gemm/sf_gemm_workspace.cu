@@ -208,6 +208,114 @@ __global__ void repack_q6_k_swizzled_kernel(const uint8_t* __restrict__ raw_byte
     }
 }
 
+// Reorder four groups into one aligned MMA-ready vector per lane. Keep
+// the original FP4 nibbles, with UE4M3 sign and 0x7f normalization applied once.
+__global__ void repack_draft_planes_kernel(const uint8_t* __restrict__ w, uint4* __restrict__ q,
+                                           uint2* __restrict__ scales, int rows, int cols) {
+    const int lane = threadIdx.x;
+    const int r0 = blockIdx.y * 16 + (lane >> 2);
+    const int r1 = r0 + 8;
+    const int kb = blockIdx.x;
+    const int rt = blockIdx.y;
+    const int tile = rt * (cols >> 6) + kb;
+    const int stride = cols >> 1;
+    uint32_t qq[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int p = kb * 32 + i * 8 + 2 * (lane & 3);
+        qq[i] = *reinterpret_cast<const uint16_t*>(w + r0 * stride + p) |
+                (uint32_t(*reinterpret_cast<const uint16_t*>(w + r1 * stride + p)) << 16);
+    }
+    q[tile * 32 + lane] = make_uint4(qq[0], qq[1], qq[2], qq[3]);
+    if ((lane & 3) == 0) {
+        const uint8_t* src = w + rows * stride;
+        auto read = [&](int r) {
+            uint32_t z = 0u;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t s = src[nvfp4_planes_scale_index(r, 4 * kb + j, cols)] & 127u;
+                z |= (s == 127u ? 0u : s) << (j * 8);
+            }
+            return z;
+        };
+        scales[tile * 8 + lane / 4] = make_uint2(read(r0), read(r1));
+    }
+}
+
+// BF16 W cache follows exactly the MMA register order.
+__global__ void repack_draft_bf16_kernel(const uint16_t* __restrict__ w, uint4* __restrict__ dst, int cols) {
+    const int lane = threadIdx.x;
+    const int r = 16 * blockIdx.y + lane / 4;
+    const int off = r * cols + blockIdx.x * 16 + 4 * (lane & 3);
+    const uint2 a = *reinterpret_cast<const uint2*>(w + off);
+    const uint2 b = *reinterpret_cast<const uint2*>(w + off + 8 * cols);
+    dst[(blockIdx.y * (cols / 16) + blockIdx.x) * 32 + lane] = make_uint4(a.x, b.x, a.y, b.y);
+}
+
+// Keep an independent optional allocation. An unavailable draft cache
+// must leave the target's Q6_K and Q8_0 cache intact.
+bool cache_draft_projections(const DFlash2Weights& df, GemmWeightCache& cache, cudaStream_t stream) {
+    if (!df.loaded) return true;
+    std::unordered_set<const void*> seen;
+    std::vector<const LinearWeight*> weights;
+    size_t bytes = 0;
+    auto packed_bytes = [](const LinearWeight& w) {
+        const size_t n = static_cast<size_t>(w.rows) * w.cols;
+        return align256(w.dtype == TensorDType::BF16 ? n * sizeof(uint16_t) : n * 9 / 16);
+    };
+    auto add = [&](const LinearWeight& w) {
+        if (!w.data || w.rows < 64 || w.rows > kDfFfSize || w.cols <= 0 || w.cols > kMaxQ8Cols) return;
+        if (w.dtype == TensorDType::BF16) {
+            if (w.rows % 16 || w.cols != kHiddenSize) return;
+        } else if (w.dtype == TensorDType::NVFP4_PLANES) {
+            if (w.rows % 128 || w.cols % 64) return;
+        } else {
+            return;
+        }
+        if (seen.insert(w.data).second) {
+            weights.push_back(&w);
+            bytes += packed_bytes(w);
+        }
+    };
+    add(df.fc);
+    add(df.sel_hidden_proj);
+    for (const auto& l : df.layers) {
+        add(l.attn_conv_proj);
+        add(l.q_proj);
+        add(l.k_proj);
+        add(l.v_proj);
+        add(l.o_proj);
+        add(l.mlp_conv_proj);
+        add(l.gate_proj);
+        add(l.up_proj);
+        add(l.down_proj);
+    }
+    if (!bytes) return true;
+
+    uint8_t* dst = nullptr;
+    const cudaError_t status = cudaMalloc(&dst, bytes);
+    if (status == cudaErrorMemoryAllocation) {
+        cudaGetLastError();
+        return true;
+    }
+    if (status != cudaSuccess) return false;
+    cache.device_allocs.push_back(dst);
+    for (const LinearWeight* w : weights) {
+        auto* q = reinterpret_cast<uint4*>(dst);
+        if (w->dtype == TensorDType::BF16) {
+            repack_draft_bf16_kernel<<<dim3(w->cols / 16, w->rows / 16), 32, 0, stream>>>(
+                static_cast<const uint16_t*>(w->data), q, w->cols);
+        } else {
+            auto* scales = reinterpret_cast<uint2*>(dst + w->rows * (w->cols / 2));
+            repack_draft_planes_kernel<<<dim3(w->cols / 64, w->rows / 16), 32, 0, stream>>>(
+                static_cast<const uint8_t*>(w->data), q, scales, w->rows, w->cols);
+        }
+        cache.draft_projections.emplace(w->data, GemmWeightCache::DraftProjection{dst, w->dtype, w->rows, w->cols});
+        dst += packed_bytes(*w);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 struct PendingLinear {
     const LinearWeight* w;
 };
@@ -370,6 +478,11 @@ bool gemm_init_workspace(const ModelWeights& weights, int max_tokens, GemmWeight
             // Clear sticky error if optional cache slab couldn't fit; direct zero-copy path still works 100%!
             cudaGetLastError();
         }
+    }
+
+    if (out_cache && !cache_draft_projections(weights.dflash2, *cache, stream)) {
+        gemm_free_workspace(cache, d_ws);
+        return false;
     }
 
     cudaError_t sync_err = cudaStreamSynchronize(stream);

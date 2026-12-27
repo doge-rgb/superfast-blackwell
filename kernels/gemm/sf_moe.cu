@@ -523,7 +523,7 @@ __device__ __forceinline__ void mb_expect_tx(uint64_t* bar, uint32_t bytes) {
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                  :: "r"(smem_u32_addr(bar)), "r"(bytes) : "memory");
 }
-// Decode streams complete rows once. Give the weight transfer a lower
+// Streaming kernels load whole rows. Give the weight transfer a lower
 // L2 retention priority so activations remain available to other blocks.
 template<bool Stream = false>
 __device__ __forceinline__ void bulk_load_smem(void* dst, const void* src, uint32_t bytes, uint64_t* bar) {
@@ -867,7 +867,7 @@ __device__ __forceinline__ float residual_nvfp4(float (&x)[16], const uint32_t (
 
 // Two-Term Residual NVFP4 Token Quantizer (1 warp = 32 lanes per row; NBL=4 for K=2048, NBL=1 for K=512)
 // Achieves ~8-bit effective activation fidelity on 452 TFLOPS mxf4nvf4 Tensor Cores while reading weights ONCE!
-template <int NBL, int Cols>
+template <int NBL, int Cols, bool LaneOrder = false>
 __global__ __launch_bounds__(128)
 void moe_fp4_quantize_2term_kernel(const float* __restrict__ x,
                                    uint8_t* __restrict__ out_a4_codes,
@@ -935,18 +935,32 @@ void moe_fp4_quantize_2term_kernel(const float* __restrict__ x,
         uint32_t w2[2];
         pack_e2m1_sub16(xv, inv2, w2);
 
-        const int b1 = (b >> 3) * 16 + (b & 7);
-        const int b2 = b1 + 8;
-        *reinterpret_cast<uint2*>(row_codes + 8 * b1) = make_uint2(w1[0], w1[1]);
-        *reinterpret_cast<uint2*>(row_codes + 8 * b2) = make_uint2(w2[0], w2[1]);
-        row_scales[b1] = static_cast<uint8_t>(sb1);
-        row_scales[b2] = static_cast<uint8_t>(sb2);
+        if constexpr (LaneOrder) {
+            // Pack both terms for a single MMA lane into one aligned vector.
+            // A pair of lanes owns the two halves of each K=64 fragment.
+            const bool high = (b & 2) != 0;
+            const uint32_t p = __shfl_xor_sync(0xffffffffu, high ? w1[0] : w1[1], 2);
+            const uint32_t q = __shfl_xor_sync(0xffffffffu, high ? w2[0] : w2[1], 2);
+            const int slot = (b & ~3) + 2 * (b & 1) + high;
+            reinterpret_cast<uint4*>(row_codes)[slot] =
+                high ? make_uint4(p, w1[1], q, w2[1]) : make_uint4(w1[0], p, w2[0], q);
+            const int sc = (b >> 2) * 8 + (b & 3);
+            row_scales[sc]     = static_cast<uint8_t>(sb1);
+            row_scales[sc + 4] = static_cast<uint8_t>(sb2);
+        } else {
+            const int b1 = (b >> 3) * 16 + (b & 7);
+            const int b2 = b1 + 8;
+            *reinterpret_cast<uint2*>(row_codes + 8 * b1) = make_uint2(w1[0], w1[1]);
+            *reinterpret_cast<uint2*>(row_codes + 8 * b2) = make_uint2(w2[0], w2[1]);
+            row_scales[b1] = static_cast<uint8_t>(sb1);
+            row_scales[b2] = static_cast<uint8_t>(sb2);
+        }
     }
 }
 
 // Short prefill. Each warp streams 8 gate + 8 up or 16 down rows,
-// skewing every pair of rows in shared memory. Sparse expert groups
-// gather activations directly from the two-term residual layout.
+// skewing every pair of rows in shared memory. Both terms for each
+// K=64 activation fragment arrive in one 16-byte load per lane.
 template<bool GateUp>
 __global__ __launch_bounds__(64)
 void moe_fp4_stream_kernel(const uint8_t* __restrict__ experts_base,
@@ -989,7 +1003,7 @@ void moe_fp4_stream_kernel(const uint8_t* __restrict__ experts_base,
     if (lane < 8) {
         const int n = lane & 3;
         const uint8_t* p = lane < 4 ? src : src + (GateUp ? kExpertMatrixBytes : kStripeBytes);
-        bulk_load_smem(stage[warp] + lane * (kChunk + 16), p + n * kChunk, kChunk, bar);
+        bulk_load_smem<true>(stage[warp] + lane * (kChunk + 16), p + n * kChunk, kChunk, bar);
     }
     const float4 tail = *reinterpret_cast<const float4*>(base + 3 * kExpertMatrixBytes);
     int tok[2];
@@ -1000,15 +1014,17 @@ void moe_fp4_stream_kernel(const uint8_t* __restrict__ experts_base,
         const int pos = start + (t < count ? t : 0);
         tok[h] = GateUp ? sorted_pairs[pos] >> 3 : pos;
     }
-    const uint32_t* a0 = reinterpret_cast<const uint32_t*>(codes + tok[0] * K) + c;
-    const uint32_t* a1 = reinterpret_cast<const uint32_t*>(codes + tok[1] * K) + c;
-    const uint32_t* asc = reinterpret_cast<const uint32_t*>(scales + ((lane & 1) ? tok[1] : tok[0]) * (K / 8));
+    const uint4* a0 = reinterpret_cast<const uint4*>(codes + tok[0] * K) + c;
+    const uint4* a1 = reinterpret_cast<const uint4*>(codes + tok[1] * K) + c;
+    const uint2* asc = reinterpret_cast<const uint2*>(scales + ((lane & 1) ? tok[1] : tok[0]) * (K / 8));
     const uint8_t* b = stage[warp] + group * kRowBytes + 16 * (group >> 1);
     float acc[2][4] = {};
     __syncwarp();
     mb_wait_parity(bar, 0);
-    #pragma unroll 8
+    #pragma unroll 16
     for (int k = 0; k < K / 64; ++k) {
+        const uint4 lo = a0[4 * k], hi = a1[4 * k];
+        const uint2 as = asc[k];
         uint32_t b0[2], b1[2], sb[2];
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -1017,19 +1033,14 @@ void moe_fp4_stream_kernel(const uint8_t* __restrict__ experts_base,
             b1[r] = *reinterpret_cast<const uint32_t*>(bp + 20 + c * 4);
             sb[r] = sanitize_ue4m3_x4(*reinterpret_cast<const uint32_t*>(bp));
         }
+        uint32_t a[4] = {lo.x, hi.x, lo.y, hi.y};
+        uint32_t res[4] = {lo.z, hi.z, lo.w, hi.w};
         #pragma unroll
-        for (int u = 0; u < 2; ++u) {
-            // Within a 128-column pair the layout is term 0 (both
-            // K=64 blocks), then term 1. Consume both terms for each
-            // block before advancing K, as in the wide kernel below.
-            const int off = 2 * (k & ~1) + (k & 1) + 2 * u;
-            const int j = off * 8;
-            uint32_t a[4] = {a0[j], a1[j], a0[j + 4], a1[j + 4]};
-            const uint32_t sa = asc[off];
-            #pragma unroll
-            for (int r = 0; r < 2; ++r)
-                mma_nvfp4_m16n8k64_ue4m3(acc[r], a, b0[r], b1[r], sa, sb[r]);
-        }
+        for (int r = 0; r < 2; ++r)
+            mma_nvfp4_m16n8k64_ue4m3(acc[r], a, b0[r], b1[r], as.x, sb[r]);
+        #pragma unroll
+        for (int r = 0; r < 2; ++r)
+            mma_nvfp4_m16n8k64_ue4m3(acc[r], res, b0[r], b1[r], as.y, sb[r]);
     }
 
     #pragma unroll
@@ -1434,17 +1445,18 @@ void launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const float* d_
             uint8_t* a4_codes_gu  = reinterpret_cast<uint8_t*>(ws.f16_act);
             uint8_t* a4_scales_gu = a4_codes_gu + static_cast<size_t>(cur_m) * kHiddenSize;
 
-            moe_fp4_quantize_2term_kernel<4, kHiddenSize><<<(cur_m + 3) / 4, 128, 0, stream>>>(
-                x_chunk, a4_codes_gu, a4_scales_gu, ws.f16_row_scale, cur_m);
-
             const int rows_block = tile_m == 16 ? 32 : 128;
             dim3 gu_grid(kExpertFfSize / (rows_block / 2), max_blks);
             if (tile_m == 16) {
+                moe_fp4_quantize_2term_kernel<4, kHiddenSize, true><<<(cur_m + 3) / 4, 128, 0, stream>>>(
+                    x_chunk, a4_codes_gu, a4_scales_gu, ws.f16_row_scale, cur_m);
                 moe_fp4_stream_kernel<true><<<gu_grid, 64, 0, stream>>>(
                     moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
                     ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
                     a4_codes_gu, a4_scales_gu, ws.f16_row_scale, ws.moe_routed_interm);
             } else {
+                moe_fp4_quantize_2term_kernel<4, kHiddenSize><<<(cur_m + 3) / 4, 128, 0, stream>>>(
+                    x_chunk, a4_codes_gu, a4_scales_gu, ws.f16_row_scale, cur_m);
                 moe_fp4_grouped_mxf4_kernel<true><<<gu_grid, 128, 0, stream>>>(
                     moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
                     ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
@@ -1454,16 +1466,17 @@ void launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const float* d_
             uint8_t* a4_codes_dn  = reinterpret_cast<uint8_t*>(ws.f16_act);
             uint8_t* a4_scales_dn = a4_codes_dn + static_cast<size_t>(n_pairs) * kExpertFfSize;
 
-            moe_fp4_quantize_2term_kernel<1, kExpertFfSize><<<(n_pairs + 3) / 4, 128, 0, stream>>>(
-                ws.moe_routed_interm, a4_codes_dn, a4_scales_dn, ws.f16_row_scale, n_pairs);
-
             dim3 dn_grid(kHiddenSize / rows_block, max_blks);
             if (tile_m == 16) {
+                moe_fp4_quantize_2term_kernel<1, kExpertFfSize, true><<<(n_pairs + 3) / 4, 128, 0, stream>>>(
+                    ws.moe_routed_interm, a4_codes_dn, a4_scales_dn, ws.f16_row_scale, n_pairs);
                 moe_fp4_stream_kernel<false><<<dn_grid, 64, 0, stream>>>(
                     moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
                     ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
                     a4_codes_dn, a4_scales_dn, ws.f16_row_scale, ws.moe_routed_down);
             } else {
+                moe_fp4_quantize_2term_kernel<1, kExpertFfSize><<<(n_pairs + 3) / 4, 128, 0, stream>>>(
+                    ws.moe_routed_interm, a4_codes_dn, a4_scales_dn, ws.f16_row_scale, n_pairs);
                 moe_fp4_grouped_mxf4_kernel<false><<<dn_grid, 128, 0, stream>>>(
                     moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
                     ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,

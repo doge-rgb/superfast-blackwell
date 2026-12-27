@@ -1,7 +1,7 @@
 {
   "tests": {
     "pack": "pass",
-    "gemm": 73,
+    "gemm": 81,
     "attention": "pass",
     "spec_unit": "pass",
     "wide_batch_engine": 211,
@@ -39,12 +39,12 @@
         },
         "in_process_steps": {
           "short_chat": 93,
-          "long_code": 216,
-          "structured_json_sql": 164,
-          "reasoning": 113,
+          "long_code": 217,
+          "structured_json_sql": 163,
+          "reasoning": 114,
           "long_ctx_12k_decode": 214
         },
-        "in_process_aggregate_tok_s_including_ttft": 88.38
+        "in_process_aggregate_tok_s_including_ttft": 93.69
       },
       "scalar": {
         "scalar_order": true,
@@ -59,13 +59,13 @@
           "long_ctx_12k_decode": 512
         },
         "in_process_steps": {
-          "short_chat": 105,
+          "short_chat": 104,
           "long_code": 245,
-          "structured_json_sql": 175,
+          "structured_json_sql": 176,
           "reasoning": 123,
-          "long_ctx_12k_decode": 214
+          "long_ctx_12k_decode": 215
         },
-        "in_process_aggregate_tok_s_including_ttft": 77.56
+        "in_process_aggregate_tok_s_including_ttft": 79.28
       },
       "previous_revision": {
         "commit": "7d13a91180e9dee9cb5b6dc8e485e9e3bb41f164",
@@ -103,13 +103,13 @@
   },
   "static_audit": {
     "superfast": {
-      "functions": 154,
+      "functions": 169,
       "arch": "sm_121a",
       "mma_instructions": {
-        "OMMA.SF.16864": 200,
+        "OMMA.SF.16864": 232,
         "IMMA.16832": 101,
-        "IMMA.16816": 160,
-        "HMMA.16816": 1548
+        "IMMA.16816": 352,
+        "HMMA.16816": 1608
       },
       "local_loads": 0,
       "local_stores": 0,
@@ -128,13 +128,13 @@
       ]
     },
     "superfast-bench": {
-      "functions": 154,
+      "functions": 169,
       "arch": "sm_121a",
       "mma_instructions": {
-        "OMMA.SF.16864": 200,
+        "OMMA.SF.16864": 232,
         "IMMA.16832": 101,
-        "IMMA.16816": 160,
-        "HMMA.16816": 1548
+        "IMMA.16816": 352,
+        "HMMA.16816": 1608
       },
       "local_loads": 0,
       "local_stores": 0,

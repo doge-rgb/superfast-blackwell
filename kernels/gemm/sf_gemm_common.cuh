@@ -164,6 +164,20 @@ struct GemmWeightCache {
     std::unordered_map<const void*, gemm_internal::DraftNvfp4Head> draft_head_map;
     gemm_internal::GemmWorkspaceView ws_host{};
 
+    struct DraftProjection {
+        const uint8_t* packed;
+        TensorDType dtype;
+        int rows, cols;
+    };
+    std::unordered_map<const void*, DraftProjection> draft_projections;
+
+    const uint8_t* find_draft_projection(const LinearWeight& w) const noexcept {
+        const auto it = draft_projections.find(w.data);
+        if (it == draft_projections.end()) return nullptr;
+        const auto& p = it->second;
+        return p.dtype == w.dtype && p.rows == w.rows && p.cols == w.cols ? p.packed : nullptr;
+    }
+
     const gemm_internal::SwizzledQ6_K* find_q6k(const void* data) const noexcept {
         auto it = q6k_map.find(data);
         return (it != q6k_map.end()) ? &it->second : nullptr;

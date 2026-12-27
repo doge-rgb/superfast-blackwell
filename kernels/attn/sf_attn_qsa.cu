@@ -1987,7 +1987,9 @@ __global__ void __launch_bounds__(128, 3) qsa_prefill_flash_tc_kernel(
                 const int idx = __shfl_sync(0xffffffffu, step < 2 ? c0_31 : c32_63, (step & 1) * 16 + row);
                 const auto* src = kv + idx * (2 * kQsaHeadDim) + kQsaHeadDim + warp * 64 + (lane & 7) * 8;
                 const auto addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_pipe[warp][step % kStages][row][(lane & 7) * 8]));
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" : : "r"(addr), "l"(src) : "memory");
+                // Nearby sparse queries often select the same four-token
+                // blocks. Allow their V fragments to hit the SM's L1 too.
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" : : "r"(addr), "l"(src) : "memory");
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
         };

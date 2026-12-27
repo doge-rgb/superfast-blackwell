@@ -239,28 +239,37 @@ struct HcEight {
     }
 };
 
-template<int Tokens>
+template<int Tokens, int Rows = 1>
 __global__ void hc_down_f32_kernel(
         const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales, int srow,
         const float* __restrict__ xn, float* __restrict__ lo, int M) {
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int row = (blockIdx.x * 4 + (threadIdx.x >> 5)) * Rows;
     const int m0 = blockIdx.y * Tokens;
-    float sum[Tokens] = {};
-    #pragma unroll 4
+    float sum[Rows][Tokens] = {};
+    #pragma unroll (4 / Rows)
     for (int k = lane * 8; k < kHcDim; k += 256) {
-        const auto w = HcEight::codes(codes + row * kHcDim + k);
-        const float scale = fp16_bits_to_f32(scales[row * srow + k / 32]);
+        HcEight x[Tokens];
         #pragma unroll
         for (int i = 0; i < Tokens; ++i) {
             const int m = min(m0 + i, M - 1);
-            sum[i] += scale * w.dot(HcEight::values(xn + m * kHcDim + k));
+            x[i] = HcEight::values(xn + m * kHcDim + k);
+        }
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const auto w = HcEight::codes(codes + (row+r) * kHcDim + k);
+            const float scale = fp16_bits_to_f32(scales[(row+r) * srow + k / 32]);
+            #pragma unroll
+            for (int i = 0; i < Tokens; ++i) sum[r][i] += scale * w.dot(x[i]);
         }
     }
     #pragma unroll
-    for (int i = 0; i < Tokens; ++i) {
-        const float v = warp_reduce_sum(sum[i]);
-        if (lane == 0 && m0 + i < M) lo[(m0+i) * kHcLowRank + row] = fast_silu(v * 0.25f);
+    for (int r = 0; r < Rows; ++r) {
+        #pragma unroll
+        for (int i = 0; i < Tokens; ++i) {
+            const float v = warp_reduce_sum(sum[r][i]);
+            if (lane == 0 && m0 + i < M) lo[(m0+i) * kHcLowRank + row + r] = fast_silu(v * 0.25f);
+        }
     }
 }
 
@@ -664,7 +673,7 @@ void hc_narrow_write_norm_inject_kernel(
         const float* __restrict__ gates, const float* __restrict__ norm,
         float* __restrict__ xn, uint4* __restrict__ packed,
         float* __restrict__ scales, const uint16_t* __restrict__ inj,
-        float* __restrict__ out_inj) {
+        float* __restrict__ out_inj, const int8_t* __restrict__ down_codes) {
     __shared__ float4 tile[kHcDim/4];
     __shared__ float partial[4][8];
     __shared__ float inv_rms[4], inv;
@@ -685,6 +694,12 @@ void hc_narrow_write_norm_inject_kernel(
         a.x += s*p[0].x; a.y += s*p[0].y; a.z += s*p[0].z; a.w += s*p[0].w;
         b.x += s*p[1].x; b.y += s*p[1].y; b.z += s*p[1].z; b.w += s*p[1].w;
         hc_store8(residual + idx, a, b);
+    }
+    // Distribute one L2 hint per 128-byte line across the normalization
+    // blocks. This overlaps the next projection with RMS and injection.
+    if (gridDim.x <= 32) {
+        for (int i = m * 1024 + threadIdx.x; i < kHcLowRank * kHcDim / 128; i += gridDim.x * 1024)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(down_codes + i * 128));
     }
     auto sq = [](float4 x) {return x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;};
     const float sum = warp_reduce_sum(sq(a)+sq(b));
@@ -997,7 +1012,7 @@ void hc8_down_tc_splitk8_kernel(const int8_t* __restrict__ down_codes,
                                 const uint32_t* __restrict__ xn_f16x2,
                                 const float* __restrict__ xn_row_scale,
                                 float* __restrict__ out_lo_accum,
-                                int M) {
+                                int M, const int8_t* __restrict__ up_codes) {
     constexpr int kMCols     = 8 * MTile; // 8 (MTile=1) or 16 (MTile=2)
     constexpr int kKSlice    = 1024;      // 8192 / 8
     constexpr int kHalfSlice = 512;       // kKSlice / 2 f16x2 words
@@ -1085,6 +1100,12 @@ void hc8_down_tc_splitk8_kernel(const int8_t* __restrict__ down_codes,
                 mma_f16_m16n8k16(acc[mt], a0, a1, a2, a3, b0, b1);
             }
         }
+    }
+    // The first token tile covers all up weights once, even when two
+    // tiles share them. No additional global buffer is needed.
+    if (StageCodes && up_codes && blockIdx.y == 0) {
+        const int i = (blockIdx.z * 16 + blockIdx.x) * 128 + tid;
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(up_codes + i * 128));
     }
     __syncthreads();
 
@@ -1431,7 +1452,8 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
             hc_narrow_write_norm_inject_kernel<<<cur_m, 1024, 0, stream>>>(
                 r_chunk, bo_chk, inj_chk, hc.norm_f32, ws.hc_xn,
                 reinterpret_cast<uint4*>(d_xn_f16), ws.f16_row_scale,
-                static_cast<const uint16_t*>(hc.inj_bf16.data), out_inj_chk);
+                static_cast<const uint16_t*>(hc.inj_bf16.data), out_inj_chk,
+                static_cast<const int8_t*>(hc.down_hc8.data));
         } else if (shape >= 48) {
             const uint16_t* fused_inj_bf16 = (out_inj_chk && use_bf16_inj)
                 ? static_cast<const uint16_t*>(hc.inj_bf16.data) : nullptr;
@@ -1462,14 +1484,16 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
                 dim3 down_grid(kHcLowRank / 16, 1, 8); // 128 CTAs across 48 SMs!
                 hc8_down_tc_splitk8_kernel<1, true><<<down_grid, 128, 0, stream>>>(
                     static_cast<const int8_t*>(hc.down_hc8.data), hc.down_hc8.hc8_scale, hc.down_hc8.srow,
-                    d_xn_f16, ws.f16_row_scale, ws.hc_lo, cur_m);
+                    d_xn_f16, ws.f16_row_scale, ws.hc_lo, cur_m,
+                    static_cast<const int8_t*>(hc.up_hc8.data));
             } else {
                 dim3 down_grid(kHcLowRank / 16, (cur_m + 15) / 16, 8); // 128..1024 CTAs across 48 SMs!
                 const auto down = cur_m <= 32 ? hc8_down_tc_splitk8_kernel<2, true>
                                               : hc8_down_tc_splitk8_kernel<2, false>;
                 down<<<down_grid, 128, 0, stream>>>(
                     static_cast<const int8_t*>(hc.down_hc8.data), hc.down_hc8.hc8_scale, hc.down_hc8.srow,
-                    d_xn_f16, ws.f16_row_scale, ws.hc_lo, cur_m);
+                    d_xn_f16, ws.f16_row_scale, ws.hc_lo, cur_m,
+                    static_cast<const int8_t*>(hc.up_hc8.data));
             }
         } else if (use_tc_down) {
             dim3 down_grid(kHcLowRank / 64, (cur_m + 63) / 64);
@@ -1477,8 +1501,11 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
                 static_cast<const int8_t*>(hc.down_hc8.data), hc.down_hc8.hc8_scale, hc.down_hc8.srow,
                 d_xn_f16, ws.f16_row_scale, ws.hc_lo, cur_m);
         } else if (shape == 1 && use_hc8_down && use_hc8_up) {
-            dim3 down_grid(kHcLowRank / 4, (cur_m + 1) / 2);
-            hc_down_f32_kernel<2><<<down_grid, 128, 0, stream>>>(
+            const bool paired = cur_m >= 16 && cur_m <= 32;
+            dim3 down_grid(paired ? kHcLowRank / 8 : kHcLowRank / 4,
+                           paired ? (cur_m + 3) / 4 : (cur_m + 1) / 2);
+            const auto kernel = paired ? hc_down_f32_kernel<4, 2> : hc_down_f32_kernel<2>;
+            kernel<<<down_grid, 128, 0, stream>>>(
                 static_cast<const int8_t*>(hc.down_hc8.data), hc.down_hc8.hc8_scale, hc.down_hc8.srow,
                 ws.hc_xn, ws.hc_lo, cur_m);
         } else {
@@ -1525,8 +1552,10 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
                     save_rms_only ? r_chunk : nullptr, hc.norm_f32, mix_chunk, tap_chunk, eff_tap_stride, cur_m);
             }
         } else if (shape == 1 && use_hc8_down && use_hc8_up) {
-            dim3 up_grid(kHiddenSize / 4, (cur_m + 3) / 4);
-            hc_up_f32_kernel<4><<<up_grid, 128, 0, stream>>>(
+            const bool wide = cur_m >= 16 && cur_m <= 32;
+            dim3 up_grid(kHiddenSize / 4, wide ? (cur_m + 7) / 8 : (cur_m + 3) / 4);
+            const auto kernel = wide ? hc_up_f32_kernel<8> : hc_up_f32_kernel<4>;
+            kernel<<<up_grid, 128, 0, stream>>>(
                 static_cast<const int8_t*>(hc.up_hc8.data), hc.up_hc8.hc8_scale, hc.up_hc8.srow,
                 ws.hc_lo, ws.hc_xn, mix_chunk, tap_chunk, eff_tap_stride, cur_m);
         } else if (use_hc8_up) {

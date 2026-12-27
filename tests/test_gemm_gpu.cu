@@ -515,10 +515,102 @@ int main() {
             }
         }
 
+        // Compare both split-K shapes to the unsplit 33-row prefill
+        // projection, including partial tiles on either side of M=16.
+        auto check_split = [&](const LinearWeight& w, const char* label) {
+            std::vector<float> ref(33 * w.rows), got(32 * w.rows);
+            launch_linear(w, dx, dy0, 33, q6_cache, q6_ws, stream);
+            CHECK_CUDA(cudaMemcpyAsync(ref.data(), dy0, ref.size() * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream));
+            bool equal = true;
+            for (int m : {8, 9, 16, 17, 24, 32}) {
+                const size_t bytes = m * w.rows * sizeof(float);
+                CHECK_CUDA(cudaMemsetAsync(dy0, 0xff, bytes, stream));
+                launch_linear(w, dx, dy0, m, q6_cache, q6_ws, stream);
+                CHECK_CUDA(cudaMemcpyAsync(got.data(), dy0, bytes, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                equal &= std::memcmp(ref.data(), got.data(), bytes) == 0;
+            }
+            check_cond(label, equal);
+        };
+        check_split(W0, "Q6_K split-K vs prefill bitwise, K=2048");
+        gemm_free_workspace(q6_cache, q6_ws);
+        // The same 1024 x 2048 blocks also form a 512 x 4096 matrix.
+        synth_mw.layers[3].qsa.attn_q = {};
+        const LinearWeight out{dq6_0, nullptr, nullptr, 1.0f, TensorDType::Q6_K, N0 / 2, K * 2, 0};
+        synth_mw.layers[3].qsa.attn_output = out;
+        gemm_init_workspace(synth_mw, 256, &q6_cache, &q6_ws, &q6_ws_sz, stream);
+        check_split(out, "Q6_K split-K vs prefill bitwise, K=4096");
         gemm_free_workspace(q6_cache, q6_ws);
         CHECK_CUDA(cudaFree(dq6_0));
         CHECK_CUDA(cudaFree(dq6_1));
         CHECK_CUDA(cudaFree(dq6_2));
+
+        // Exercise the actual DFlash2 cache initialization and dispatch,
+        // with arbitrary scale bytes and three chunks of K in down_proj.
+        {
+            ModelWeights model{};
+            model.dflash2.loaded = true;
+            auto& layer = model.dflash2.layers[0];
+            std::mt19937 gen(703);
+            constexpr size_t group_bytes = (N0 + N1 + N2) * K * 9 / 16;
+            std::vector<uint8_t> planes(group_bytes + N0 * kDfFfSize * 9 / 16);
+            std::vector<uint16_t> bf(N1 * K);
+            for (auto& v : planes) v = static_cast<uint8_t>(gen());
+            for (auto& v : bf) v = host_f32_to_bf16(static_cast<int>(gen() % 1024) * 0.001f - 0.5f);
+            uint8_t* p;
+            uint16_t* b;
+            CHECK_CUDA(cudaMalloc(&p, planes.size()));
+            CHECK_CUDA(cudaMalloc(&b, bf.size() * sizeof(uint16_t)));
+            CHECK_CUDA(cudaMemcpyAsync(p, planes.data(), planes.size(), cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemcpyAsync(b, bf.data(), bf.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+            auto weight = [&](int off, int rows, int cols, float multiplier) {
+                return LinearWeight{p + off, nullptr, nullptr, multiplier, TensorDType::NVFP4_PLANES, rows, cols, 0};
+            };
+            layer.q_proj = weight(0, N0, K, 0.12f);
+            layer.k_proj = weight(N0 * K * 9 / 16, N1, K, 0.37f);
+            layer.v_proj = weight((N0 + N1) * K * 9 / 16, N2, K, 0.09f);
+            layer.down_proj = weight(group_bytes, N0, kDfFfSize, 0.05f);
+            layer.attn_conv_proj = {b, nullptr, nullptr, 1.0f, TensorDType::BF16, N1, K, 0};
+
+            GemmWeightCache* cache = nullptr;
+            void* workspace = nullptr;
+            const bool ready = gemm_init_workspace(model, 8, &cache, &workspace, nullptr, stream);
+            check_cond("DFlash2 swizzled projection cache", ready && cache && cache->draft_projections.size() == 5);
+            if (ready && cache) {
+                for (int M : {3, 5, 7, 8}) {
+                    auto run = [&](GemmWeightCache* use_cache) {
+                        std::vector<float> values(M * (2 * N0 + 2 * N1 + N2));
+                        size_t offset = 0;
+                        auto read = [&](float* src, int rows) {
+                            CHECK_CUDA(cudaMemcpyAsync(values.data() + offset, src, M * rows * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, stream));
+                            offset += M * rows;
+                        };
+                        launch_linear_triple(layer.q_proj, dy0, layer.k_proj, dy1, layer.v_proj, dy2,
+                                             dx, M, use_cache, workspace, stream);
+                        read(dy0, N0);
+                        read(dy1, N1);
+                        read(dy2, N2);
+                        launch_linear(layer.down_proj, dx, dy0, M, use_cache, workspace, stream);
+                        read(dy0, N0);
+                        launch_linear(layer.attn_conv_proj, dx, dy1, M, use_cache, workspace, stream);
+                        read(dy1, N1);
+                        CHECK_CUDA(cudaStreamSynchronize(stream));
+                        return values;
+                    };
+                    auto expected = run(nullptr);
+                    auto actual = run(cache);
+                    char label[96];
+                    std::snprintf(label, sizeof(label), "DFlash2 NVFP4 and BF16 cache bitwise M=%d", M);
+                    check_cond(label, std::all_of(expected.begin(), expected.end(), [](float v) { return std::isfinite(v); }) &&
+                                       !std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)));
+                }
+            }
+            gemm_free_workspace(cache, workspace);
+            CHECK_CUDA(cudaFree(p));
+            CHECK_CUDA(cudaFree(b));
+        }
 
         // 2b. NVFP4_PLANES (type 45) across M = 1, 2 (streaming GEMV) and M = 8, 64 (sm_121a m16n8k16 FP16 MMA)
         {
@@ -1453,6 +1545,8 @@ int main() {
             cur_prev = ref_d[p];
         }
         check_cond("launch_df_candidate_select exact greedy path (pair & direct)", got_da == ref_d && got_db == ref_d);
+        check_cond("DFlash2 confidence bitwise vs direct walk",
+                   std::memcmp(got_ca.data(), got_cb.data(), got_ca.size() * sizeof(float)) == 0);
         check_err("launch_df_candidate_select softmax confidence", compare_tensors(got_ca, ref_c), 1e-5f);
 
         gemm_free_workspace(h_cache, h_ws);

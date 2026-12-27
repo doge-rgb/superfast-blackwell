@@ -1103,7 +1103,7 @@ void draft_output(const float* __restrict__ scores, const int32_t* __restrict__ 
 // ===========================================================================
 // PART 3: DFlash2 Candidate Selector Bilinear Rescoring + Greedy Path Walk
 // ===========================================================================
-// Grid: D1 (e.g. 7), Block: 256 threads (8 warps compute all top_k * top_k pair transition scores for position p!)
+// The Y grid distributes each position across groups of eight candidate pairs.
 __global__ __launch_bounds__(256)
 void df_candidate_pair_scores_kernel(const int32_t* __restrict__ d_anchor_id,
                                      const int32_t* __restrict__ d_top_ids,
@@ -1122,7 +1122,7 @@ void df_candidate_pair_scores_kernel(const int32_t* __restrict__ d_anchor_id,
     const float* h_p = d_sel_h + static_cast<size_t>(p) * rank;
     const int total_pairs = (p == 0) ? top_k : (top_k * top_k);
 
-    for (int pair = warp; pair < total_pairs; pair += 8) {
+    for (int pair = 8 * blockIdx.y + warp; pair < total_pairs; pair += 8 * gridDim.y) {
         const int j = (p == 0) ? 0 : (pair / top_k);
         const int k = (p == 0) ? pair : (pair % top_k);
 
@@ -1155,6 +1155,36 @@ void df_candidate_pair_scores_kernel(const int32_t* __restrict__ d_anchor_id,
                 out_pair_scores[(static_cast<size_t>(p) * top_k + j) * top_k + k] = score;
             }
         }
+    }
+}
+
+// Keep the scalar walk's first-index tie break and ascending softmax
+// denominator order. The 16 lanes evaluate their exponentials in parallel.
+__global__ void df_candidate_walk16_kernel(const int32_t* __restrict__ ids,
+                                          const float* __restrict__ pairs,
+                                          int32_t* __restrict__ out_ids,
+                                          float* __restrict__ out_conf, int D1) {
+    const int k = threadIdx.x;
+    int prev = 0;
+    for (int p = 0; p < D1; ++p) {
+        const int id = k < 16 ? ids[p * 16 + k] : -1;
+        const float score = k < 16 ? pairs[(p * 16 + prev) * 16 + k] : -INFINITY;
+        const bool valid = id >= 0;
+        const unsigned active = __ballot_sync(0xffffffffu, valid);
+        const float best = warp_reduce_max(valid && !isnan(score) ? score : -INFINITY);
+        const unsigned winners = __ballot_sync(0xffffffffu, valid && score == best);
+        prev = active ? __ffs(winners ? winners : active) - 1 : 0;
+        const int token = __shfl_sync(0xffffffffu, id, prev);
+        float conf = active ? 1.0f : 0.0f;
+        if (isfinite(best)) {
+            const float term = valid && score > -INFINITY ? expf(score - best) : 0.0f;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) sum += __shfl_sync(0xffffffffu, term, j);
+            conf = sum > 0.0f ? 1.0f / sum : 0.0f;
+        }
+        if (!k && out_ids) out_ids[p] = active ? token : 0;
+        if (!k && out_conf) out_conf[p] = conf;
     }
 }
 
@@ -1498,13 +1528,19 @@ void launch_df_candidate_select(const int32_t* d_anchor_id, const int32_t* d_top
     // So if d_out_pair_scores == nullptr, we can compute the greedy chain walk directly in 1 CTA using shared memory
     // WITHOUT needing ANY external device scratch buffer (100% CUDA-Graph safe even when d_out_pair_scores == nullptr!)!
     if (d_out_pair_scores != nullptr) {
-        df_candidate_pair_scores_kernel<<<D1, 256, 0, stream>>>(
+        const dim3 grid(D1, top_k == 16 ? 32 : 1);
+        df_candidate_pair_scores_kernel<<<grid, 256, 0, stream>>>(
             d_anchor_id, d_top_ids, d_top_logprobs, d_sel_h,
             d_pred_codebook, d_succ_codebook, d_out_pair_scores, D1, top_k, rank);
 
         if (d_out_draft_ids || d_out_conf) {
-            df_candidate_walk_kernel<<<1, 32, 0, stream>>>(
-                d_top_ids, d_out_pair_scores, d_out_draft_ids, d_out_conf, D1, top_k);
+            if (top_k == 16) {
+                df_candidate_walk16_kernel<<<1, 32, 0, stream>>>(
+                    d_top_ids, d_out_pair_scores, d_out_draft_ids, d_out_conf, D1);
+            } else {
+                df_candidate_walk_kernel<<<1, 32, 0, stream>>>(
+                    d_top_ids, d_out_pair_scores, d_out_draft_ids, d_out_conf, D1, top_k);
+            }
         }
     } else if (d_out_draft_ids || d_out_conf) {
         df_candidate_walk_direct_kernel<<<1, 256, 0, stream>>>(

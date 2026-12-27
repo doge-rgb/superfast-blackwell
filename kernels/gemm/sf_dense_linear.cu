@@ -511,19 +511,20 @@ __global__ void quantize_q6_prefill_kernel(const float* __restrict__ x,
 }
 
 
-// The 1024 x 2048 shared gate/up projection has only 64 output
-// tiles. Use one warp per superblock, then combine the eight partial
-// sums in the same FMA order as the unsplit projection.
-__global__ __launch_bounds__(256)
+// The shared gate/up and attention output have few 16-row tiles.
+// Assign a warp to each 256-column superblock. The first TileCount
+// warps each combine eight tokens in the original superblock FMA order.
+template<int Superblocks, int TileCount>
+__global__ __launch_bounds__(Superblocks * 32)
 void swizzled_q6_k_decode_kernel(Q6KMultiTarget tgt,
-                                 const Q6ActSlab<8>* __restrict__ act, int M) {
+                                  const Q6ActSlab<8 * TileCount>* __restrict__ act, int M) {
+    static_assert(TileCount <= Superblocks);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
     const int total_rt = tgt.rt0 + tgt.rt1 + tgt.rt2;
     const int global_rt = blockIdx.x;
-    constexpr int num_sb = 8;
     const uint2*    cur_ql = nullptr;
     const uint32_t* cur_qh = nullptr;
     const uint32_t* cur_sc = nullptr;
@@ -541,15 +542,15 @@ void swizzled_q6_k_decode_kernel(Q6KMultiTarget tgt,
         cur_y = tgt.y2; local_rt = global_rt - tgt.rt0 - tgt.rt1; cur_rows = tgt.s2.rows;
     }
 
-    __shared__ float4 partial[8][32];
-    __shared__ float2 weights[8][8];
+    __shared__ float4 partial[Superblocks][TileCount][32];
+    __shared__ float2 weights[Superblocks][8];
     const int sb = warp;
-    const size_t tile_sb = static_cast<size_t>(local_rt) * num_sb + sb;
+    const size_t tile_sb = static_cast<size_t>(local_rt) * Superblocks + sb;
     const uint32_t d_pair = cur_d[tile_sb * 8 + g];
     const float d_sup0 = fp16_bits_to_f32(static_cast<uint16_t>(d_pair & 0xFFFFu));
     const float d_sup1 = fp16_bits_to_f32(static_cast<uint16_t>(d_pair >> 16));
 
-    float sb_acc[4] = {};
+    float sb_acc[TileCount][4] = {};
     #pragma unroll
     for (int p = 0; p < 8; ++p) {
         const size_t pair_idx = tile_sb * 8 + p;
@@ -566,28 +567,34 @@ void swizzled_q6_k_decode_kernel(Q6KMultiTarget tgt,
         const uint32_t a1_s0 = center_q6x4(((ql.x >> 4) & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u));
         const uint32_t a0_s1 = center_q6x4((ql.y & 0x0F0F0F0Fu) | (qh & 0x30303030u));
         const uint32_t a1_s1 = center_q6x4(((ql.y >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u));
-        const uint2 b = act[sb].q[p][0][lane];
-        const float2 dx = *reinterpret_cast<const float2*>(&act[sb].d[p][2*t]);
-        const uint32_t b_s0 = b.x, b_s1 = b.y;
-        const float dx0 = dx.x, dx1 = dx.y;
-        int32_t d0[4], d1[4];
-        mma_s8_m16n8k16_zero(d0, a0_s0, a1_s0, b_s0);
-        mma_s8_m16n8k16_zero(d1, a0_s1, a1_s1, b_s1);
+        #pragma unroll
+        for (int mt = 0; mt < TileCount; ++mt) {
+            const uint2 b = act[sb].q[p][mt][lane];
+            const float2 dx = *reinterpret_cast<const float2*>(&act[sb].d[p][mt * 8 + 2 * t]);
+            const uint32_t b_s0 = b.x, b_s1 = b.y;
+            const float dx0 = dx.x, dx1 = dx.y;
+            int32_t d0[4], d1[4];
+            mma_s8_m16n8k16_zero(d0, a0_s0, a1_s0, b_s0);
+            mma_s8_m16n8k16_zero(d1, a0_s1, a1_s1, b_s1);
 
-        sb_acc[0] += dx0 * static_cast<float>(d0[0] * sc0_g  + d1[0] * sc1_g);
-        sb_acc[1] += dx1 * static_cast<float>(d0[1] * sc0_g  + d1[1] * sc1_g);
-        sb_acc[2] += dx0 * static_cast<float>(d0[2] * sc0_g8 + d1[2] * sc1_g8);
-        sb_acc[3] += dx1 * static_cast<float>(d0[3] * sc0_g8 + d1[3] * sc1_g8);
-
+            sb_acc[mt][0] += dx0 * static_cast<float>(d0[0] * sc0_g  + d1[0] * sc1_g);
+            sb_acc[mt][1] += dx1 * static_cast<float>(d0[1] * sc0_g  + d1[1] * sc1_g);
+            sb_acc[mt][2] += dx0 * static_cast<float>(d0[2] * sc0_g8 + d1[2] * sc1_g8);
+            sb_acc[mt][3] += dx1 * static_cast<float>(d0[3] * sc0_g8 + d1[3] * sc1_g8);
+        }
     }
-    partial[warp][lane] = make_float4(sb_acc[0], sb_acc[1], sb_acc[2], sb_acc[3]);
+    #pragma unroll
+    for (int mt = 0; mt < TileCount; ++mt) {
+        const auto& v = sb_acc[mt];
+        partial[warp][mt][lane] = make_float4(v[0], v[1], v[2], v[3]);
+    }
     if (t == 0) weights[warp][g] = make_float2(d_sup0, d_sup1);
     __syncthreads();
-    if (warp != 0) return;
+    if (warp >= TileCount) return;
     float acc[4] = {};
     #pragma unroll
-    for (int k = 0; k < num_sb; ++k) {
-        const float4 p = partial[k][lane];
+    for (int k = 0; k < Superblocks; ++k) {
+        const float4 p = partial[k][warp][lane];
         const float2 d = weights[k][g];
         acc[0] += d.x * p.x;
         acc[1] += d.x * p.y;
@@ -597,12 +604,24 @@ void swizzled_q6_k_decode_kernel(Q6KMultiTarget tgt,
     const int r = local_rt * 16 + g;
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int m = 2 * t + i;
+        const int m = warp * 8 + 2 * t + i;
         if (m < M) {
             cur_y[m * cur_rows + r] = acc[i];
             cur_y[m * cur_rows + r + 8] = acc[i+2];
         }
     }
+}
+
+template<int Superblocks, int TileCount>
+static void launch_q6k_split(const Q6KMultiTarget& tgt, SfQ8_1* scratch,
+                             int M, cudaStream_t stream, const float* src) {
+    constexpr int tokens = 8 * TileCount;
+    constexpr int cols = 256 * Superblocks;
+    const int tiles = tgt.rt0 + tgt.rt1 + tgt.rt2;
+    auto* slabs = reinterpret_cast<Q6ActSlab<tokens>*>(scratch);
+    quantize_q6_prefill_kernel<tokens><<<cols / 32, tokens * 4, 0, stream>>>(src, slabs, cols, M);
+    swizzled_q6_k_decode_kernel<Superblocks, TileCount>
+        <<<tiles, Superblocks * 32, 0, stream>>>(tgt, slabs, M);
 }
 
 // One warp covers 16 weight rows by 64 tokens. Keep both 16-element
@@ -783,11 +802,14 @@ static void launch_q6k_from_float(const Q6KMultiTarget& tgt, SfQ8_1* d_q8, int q
                                   int cols, int M, cudaStream_t stream, const float* src) {
     const int total_rt = tgt.rt0 + tgt.rt1 + tgt.rt2;
     if (total_rt <= 0 || M <= 0) return;
-    if (M <= 8 && total_rt <= 64 && cols == 2048) {
-        auto* slabs = reinterpret_cast<Q6ActSlab<8>*>(d_q8);
-        quantize_q6_prefill_kernel<8><<<cols / 32, 32, 0, stream>>>(src, slabs, cols, M);
-        swizzled_q6_k_decode_kernel<<<total_rt, 256, 0, stream>>>(tgt, slabs, M);
-        return;
+    if (M <= 32 && total_rt <= 64 && cols == 2048) {
+        if (M <= 8) return launch_q6k_split<8, 1>(tgt, d_q8, M, stream, src);
+        if (M <= 16) return launch_q6k_split<8, 2>(tgt, d_q8, M, stream, src);
+        return launch_q6k_split<8, 4>(tgt, d_q8, M, stream, src);
+    }
+    if (M > 8 && M <= 32 && total_rt <= 128 && cols == 4096) {
+        if (M <= 16) return launch_q6k_split<16, 2>(tgt, d_q8, M, stream, src);
+        return launch_q6k_split<16, 4>(tgt, d_q8, M, stream, src);
     }
     if (M > 32) {
         auto* slabs = reinterpret_cast<Q6ActSlab<kQ6Tokens>*>(d_q8);
@@ -1176,6 +1198,55 @@ __global__ void bf16_gemv_multi_m_kernel(const uint16_t* __restrict__ w_bf16,
             if (m0 + 2 < M) y[static_cast<size_t>(m0 + 2) * rows + row] = t2;
             if (m0 + 3 < M) y[static_cast<size_t>(m0 + 3) * rows + row] = t3;
         }
+    }
+}
+
+// Use the existing low-then-high BF16 order on pre-swizzled fragments.
+// Stage several K steps before the dependent MMA chain starts.
+__device__ __forceinline__ uint4 pack_draft_bf16(float4 v) {
+    const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
+    const float2 a0 = __bfloat1622float2(a), b0 = __bfloat1622float2(b);
+    const __nv_bfloat162 c = __floats2bfloat162_rn(v.x - a0.x, v.y - a0.y);
+    const __nv_bfloat162 d = __floats2bfloat162_rn(v.z - b0.x, v.w - b0.y);
+    return make_uint4(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b),
+                      *reinterpret_cast<const uint32_t*>(&c), *reinterpret_cast<const uint32_t*>(&d));
+}
+
+__global__ __launch_bounds__(32)
+void draft_bf16_mma8_kernel(const uint4* __restrict__ w, const float* __restrict__ x,
+                            float* __restrict__ y, int cols, int M) {
+    const int lane = threadIdx.x;
+    const int g = lane >> 2;
+    const int c = lane & 3;
+    const int m = min(g, M - 1);
+    float acc[4] = {};
+    constexpr int steps = 16;
+    for (int base = 0; base < cols / 16; base += steps) {
+        uint4 w4[steps], x4[steps];
+        #pragma unroll
+        for (int i = 0; i < steps; ++i) {
+            const int kb = base + i;
+            const int k = kb * 16 + c * 4;
+            w4[i] = w[(blockIdx.x * (cols / 16) + kb) * 32 + lane];
+            x4[i] = pack_draft_bf16(*reinterpret_cast<const float4*>(x + m * cols + k));
+        }
+        #pragma unroll
+        for (int i = 0; i < steps; ++i) {
+            const uint4 a = w4[i], b = x4[i];
+            mma_bf16_m16n8k16(acc, a.x, a.y, a.z, a.w, b.z, b.w);
+            mma_bf16_m16n8k16(acc, a.x, a.y, a.z, a.w, b.x, b.y);
+        }
+    }
+    const int r = blockIdx.x * 16 + g;
+    const int rows = gridDim.x * 16;
+    if (2 * c < M) {
+        y[2 * c * rows + r] = acc[0];
+        y[2 * c * rows + r + 8] = acc[2];
+    }
+    if (2 * c + 1 < M) {
+        y[(2 * c + 1) * rows + r] = acc[1];
+        y[(2 * c + 1) * rows + r + 8] = acc[3];
     }
 }
 
@@ -1705,6 +1776,101 @@ __global__ void planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutpu
     }
 }
 
+__device__ __forceinline__ __half2 draft_unpack_scales(uint32_t s) {
+    unsigned word;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(word) : "h"(static_cast<uint16_t>(s)));
+    return *reinterpret_cast<__half2*>(&word);
+}
+
+__device__ __forceinline__ uint32_t draft_mul_scale(uint32_t pair, __half2 sc) {
+    __half2 a = *reinterpret_cast<__half2*>(&pair);
+    __half2 p = __hmul2(a, sc);
+    return *reinterpret_cast<uint32_t*>(&p);
+}
+
+// Four warps compute independent 64-column contributions. Warp zero
+// folds them into the result in the same order as planes_mma8_kernel.
+// A split reduction over running sums would change FP32 rounding.
+__global__ __launch_bounds__(128)
+void draft_planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutput third,
+                              const uint2* __restrict__ packed, const float2* __restrict__ scales,
+                              int cols, int M) {
+    int row = blockIdx.x * 16;
+    if (row >= a.rows) {
+        row -= a.rows;
+        a = second;
+        if (row >= second.rows) {
+            row -= second.rows;
+            a = third;
+        }
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int g = lane >> 2;
+    const int c = lane & 3;
+    const int r0 = row + g;
+    const int r1 = r0 + 8;
+    const int rows = a.rows;
+    float* y = a.y;
+    const float multiplier = a.scale ? *a.scale : a.multiplier;
+    const auto* w = reinterpret_cast<const uint4*>(a.w);
+    const auto* sw = reinterpret_cast<const uint2*>(a.w + rows * (cols / 2));
+    const int nk = cols >> 6;
+    float acc[4] = {};
+    constexpr int chunk = 32;
+    __shared__ float4 partials[chunk][32];
+    for (int base = 0; base < nk; base += chunk) {
+        const int end = min(nk, base + chunk);
+        #pragma unroll 4
+        for (int kb = base + warp; kb < end; kb += 4) {
+            const int index = (row >> 4) * nk + kb;
+            const uint4 q = w[index * 32 + lane];
+            const uint32_t data[4] = {q.x, q.y, q.z, q.w};
+            const uint2 s = sw[index * 8 + g];
+            float tile[4] = {};
+            #pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+                const __half2 s0 = draft_unpack_scales(s.x >> (pair * 16));
+                const __half2 s1 = draft_unpack_scales(s.y >> (pair * 16));
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int i = 2 * pair + h;
+                    const __half2 a0 = h ? __high2half2(s0) : __low2half2(s0);
+                    const __half2 a1 = h ? __high2half2(s1) : __low2half2(s1);
+                    uint32_t f[4];
+                    cvt_e2m1x8_to_f16x2(data[i], f);
+                    const uint2 b = packed[kb * 128 + i * 32 + lane];
+                    mma_f16_m16n8k16(tile, draft_mul_scale(f[0], a0), draft_mul_scale(f[2], a1),
+                                     draft_mul_scale(f[1], a0), draft_mul_scale(f[3], a1), b.x, b.y);
+                }
+            }
+            partials[kb - base][lane] = make_float4(tile[0], tile[1], tile[2], tile[3]);
+        }
+        __syncthreads();
+        if (warp == 0) {
+            #pragma unroll 8
+            for (int kb = base; kb < end; ++kb) {
+                const float4 t = partials[kb - base][lane];
+                const float2 s = scales[kb * 4 + c];
+                acc[0] += t.x * s.x;
+                acc[1] += t.y * s.y;
+                acc[2] += t.z * s.x;
+                acc[3] += t.w * s.y;
+            }
+        }
+        __syncthreads();
+    }
+    if (warp != 0) return;
+    if (2 * c < M) {
+        y[(2 * c) * rows + r0] = acc[0] * multiplier;
+        y[(2 * c) * rows + r1] = acc[2] * multiplier;
+    }
+    if (2 * c + 1 < M) {
+        y[(2 * c + 1) * rows + r0] = acc[1] * multiplier;
+        y[(2 * c + 1) * rows + r1] = acc[3] * multiplier;
+    }
+}
+
 // Row-wise FP32 -> Scaled FP16 Activation Pre-Conversion (1 pass before high-M NVFP4_PLANES prefill GEMM!)
 __global__ __launch_bounds__(256)
 void quantize_row_scaled_f16_kernel(const float* __restrict__ x,
@@ -1883,7 +2049,8 @@ void nvfp4_planes_prefill_bm64_bn64_kernel(const uint8_t* __restrict__ base_ptr,
 
 // Share the activation pack across Q/K/V, gate/up, or committed K/V.
 // Each warp selects exactly one projection and uses its own row stride and scale.
-static bool launch_planes_group(const float* x, int M, void* workspace, cudaStream_t stream,
+static bool launch_planes_group(const float* x, int M, const GemmWeightCache* cache,
+                                void* workspace, cudaStream_t stream,
                                 const LinearWeight& w0, float* y0,
                                 const LinearWeight* w1 = nullptr, float* y1 = nullptr,
                                 const LinearWeight* w2 = nullptr, float* y2 = nullptr) {
@@ -1897,20 +2064,31 @@ static bool launch_planes_group(const float* x, int M, void* workspace, cudaStre
     auto output = [](const LinearWeight& w, float* y) {
         return PlaneOutput{static_cast<const uint8_t*>(w.data), w.d_scale, y, w.h_scale, w.rows};
     };
-    const PlaneOutput a = output(w0, y0);
-    const PlaneOutput b = w1 ? output(*w1, y1) : PlaneOutput{};
-    const PlaneOutput c = w2 ? output(*w2, y2) : PlaneOutput{};
+    PlaneOutput a = output(w0, y0);
+    PlaneOutput b = w1 ? output(*w1, y1) : PlaneOutput{};
+    PlaneOutput c = w2 ? output(*w2, y2) : PlaneOutput{};
     const GemmWorkspaceView ws = make_workspace_view(workspace);
     planes_pack8_kernel<<<cols / 64, 256, 0, stream>>>(
         x, reinterpret_cast<uint32_t*>(ws.f16_act), ws.f16_row_scale, cols, M);
-    planes_mma8_kernel<<<(a.rows + b.rows + c.rows) / 16, 32, 0, stream>>>(
-        a, b, c, reinterpret_cast<const uint2*>(ws.f16_act),
-        reinterpret_cast<const float2*>(ws.f16_row_scale), cols, M);
+    const int tiles = (a.rows + b.rows + c.rows) / 16;
+    const auto* packed = reinterpret_cast<const uint2*>(ws.f16_act);
+    const auto* scales = reinterpret_cast<const float2*>(ws.f16_row_scale);
+    const auto* p0 = cache ? cache->find_draft_projection(w0) : nullptr;
+    const auto* p1 = cache && w1 ? cache->find_draft_projection(*w1) : nullptr;
+    const auto* p2 = cache && w2 ? cache->find_draft_projection(*w2) : nullptr;
+    if (p0 && (!w1 || p1) && (!w2 || p2)) {
+        a.w = p0;
+        b.w = p1;
+        c.w = p2;
+        draft_planes_mma8_kernel<<<tiles, 128, 0, stream>>>(a, b, c, packed, scales, cols, M);
+    } else {
+        planes_mma8_kernel<<<tiles, 32, 0, stream>>>(a, b, c, packed, scales, cols, M);
+    }
     return true;
 }
 
 static void launch_nvfp4_planes_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
-                                       void* workspace, cudaStream_t stream) {
+                                       const GemmWeightCache* cache, void* workspace, cudaStream_t stream) {
     if (M <= 0 || W.rows <= 0 || W.cols <= 0) return;
     if (M <= 2 || (W.rows % 16) != 0 || (W.cols % 64) != 0) {
         for (int m0 = 0; m0 < M; m0 += 2) {
@@ -1922,7 +2100,7 @@ static void launch_nvfp4_planes_linear(const LinearWeight& W, const float* d_x, 
                 d_y + static_cast<size_t>(m0) * W.rows,
                 W.rows, W.cols, cur_m);
         }
-    } else if (launch_planes_group(d_x, M, workspace, stream, W, d_y)) {
+    } else if (launch_planes_group(d_x, M, cache, workspace, stream, W, d_y)) {
         return;
     } else if (M <= 8) {
         const int num_rt = W.rows >> 4;
@@ -1995,10 +2173,17 @@ void launch_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
 
     switch (W.dtype) {
         case TensorDType::BF16:
+            if (cache && M >= 5 && M <= 8) {
+                if (const auto* packed = cache->find_draft_projection(W)) {
+                    draft_bf16_mma8_kernel<<<W.rows / 16, 32, 0, stream>>>(
+                        reinterpret_cast<const uint4*>(packed), d_x, d_y, W.cols, M);
+                    return;
+                }
+            }
             launch_bf16_linear(W, d_x, d_y, M, stream);
             return;
         case TensorDType::NVFP4_PLANES:
-            launch_nvfp4_planes_linear(W, d_x, d_y, M, workspace, stream);
+            launch_nvfp4_planes_linear(W, d_x, d_y, M, cache, workspace, stream);
             return;
         case TensorDType::F32: {
             dim3 grid((W.rows + 3) / 4, M);
@@ -2053,7 +2238,7 @@ void launch_linear_pair(const LinearWeight& W0, float* d_y0,
     if (M <= 0) return;
 
     if (W0.dtype == TensorDType::NVFP4_PLANES &&
-        launch_planes_group(d_x, M, workspace, stream, W0, d_y0, &W1, d_y1)) return;
+        launch_planes_group(d_x, M, cache, workspace, stream, W0, d_y0, &W1, d_y1)) return;
 
     // Fast fused single-quantize + single-kernel path when both are Q6_K of same K!
     if (W0.dtype == TensorDType::Q6_K && W1.dtype == TensorDType::Q6_K && W0.cols == W1.cols && workspace != nullptr) {
@@ -2095,7 +2280,7 @@ void launch_linear_triple(const LinearWeight& W0, float* d_y0,
     if (M <= 0) return;
 
     if (W0.dtype == TensorDType::NVFP4_PLANES &&
-        launch_planes_group(d_x, M, workspace, stream, W0, d_y0, &W1, d_y1, &W2, d_y2)) return;
+        launch_planes_group(d_x, M, cache, workspace, stream, W0, d_y0, &W1, d_y1, &W2, d_y2)) return;
 
     // Fast fused single-quantize + single-kernel path when all 3 are Q6_K of same K (e.g. QSA q + k + v!)
     if (W0.dtype == TensorDType::Q6_K && W1.dtype == TensorDType::Q6_K && W2.dtype == TensorDType::Q6_K &&
