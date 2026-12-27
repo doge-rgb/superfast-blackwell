@@ -1105,6 +1105,7 @@ __global__ void quantize_draft_head_inputs(const SfQ8_1* __restrict__ q8,
     x[kb].qs[lane] = make_uint4(frag[0], frag[1], frag[2], frag[3]);
 }
 
+template<bool Compact>
 __global__ __launch_bounds__(128)
 void draft_head_mma(const uint4* __restrict__ frags,
                     const uint32_t* __restrict__ scales,
@@ -1112,13 +1113,16 @@ void draft_head_mma(const uint4* __restrict__ frags,
                     const float* __restrict__ gs,
                     float* __restrict__ logits, int rows, int M) {
     const int rt = blockIdx.x * 4 + (threadIdx.x >> 5);
+    static_assert(kDraftCommonRows % 64 == 0 && kDraftTailStart % 64 == 0 && kDraftHeadRows % 64 == 0);
+    const int source = Compact && rt >= kDraftCommonRows / 16
+                     ? rt + (kDraftTailStart - kDraftCommonRows) / 16 : rt;
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
     float acc[4] = {};
     #pragma unroll 4
     for (int kb = 0; kb < 32; ++kb) {
-        const int tile = rt * 32 + kb;
+        const int tile = source * 32 + kb;
         const uint4 a = ld_cs_v4(frags + tile * 32 + lane);
         const uint32_t sa = scales[tile * 16 + 2 * g + (t & 1)];
         const uint32_t af[4] = {a.x, a.y, a.z, a.w};
@@ -1172,6 +1176,7 @@ __device__ __forceinline__ float draft_sum(float local) {
     return __shfl_sync(0xffffffffu, sum, 0);
 }
 
+template<bool Compact>
 __global__ __launch_bounds__(256)
 void draft_shortlist(const float* __restrict__ logits, int rows,
                      int32_t* __restrict__ ids, float* __restrict__ tail) {
@@ -1180,11 +1185,14 @@ void draft_shortlist(const float* __restrict__ logits, int rows,
     const int tid = threadIdx.x;
     const int first = stripe * 32 + (tid & 31) + (tid >> 5) * kDraftBuckets * 32;
     constexpr int stride = kDraftBuckets * 256;
-    float scores[kDraftDepth];
+    constexpr int depth = Compact ? (kDraftHeadRows + stride - 1) / stride : kDraftDepth;
+    float scores[depth];
     #pragma unroll
-    for (int j = 0; j < kDraftDepth; ++j) {
+    for (int j = 0; j < depth; ++j) {
         const int id = first + j * stride;
-        scores[j] = id < rows ? logits[m * rows + id] : -INFINITY;
+        // Reserve -infinity for absent and retired candidates. Even a
+        // nonfinite proxy logit must map to a real row before rescoring.
+        scores[j] = id < rows ? fmaxf(-3.402823466e38f, logits[m * rows + id]) : -INFINITY;
     }
     const int out = m * kDraftBuckets + stripe;
     #pragma unroll 1
@@ -1192,29 +1200,80 @@ void draft_shortlist(const float* __restrict__ logits, int rows,
         float best = -INFINITY;
         int id = 0x7fffffff;
         #pragma unroll
-        for (int j = 0; j < kDraftDepth; ++j) {
+        for (int j = 0; j < depth; ++j) {
             if (scores[j] > best) {
                 best = scores[j];
                 id = first + j * stride;
             }
         }
         const int win = draft_best(best, id).id;
-        if (tid == 0) ids[out * kDraftKeep + k] = win;
+        // Restore the physical Q8_0 row before rescoring.
+        if (tid == 0) ids[out * kDraftKeep + k] = Compact && win >= kDraftCommonRows
+            ? win + kDraftTailStart - kDraftCommonRows : win;
         #pragma unroll
-        for (int j = 0; j < kDraftDepth; ++j)
+        for (int j = 0; j < depth; ++j)
             if (first + j * stride == win) scores[j] = -INFINITY;
     }
     // Excluding finalists before reducing avoids subtractive cancellation
     // when a strong proxy prediction is down-ranked by the exact dot.
     float vmax = -INFINITY;
     #pragma unroll
-    for (int j = 0; j < kDraftDepth; ++j) vmax = fmaxf(vmax, scores[j]);
+    for (int j = 0; j < depth; ++j) vmax = fmaxf(vmax, scores[j]);
     const float peak = draft_value(draft_best(vmax, tid).key);
     float sum = 0;
     #pragma unroll
-    for (int j = 0; j < kDraftDepth; ++j) sum += expf(scores[j] - peak);
+    for (int j = 0; j < depth; ++j) sum += expf(scores[j] - peak);
     sum = draft_sum(sum);
     if (tid == 0) tail[out] = peak + logf(sum);
+}
+
+// A shortlist entry names one vocabulary row. Fetch its contiguous Q8_0
+// blocks instead of gathering fragments from 64 different 16-row tiles.
+// One warp stages a row. Each lane decodes two adjacent 34-byte blocks.
+__global__ __launch_bounds__(32)
+void draft_rescore_row(const uint4* __restrict__ raw,
+                       const SfQ8_1* __restrict__ q8,
+                       const int32_t* __restrict__ ids,
+                       float* __restrict__ scores) {
+    constexpr int chunks = 64 * sizeof(BlockQ8_0) / sizeof(uint4);
+    static_assert(chunks == 136);
+    const int lane = threadIdx.x;
+    const int m = blockIdx.y;
+    const int i = m * kDraftCandidates + blockIdx.x;
+    const uint4* row = raw + ids[i] * chunks;
+    __shared__ uint4 staged[chunks];
+    #pragma unroll
+    for (int j = 0; j < chunks; j += 32) {
+        if (lane + j < chunks) cp_async16_cg(staged + lane + j, row + lane + j);
+    }
+    cp_async_commit();
+    const SfQ8_1* x = q8 + m * 64 + 2 * lane;
+    const SfQ8_1 x0 = x[0], x1 = x[1];
+    cp_async_wait<0>();
+    __syncwarp();
+
+    // A pair occupies 17 words. The first scale is in word 0's low half,
+    // the second in word 8's high half. Only the first dot is unaligned.
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(staged) + lane * 17;
+    int a = 0, b = 0;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t lo = __byte_perm(p[j], p[j + 1], 0x5432);
+        a = __dp4a(static_cast<int>(lo), static_cast<int>(x0.qs[j]), a);
+        b = __dp4a(static_cast<int>(p[9 + j]), static_cast<int>(x1.qs[j]), b);
+    }
+    const float d0 = fp16_bits_to_f32(p[0] & 0xffffu) * x0.d;
+    const float d1 = fp16_bits_to_f32(p[8] >> 16) * x1.d;
+
+    // The integer dot is exact. Preserve the dense head's FP32 scale
+    // product and all 64 FMAs in ascending block order.
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int j = 0; j < 32; ++j) {
+        acc = __fmaf_rn(__shfl_sync(0xffffffffu, float(a), j), __shfl_sync(0xffffffffu, d0, j), acc);
+        acc = __fmaf_rn(__shfl_sync(0xffffffffu, float(b), j), __shfl_sync(0xffffffffu, d1, j), acc);
+    }
+    if (lane == 0) scores[i] = acc;
 }
 
 __global__ __launch_bounds__(128)
@@ -1613,7 +1672,7 @@ void launch_lm_head_argmax(const LinearWeight& lm_head, const float* d_mixed, in
 
 void launch_lm_head_topk_logprobs(const LinearWeight& lm_head, const float* d_normed_x,
                                   int32_t* d_top_ids, float* d_top_logprobs, int M, int top_k,
-                                  const GemmWeightCache* cache, void* workspace, cudaStream_t stream) {
+                                  const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool compact) {
     using namespace gemm_internal;
     if (M <= 0 || top_k <= 0 || top_k > 32 || !lm_head.data || !d_normed_x || !d_top_ids || !d_top_logprobs || !workspace) return;
 
@@ -1629,13 +1688,26 @@ void launch_lm_head_topk_logprobs(const LinearWeight& lm_head, const float* d_no
                                  ws.q8_act, count, kHiddenSize, stream);
             quantize_draft_head_inputs<<<8, 128, 0, stream>>>(
                 ws.q8_act, tiles, ws.f16_row_scale, count);
-            draft_head_mma<<<lm_head.rows / 64, 128, 0, stream>>>(
-                proxy->frags, proxy->scales, tiles, ws.f16_row_scale,
-                ws.moe_routed_down, lm_head.rows, count);
-            draft_shortlist<<<dim3(kDraftBuckets, count), 256, 0, stream>>>(
-                ws.moe_routed_down, lm_head.rows, ws.head_part_ids, ws.head_part_max);
-            draft_rescore<<<dim3(kDraftCandidates / 32, count), 128, 0, stream>>>(
-                swiz->frags, swiz->scales, ws.q8_act, ws.head_part_ids, ws.head_part_vals);
+            if (compact && lm_head.rows == kVocabSize) {
+                draft_head_mma<true><<<kDraftHeadRows / 64, 128, 0, stream>>>(
+                    proxy->frags, proxy->scales, tiles, ws.f16_row_scale,
+                    ws.moe_routed_down, kDraftHeadRows, count);
+                draft_shortlist<true><<<dim3(kDraftBuckets, count), 256, 0, stream>>>(
+                    ws.moe_routed_down, kDraftHeadRows, ws.head_part_ids, ws.head_part_max);
+            } else {
+                draft_head_mma<false><<<lm_head.rows / 64, 128, 0, stream>>>(
+                    proxy->frags, proxy->scales, tiles, ws.f16_row_scale,
+                    ws.moe_routed_down, lm_head.rows, count);
+                draft_shortlist<false><<<dim3(kDraftBuckets, count), 256, 0, stream>>>(
+                    ws.moe_routed_down, lm_head.rows, ws.head_part_ids, ws.head_part_max);
+            }
+            if ((reinterpret_cast<uintptr_t>(lm_head.data) & 15u) == 0) {
+                draft_rescore_row<<<dim3(kDraftCandidates, count), 32, 0, stream>>>(
+                    static_cast<const uint4*>(lm_head.data), ws.q8_act, ws.head_part_ids, ws.head_part_vals);
+            } else {
+                draft_rescore<<<dim3(kDraftCandidates / 32, count), 128, 0, stream>>>(
+                    swiz->frags, swiz->scales, ws.q8_act, ws.head_part_ids, ws.head_part_vals);
+            }
             draft_output<<<count, 256, 0, stream>>>(
                 ws.head_part_vals, ws.head_part_ids, ws.head_part_max, top_k,
                 d_top_ids + static_cast<size_t>(m0) * top_k,

@@ -89,9 +89,11 @@ void launch_linear_triple(const LinearWeight& W0, float* d_y0,
 
 // 5. Fused GPU-Resident MoE Sublayer (Router BF16 + Softmax-256 + Top-8 + Renorm + NVFP4 Grouped Gate/Up/SwiGLU/Down + Gated Shared Expert!)
 //    100% GPU-resident, zero host sync, 100% CUDA-Graph capturable for M=1, M=8..64 tree verify, and large-M prefill!
-void launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const float* d_mixed, float* d_block_out,
-                      int M, const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
-                      const uint8_t* active_rows = nullptr, bool scalar_order = false);
+// Pass capture=true only during target graph capture. Discard the graph on dependency errors.
+cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const float* d_mixed, float* d_block_out,
+                             int M, const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
+                             const uint8_t* active_rows = nullptr, bool scalar_order = false,
+                             bool capture = false);
 
 // 6. Plain RMSNorm (`y[m, i] = x[m, i] * rsqrt(mean(x[m]^2) + eps) * w[i]`; supports F32 or BF16 `w`)
 void launch_rms_norm_f32w(const float* d_x, const float* d_w_f32, float* d_y, int M, int cols, float eps, cudaStream_t stream);
@@ -120,7 +122,7 @@ void launch_lm_head_argmax(const LinearWeight& lm_head, const float* d_mixed, in
 //    - Fused LM-Head Log-Softmax Top-K (`K = 16`) for DFlash2 (`d_top_ids[M, K]`, `d_top_logprobs[M, K]`)
 void launch_lm_head_topk_logprobs(const LinearWeight& lm_head, const float* d_normed_x,
                                   int32_t* d_top_ids, float* d_top_logprobs, int M, int top_k,
-                                  const GemmWeightCache* cache, void* workspace, cudaStream_t stream);
+                                  const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool compact = false);
 
 //    - DFlash2 Candidate Selector Rescoring (`score[p, k] = logprob[p, k] + sum_i bf16(pred[prev, i]) * sel_h[p, i] * bf16(succ[cand, i])`)
 //      Computes both greedy linear draft path `d_out_draft_ids[D1]` + `d_out_conf[D1]` AND optional full `[D1, top_k, top_k]` transition
@@ -154,10 +156,12 @@ struct AttnPoolConfig {
     int         max_context     = 32768;  // max tokens per slot (or shared page pool capacity)
     int         max_tree_nodes  = kMaxTreeNodes;
     KvPrecision kv_precision    = KvPrecision::INT8;
+    int         kv_pool_tokens  = 0;      // Shared across all slots. Zero follows max_context.
 };
 
 bool attn_pool_create(const AttnPoolConfig& cfg, AttnStatePool** out_pool, std::string& err);
 void attn_pool_destroy(AttnStatePool* pool);
+size_t attn_pool_allocated_bytes(const AttnStatePool* pool) noexcept;
 int64_t attn_pool_capacity_tokens(const AttnStatePool* pool) noexcept;
 // Reserve a writable range during admission, outside CUDA Graph capture.
 bool attn_ensure_writable_pages(AttnStatePool* pool, int slot, int tok_begin, int tok_end, cudaStream_t stream);

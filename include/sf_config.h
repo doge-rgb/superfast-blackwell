@@ -26,6 +26,10 @@ inline constexpr uint32_t kHc8Version            = 1;
 inline constexpr int      kNumLayers             = 40;
 inline constexpr int      kHiddenSize            = 2048;          // qwen4exp.embedding_length
 inline constexpr int      kVocabSize             = 248320;
+// Draft-only projection. The target head always sees the full vocabulary.
+inline constexpr int      kDraftCommonRows       = 98304;
+inline constexpr int      kDraftTailStart        = 248000;
+inline constexpr int      kDraftHeadRows         = kDraftCommonRows + kVocabSize - kDraftTailStart;
 inline constexpr float    kRmsEps                = 1e-6f;         // ALL norms in qwen4exp & dflash2 use plain * w (1+w already baked!)
 
 // 4-Stream Gated Hyper-Connections (wraps EVERY sublayer + output_hc)

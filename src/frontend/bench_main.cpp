@@ -19,6 +19,7 @@
 // ============================================================================
 
 #include "sf_engine.hpp"
+#include "draft_hints.hpp"
 #include "sf_pack.hpp"
 #include "sf_paths.hpp"
 #include "sf_tokenizer.hpp"
@@ -453,12 +454,12 @@ void print_usage(const char* prog) {
         "  --drafter <mode>            hybrid|dflash2|suffix|mtp|none (default: hybrid)\n"
         "  --spec <nodes>              Speculative tree M-budget (default: 24)\n"
         "  --scalar-order              Use the original single-row FP32 decode reductions\n"
-        "  --two-block-df              Try a second block on confident greedy drafts (opt-in)\n"
+        "  --two-block-df              Try a second block on confident greedy drafts (default)\n"
         "  --no-two-block-df           Disable adaptive second draft block\n"
         "  --spec-chain <depth>        Max speculative chain depth (default: 24)\n"
         "  --max-running <slots>       Engine max_running slots (default: 64)\n"
         "  --kv <int8|fp8|bf16>        KV cache dtype (default: int8)\n"
-        "  --kv-pool-tokens <tokens>   KV pool capacity in tokens (default: 131072)\n"
+        "  --kv-pool-tokens <tokens>   KV pool capacity in tokens (default: max-context)\n"
         "  --max-context <tokens>      Max sequence length (default: 1048576)\n"
         "  --json-out <file>           Save structured JSON report to file\n"
         "  --help, -h                  Show this help message\n",
@@ -889,12 +890,15 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------
     if (want_decode) {
         sf::json::Value dec_arr = sf::json::Value::array();
+        const auto literals = sf::build_sam_literals(tokenizer);
         for (const auto& fx : fixtures) {
             engine.clear_prefix_cache();
             std::vector<int32_t> prompt_ids = encode_chat_prompt(tokenizer, fx.prompt, fx.reasoning_effort);
 
             sf::GenerateRequest greq{};
             greq.prompt_tokens = std::move(prompt_ids);
+            greq.sam_literals = literals;
+            greq.prediction_tokens = sf::edit_prediction(tokenizer, fx.prompt);
             greq.max_new_tokens = fx.max_tokens;
             greq.stop_token_ids = {sf::kImEndId, sf::kEndOfTextId};
             greq.sampling.temperature = 0.0f;

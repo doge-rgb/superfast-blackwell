@@ -178,6 +178,7 @@ struct AttnStatePool {
 
     // Owned device allocations for clean teardown
     std::vector<void*>          allocs;
+    size_t                      allocated_bytes = 0;
 };
 
 // Host helper (implemented in sf_attn_pool.cu): ensures logical pages [p_begin, p_end) of `slot`

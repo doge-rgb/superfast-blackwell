@@ -15,6 +15,7 @@
 #include "sf_engine.hpp"
 #include "../src/engine/gumbel_sampler.cuh"
 #include "../src/engine/suffix_automaton.hpp"
+#include "../src/engine/edit_drafter.hpp"
 #include "../src/engine/tree_planner.hpp"
 
 #include <cuda_runtime.h>
@@ -37,6 +38,103 @@
     } while (0)
 
 namespace {
+
+void test_edit_drafters() {
+    using sf::TreePlanner;
+    const auto edit = sf::fenced_edit_draft(
+        "Rename 'old' -> 'new' and `new` to `better`.\n\n```cpp\nold(old_name, new);\n```");
+    assert(edit == "```cpp\nnew(old_name, better);\n```");
+    assert(sf::fenced_edit_draft("```py\nx=2\n```\nRename 'x' to 'y'") == "```py\ny=2\n```");
+    assert(sf::fenced_edit_draft("Rename anything\n```py\nf(x)\n```").empty());
+    assert(sf::fenced_edit_draft("Rename 'x' to 'y'\n```py\nx = 1").empty());
+    assert(sf::fenced_edit_draft("Rename 'x' to 'y'\n```py\nxx = 1\n```").empty());
+
+    sf::CopyPredictionDrafter copy;
+    std::vector<int32_t> source(96);
+    for (int i = 0; i < 96; ++i) source[i] = 10 + i;
+    const int32_t anchor = source[3];
+    copy.add_source_tokens(source.data(), source.size());
+    copy.set_prediction({anchor, 9, sf::kVocabSize}, anchor);
+    assert(!copy.predicted());
+    copy.set_prediction({anchor + 1, 9}, anchor);
+    assert(!copy.predicted());
+    copy.set_prediction({anchor, 9, 10, 11}, anchor);
+    assert(copy.propose_copy(&anchor, 1, 2) == std::vector<int32_t>({9, 10}));
+    const int32_t mismatch[] = {9, 42};
+    copy.add_source_tokens(mismatch, 2);
+    assert(!copy.predicted());
+
+    // A full hit widens even when the verifier contributed a bonus token.
+    int cursor = 4;
+    for (int width : {8, 16, 31}) {
+        auto chain = copy.propose_copy(source.data(), cursor);
+        assert(int(chain.size()) == width && chain[0] == source[cursor]);
+        const auto pl = TreePlanner::build_copy_chain(source[cursor - 1], 111, chain);
+        assert(pl.num_nodes == width + 1 && pl.max_depth == width);
+        assert(pl.positions[width] == 111 + width && pl.active_row[width]);
+        assert(pl.tree_anc_mask[width] == (1ULL << (width + 1)) - 1);
+        for (int stop = 0; stop <= width; ++stop) {
+            int32_t picks[sf::kMaxSpecTreeNodes]{};
+            std::copy_n(chain.data(), stop, picks);
+            picks[stop] = 987;
+            const auto out = TreePlanner::verify_tree_picks(pl, picks);
+            assert(out.num_accepted_tokens == stop + 1 && out.emitted_tokens[stop] == 987);
+            assert(out.emitted_sources[stop] == sf::TokenSource::Target);
+        }
+        copy.record_outcome(width, width);
+        cursor += width + 1;
+    }
+    assert(TreePlanner::build_copy_chain(1, 0, {2, -1}).num_nodes == 1);
+    assert(TreePlanner::build_copy_chain(1, 0, std::vector<int32_t>(32, 1)).num_nodes == 1);
+
+    // Learn a one-token correction after four hits, resume at the next
+    // source token, and apply it to a later occurrence of the identifier.
+    copy.reset();
+    source[24] = source[8];
+    copy.add_source_tokens(source.data(), source.size());
+    const auto first = copy.propose_copy(source.data(), 4);
+    assert(first.size() == 8);
+    copy.record_outcome(8, 4);
+    const int32_t accepted[] = {14, 15, 16, 17, 777};
+    copy.add_source_tokens(accepted, 5);
+    assert(copy.resumed());
+    auto resume = copy.propose_copy(accepted, 5);
+    assert(resume.size() == 8 && resume[0] == source[9]);
+    copy.record_outcome(8, 8);
+    copy.add_source_tokens(source.data() + 9, 9);
+    auto repeated = copy.continuation(source.data() + 20, 4, 2);
+    assert(repeated == std::vector<int32_t>({777, source[25]}));
+    copy.reset();
+    assert(copy.continuation(source.data() + 20, 4, 2).empty());
+
+    // Identifiers change while syntax stays fixed. The skeleton stops at
+    // an unseen identifier.
+    sf::SkeletonSamIndex sam;
+    std::vector<uint8_t> literal(100, 1);
+    literal[90] = literal[91] = literal[92] = 0;
+    const int32_t text[] = {1, 90, 2, 90, 3, 4, 90, 5, 6, 92, 1, 91, 2, 91, 3};
+    sam.append(text, 9, literal);
+    sam.append(text, std::size(text), literal);
+    const auto chain = sam.extend_chain(text, std::size(text), literal, 31);
+    assert(chain == std::vector<int32_t>({4, 91, 5, 6}));
+
+    sf::TargetLogitRecycler hints;
+    hints.record(3, 4, 42);
+    assert(hints.lookup(3, 4) == 42 && hints.lookup(2, 4) < 0);
+    auto plan = TreePlanner::build_copy_chain(3, 10, {4});
+    assert(TreePlanner::extend_chain(plan, hints.lookup(3, 4)));
+    const int32_t picks[] = {4, 43, 44};
+    const auto out = TreePlanner::verify_tree_picks(plan, picks);
+    assert(out.num_accepted_tokens == 2 && out.emitted_tokens[1] == 43);
+
+    sf::NeuralAcceptance recent;
+    assert(!recent.extend(1.0f));
+    for (int i = 0; i < 3; ++i) recent.observe(7, 7);
+    assert(recent.extend(0.48f) && !recent.extend(0.47f));
+    recent.observe(0, 7);
+    assert(!recent.extend(1.0f));
+    std::printf("[PASS] Copy, correction, skeleton, recycler and two-block gating\n");
+}
 
 void test_suffix_automaton() {
     sf::SuffixAutomaton sa(3, 64, 8192);
@@ -772,6 +870,7 @@ void test_stochastic_spec0_vs_tree_trajectory_identity() {
 } // namespace
 
 int main() {
+    test_edit_drafters();
     test_suffix_automaton();
     test_tree_planner();
     test_gpu_gumbel_sampler_exactness();

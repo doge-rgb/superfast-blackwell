@@ -31,7 +31,7 @@
 namespace sf {
 
 struct SuffixBranchProposal {
-    static constexpr int kMaxTokens = 28;
+    static constexpr int kMaxTokens = 31;
     int32_t tokens[kMaxTokens]{};
     int     length       = 0;    // Number of proposed tokens (1..kMaxTokens)
     int     match_len    = 0;    // Matched context suffix length (>= min_match)
@@ -47,6 +47,9 @@ public:
     static constexpr int    kOrderMid   = 6;
     static constexpr int    kOrderLong  = 12;
     static constexpr size_t kInitCap    = 4096; // Power of 2
+    // A 1M prompt can outgrow the bounded per-slot index. Limit search
+    // cost even when every entry is occupied. Matches are advisory.
+    static constexpr size_t kMaxProbes  = 32;
 
     explicit SuffixAutomaton(int min_match = 3, int max_match = 64, size_t max_tokens = 131072)
         : min_match_(std::max(3, min_match)),
@@ -426,7 +429,7 @@ private:
 
     Slot* find_slot(int tbl, uint64_t key, bool insert) {
         auto& table = tables_[tbl];
-        for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
+        for (size_t i = key & mask_, probes = 0; probes < kMaxProbes; i = (i + 1) & mask_, ++probes) {
             Slot& s = table[i];
             if (s.key == key) return &s;
             if (s.key == 0) {
@@ -437,12 +440,18 @@ private:
                 return &s;
             }
         }
-        return nullptr;
+        // Eviction preserves the probe chain and lets new tokens enter
+        // a saturated table. The home slot is already on the dirty list.
+        if (!insert) return nullptr;
+        Slot& victim = table[key & mask_];
+        victim = Slot{};
+        victim.key = key;
+        return &victim;
     }
 
     const Slot* find_slot_ro(int tbl, uint64_t key) const noexcept {
         const auto& table = tables_[tbl];
-        for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
+        for (size_t i = key & mask_, probes = 0; probes < kMaxProbes; i = (i + 1) & mask_, ++probes) {
             const Slot& s = table[i];
             if (s.key == key) return &s;
             if (s.key == 0) return nullptr;

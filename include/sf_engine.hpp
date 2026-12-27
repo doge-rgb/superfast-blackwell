@@ -44,7 +44,7 @@ struct EngineConfig {
 
     int32_t     max_context        = 1048576; // Max logical sequence length (up to 1M)
     int32_t     max_running        = 32;      // Concurrent active slots (C = 1..64)
-    int32_t     kv_pool_tokens     = 131072;  // Total physical KV tokens across paged pool (0 = auto)
+    int32_t     kv_pool_tokens     = 0;       // Shared physical tokens (0 = max_context)
     int32_t     page_size          = 64;      // KV page / prefix-cache block granularity (tokens)
     std::string kv_dtype           = "int8";  // "int8" (default), "fp8", or "bf16"
 
@@ -52,7 +52,7 @@ struct EngineConfig {
     int32_t     spec_tree_budget   = 24;      // Verify tree M-budget per C=1 step (0=off, 8, 16, 24, 32)
     int32_t     spec_max_chain     = 24;      // Max speculative tree depth (DFlash2 + Suffix / 2-block chain)
     bool        scalar_order       = false;    // Preserve the original M=1 reductions across decode widths
-    bool        allow_two_block_df = false;    // Adaptive 2-block DFlash2 chaining on high-confidence chains
+    bool        allow_two_block_df = true;     // Adaptive 2-block DFlash2 chaining on high-confidence chains
 
     bool        enable_cuda_graphs = true;    // Capture full 40-layer target & 5-layer DFlash2 CUDA graphs
     bool        warmup_graphs      = true;    // Pre-capture canonical M={1,8,16,24,32,64} graphs on load
@@ -122,6 +122,14 @@ struct GenerateRequest {
     SamplingParams        sampling{};
     StreamCallback        stream_cb       = nullptr; // Full TokenEvent callback (if set)
     SimpleTokenCallback   on_token        = nullptr; // Lightweight bool(int32_t token_id) callback (if set)
+
+    // Optional token boundary between a document and a short last paragraph.
+    // Checkpoints still require an exact token-by-token match on reuse.
+    int32_t document_end = -1;
+
+    // Optional proposal metadata only. Neither enters the prompt or target KV.
+    std::vector<int32_t> prediction_tokens;
+    std::shared_ptr<const std::vector<uint8_t>> sam_literals;
 };
 
 // Detailed per-request result & performance telemetry

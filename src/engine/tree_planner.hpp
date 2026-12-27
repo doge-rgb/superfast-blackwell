@@ -297,6 +297,38 @@ public:
         return plan;
     }
 
+    // Append only to a linear proposal. A fresh target row is always needed,
+    // including when the token came from a previous (possibly rejected) row.
+    static bool extend_chain(SpecTreePlan& plan, int32_t token) noexcept {
+        const int m = plan.num_nodes;
+        if (m >= kMaxSpecTreeNodes || m != plan.max_depth + 1 ||
+            static_cast<uint32_t>(token) >= kVocabSize) return false;
+        plan.tokens[m] = token;
+        plan.positions[m] = plan.positions[0] + m;
+        plan.parent_row[m] = m - 1;
+        plan.depth[m] = m;
+        plan.tree_anc_mask[m] = (1ULL << (m + 1)) - 1;
+        plan.active_row[m] = 1u;
+        plan.source[m] = TokenSource::Suffix;
+        plan.reach_prob[m] = plan.reach_prob[m - 1] * 0.96f;
+        plan.expected_tokens += plan.reach_prob[m];
+        plan.primary_depth = plan.max_depth = m;
+        plan.bucket_m = next_graph_bucket(++plan.num_nodes);
+        for (int i = plan.num_nodes; i < plan.bucket_m; ++i) {
+            plan.positions[i] = plan.parent_row[i] = -1;
+            plan.tree_anc_mask[i] = 1ULL << i;
+        }
+        return true;
+    }
+
+    static SpecTreePlan build_copy_chain(int32_t anchor, int32_t pos,
+                                         const std::vector<int32_t>& tokens) noexcept {
+        auto plan = build_single_token(anchor, pos);
+        for (int32_t t : tokens)
+            if (!extend_chain(plan, t)) return build_single_token(anchor, pos);
+        return plan;
+    }
+
     // Build optimal hybrid multi-branch speculative tree combining:
     //   - DFlash2 bilinear lattice (or 1D primary path + top-k candidates)
     //   - SuffixAutomaton direct multi-branch proposals
@@ -583,7 +615,13 @@ public:
 
         // Fixed-width chain mode keeps all seven proposals. Adaptive budgets
         // may spend a late, unlikely row on a much stronger early alternative.
-        const bool pin_chain = full_block && budget == kDfBlockSize;
+        constexpr int two_horizons = 2 * (kDfBlockSize - 1);
+        // The second lattice is generated only for a reliable first block.
+        // Preserve the conditioned path across the join, then spend any
+        // remaining rows on alternatives.
+        const bool extended = full_block && df2->num_positions >= two_horizons &&
+                              budget > two_horizons && max_depth_allowed >= two_horizons;
+        const bool pin_chain = full_block && (budget == kDfBlockSize || extended);
 
         // 2. Best-first expansion up to the node budget
         while (plan.num_nodes < budget && frontier_n > 0) {
@@ -733,6 +771,7 @@ public:
             if (b > next_graph_bucket(budget)) break;
             if (!calibrated && n_take != std::min(plan.num_nodes, b)) continue;
             if (pin_chain && b < kDfBlockSize) continue;
+            if (extended && n_take < two_horizons + 1) continue;
             const double ev_toks = cum_ev[n_take];
             double v_cost = costs.verify_cost_ms(calibrated ? 8 : b);
             if (calibrated) {

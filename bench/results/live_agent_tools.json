@@ -8,51 +8,51 @@
     },
     "messages": {
       "passed": true,
-      "seconds": 0.552
+      "seconds": 0.659
     },
     "messages_stream": {
       "passed": true,
-      "seconds": 0.321
+      "seconds": 0.336
     },
     "thinking": {
       "passed": true,
-      "seconds": 0.676
+      "seconds": 0.695
     },
     "parallel": {
       "passed": true,
-      "seconds": 1.412
+      "seconds": 1.619
     },
     "edit": {
       "passed": true,
-      "seconds": 0.318
+      "seconds": 0.376
     },
     "typed": {
       "passed": true,
-      "seconds": 1.148
+      "seconds": 1.112
     },
     "chat": {
       "passed": true,
-      "seconds": 0.502
+      "seconds": 0.493
     },
     "chat_stream": {
       "passed": true,
-      "seconds": 0.267
+      "seconds": 0.293
     },
     "responses": {
       "passed": true,
-      "seconds": 0.288
+      "seconds": 0.314
     },
     "apply_patch": {
       "passed": true,
-      "seconds": 0.462
+      "seconds": 0.613
     },
     "claude": {
       "passed": true,
-      "seconds": 2.323
+      "seconds": 2.996
     },
     "codex": {
       "passed": true,
-      "seconds": 5.997
+      "seconds": 5.131
     }
   }
 }

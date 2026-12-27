@@ -29,6 +29,7 @@ void* pool_alloc(AttnStatePool* pool, size_t bytes, std::string& err, const char
     }
     cudaMemset(ptr, 0, aligned);
     pool->allocs.push_back(ptr);
+    pool->allocated_bytes += aligned;
     return ptr;
 }
 
@@ -319,6 +320,10 @@ __global__ void __launch_bounds__(256) commit_qsa_kv_and_indexer_kernel(
 // ============================================================================
 // Host COW Page Allocator Implementation
 // ============================================================================
+size_t attn_pool_allocated_bytes(const AttnStatePool* pool) noexcept {
+    return pool ? pool->allocated_bytes : 0;
+}
+
 int64_t attn_pool_capacity_tokens(const AttnStatePool* pool) noexcept {
     return pool ? static_cast<int64_t>(pool->view.num_phys_pages) * kKvPageSize : 0;
 }
@@ -411,37 +416,15 @@ bool attn_pool_create(const AttnPoolConfig& cfg, AttnStatePool** out_pool, std::
     pv.kv_precision       = cfg.kv_precision;
     pv.max_blocks_per_slot = (cfg.max_context + kQsaIdxBlock - 1) / kQsaIdxBlock + 2;
 
-    // Determine physical page pool capacity:
-    //   - Small/medium test or single-slot pools allocate exact `max_slots * max_pages_per_slot`.
-    //   - Large multi-slot 1M-context configs cap physical pages intelligently to unified RAM headroom!
+    // Share one token budget across active slots and prefix snapshots. Two
+    // pages per idle slot and extra COW tails must not reduce that budget.
     const size_t page_rows = static_cast<size_t>(kNumQsaLayers) * kQsaKvHeads * kKvPageSize;
-    const size_t bytes_per_phys_page =
-        (cfg.kv_precision == KvPrecision::BF16)
-            ? (2 * page_rows * kQsaHeadDim * sizeof(uint16_t) +
-               static_cast<size_t>(kNumQsaLayers) * kQsaIdxBlocksPerPage * kQsaIdxKeyDim * sizeof(float))
-            : (2 * page_rows * kQsaHeadDim * sizeof(uint8_t) +
-               2 * page_rows * kKvScaleGroups * sizeof(uint16_t) +
-               static_cast<size_t>(kNumQsaLayers) * kQsaIdxBlocksPerPage * kQsaIdxKeyDim * sizeof(float));
-
+    const int64_t tokens = cfg.kv_pool_tokens > 0 ? cfg.kv_pool_tokens : std::min(cfg.max_context, 1048576);
+    const int64_t target_pages = (std::max<int64_t>(tokens, 65536) + kKvPageSize - 1) /
+                                 kKvPageSize + 2LL * cfg.max_slots + 256;
     const int64_t want_all_pages = static_cast<int64_t>(cfg.max_slots) * pv.max_pages_per_slot;
-    int64_t cap_pages = want_all_pages;
-    // Cap default multi-slot physical pool to 4096 pages (262,144 tokens = ~2.9 GiB in INT8/FP8)
-    // unless a single-slot long-context run explicitly asks for up to 1M tokens (16,384 pages = ~11.8 GiB).
-    const int64_t sensible_max_pages = (cfg.max_slots <= 2) ? 16384 : 4096;
-    if (cap_pages > sensible_max_pages) {
-        cap_pages = sensible_max_pages;
-    }
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (2ULL << 30)) {
-        const size_t fixed_est =
-            static_cast<size_t>(cfg.max_slots) * (64ULL << 20) + (256ULL << 20);
-        if (free_b > fixed_est + (1ULL << 30)) {
-            const int64_t max_mem_pages =
-                static_cast<int64_t>((free_b - fixed_est - (1ULL << 30)) / bytes_per_phys_page);
-            cap_pages = std::min<int64_t>(cap_pages, std::max<int64_t>(cfg.max_slots * 4, max_mem_pages));
-        }
-    }
-    pv.num_phys_pages = static_cast<int>(std::max<int64_t>(cfg.max_slots * 2, cap_pages));
+    // Allocation failure is a startup error. Never silently truncate the advertised pool.
+    pv.num_phys_pages = static_cast<int>(std::min(want_all_pages, target_pages));
 
     // Allocate core per-slot & paged buffers
     pv.d_slot_seq_len = static_cast<int32_t*>(
@@ -594,11 +577,11 @@ bool attn_pool_create(const AttnPoolConfig& cfg, AttnStatePool** out_pool, std::
     }
 
     // If all slots' full logical ranges fit in physical pages, pre-map 100% of every slot right away!
-    // Otherwise pre-map a generous initial floor per slot (e.g. up to half the pool divided across slots).
+    // Otherwise an idle slot holds just two pages, regardless of pool size.
     if (static_cast<int64_t>(cfg.max_slots) * pv.max_pages_per_slot <= pv.num_phys_pages) {
         pool->initial_floor_pages = pv.max_pages_per_slot;
     } else {
-        pool->initial_floor_pages = std::min(pv.max_pages_per_slot, std::max(2, pv.num_phys_pages / (cfg.max_slots * 2)));
+        pool->initial_floor_pages = std::min(pv.max_pages_per_slot, 2);
     }
 
     for (int s = 0; s < cfg.max_slots; ++s) {

@@ -11,6 +11,7 @@
 //        achieving < 1e-5 FP32 accuracy AND > 30,000+ tok/s throughput!
 // ============================================================================
 
+#include "sf_pdl.cuh"
 #include "sf_attn_internal.cuh"
 #include "../gemm/sf_q6_prefill.cuh"
 #include "../../src/engine/engine_kernels.cuh"
@@ -29,9 +30,9 @@ namespace {
 // ============================================================================
 
 // 1a. Fused BF16 `ssm_alpha [32, 2048]` + `ssm_beta [32, 2048]` GEMV/GEMM + Gate/Beta Epilogue
-//     Grid = (2 * kGdnVHeads, ceil(M/8)), 256 threads per block, one warp per row.
-__global__ void __launch_bounds__(256) gdn_ab_verify_kernel(
-    AttnPoolDeviceView pv,
+// One warp per token. Four warps read the same BF16 row through the read-only cache.
+__device__ __forceinline__ void gdn_ab_verify_block(
+    const AttnPoolDeviceView& pv,
     int gdn_layer_idx,
     const uint16_t* __restrict__ w_alpha, // [32, 2048] BF16
     const uint16_t* __restrict__ w_beta,  // [32, 2048] BF16
@@ -40,29 +41,23 @@ __global__ void __launch_bounds__(256) gdn_ab_verify_kernel(
     const float* __restrict__ d_mixed,    // [M, 2048] F32
     float* __restrict__ d_gate_out,       // [M, 32] F32
     float* __restrict__ d_beta_out,       // [M, 32] F32
-    VerifyTreeMeta meta
+    const VerifyTreeMeta& meta,
+    int tile
 ) {
-    __shared__ uint4 sm_w[kHiddenSize / 8]; // 256 * 16B = 4 KiB
-
     const int row_idx = blockIdx.x; // 0..63
     const bool is_b   = (row_idx >= kGdnVHeads);
     const int vh      = is_b ? (row_idx - kGdnVHeads) : row_idx;
     const int tid     = threadIdx.x;
-    const int warp    = tid >> 5;   // 0..7
+    const int warp    = tid >> 5;   // 0..3
     const int lane    = tid & 31;
 
-    // Each CTA shares one BF16 weight row across eight tokens.
     const uint4* w_src = reinterpret_cast<const uint4*>(
         (is_b ? w_beta : w_alpha) + static_cast<size_t>(vh) * kHiddenSize);
-    if (tid < kHiddenSize / 8) {
-        sm_w[tid] = __ldg(w_src + tid);
-    }
-    __syncthreads();
-
     const float dt = dt_bias ? dt_bias[vh] : 0.0f;
     const float sa = ssm_a ? ssm_a[vh] : -1.0f;
 
-    for (int m = 8 * blockIdx.y + warp; m < meta.M; m += 8 * gridDim.y) {
+    const int m = 4 * tile + warp;
+    if (m < meta.M) {
         int slot_m = 0, pos_m = -1, parent_m = -1, past_len_m = 0;
         uint64_t tmask = 0ULL;
         const bool active = resolve_tree_row(meta, pv, m, slot_m, pos_m, tmask, parent_m, past_len_m);
@@ -71,14 +66,14 @@ __global__ void __launch_bounds__(256) gdn_ab_verify_kernel(
                 if (is_b) d_beta_out[static_cast<size_t>(m) * kGdnVHeads + vh] = 0.0f;
                 else      d_gate_out[static_cast<size_t>(m) * kGdnVHeads + vh] = 0.0f;
             }
-            continue;
+            return;
         }
 
         const float4* x4 = reinterpret_cast<const float4*>(d_mixed + static_cast<size_t>(m) * kHiddenSize);
         float acc = 0.0f;
         #pragma unroll
         for (int j = lane; j < kHiddenSize / 8; j += 32) {
-            const uint4 wv   = sm_w[j];
+            const uint4 wv   = __ldg(w_src + j);
             const float4 xa  = x4[2 * j];
             const float4 xb  = x4[2 * j + 1];
             acc = fmaf(__uint_as_float(wv.x << 16),       xa.x, acc);
@@ -112,7 +107,9 @@ __global__ void __launch_bounds__(256) gdn_ab_verify_kernel(
 }
 
 // 1b. Fused Tree-Aware / Batch-Aware Causal Conv1D(4) + SiLU + L2-Norm(q, k)
-//     Grid = (64 = 8192 / 128: [0..15] q heads, [16..31] k heads, [32..63] v heads), Block = 128 threads!
+//     Grid x maps 64 blocks to Q, K and V heads. The tail of grid y
+//     computes the independent gate and beta projections. The next
+//     kernel is the first consumer of either result.
 //     - Reads `d_qkv [M, 8192]` and committed `d_gdn_conv [slot, gdn_l, 3, 8192]`
 //     - Computes exact causal 4-tap conv along `parent_m` chain + SiLU on ALL 8,192 channels
 //     - Applies exact L2-Norm (`rsqrt(sum(y^2) + 1e-6)`, NO `/128`!) on `q` and `k` (`blockIdx.x < 32`)
@@ -126,8 +123,27 @@ __global__ void __launch_bounds__(128) gdn_tree_conv_l2_kernel(
     float* __restrict__ d_qn_out,       // [M, 16, 128] F32
     float* __restrict__ d_kn_out,       // [M, 16, 128] F32 (points to d_spec_gdn_kn[gdn_l])
     float* __restrict__ d_v_out,        // [M, 32, 128] F32 (points to d_spec_gdn_v[gdn_l])
-    VerifyTreeMeta meta
+    VerifyTreeMeta meta,
+    const uint16_t* __restrict__ w_alpha,
+    const uint16_t* __restrict__ w_beta,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ d_mixed,
+    float* __restrict__ d_gate,
+    float* __restrict__ d_beta
 ) {
+    pdl_wait();
+    pdl_launch_dependents();
+    static_assert(2 * kGdnVHeads == kGdnConvChannels / kGdnStateSize);
+    const int tiles = (meta.M + 3) / 4;
+    const int conv_rows = gridDim.y - tiles;
+    const int row = blockIdx.y;
+    if (row >= conv_rows) {
+        gdn_ab_verify_block(pv, gdn_layer_idx, w_alpha, w_beta, dt_bias,
+                            ssm_a, d_mixed, d_gate, d_beta, meta, row - conv_rows);
+        return;
+    }
+
     const int blk  = blockIdx.x;  // 0..63
     const int d    = threadIdx.x; // 0..127
     const int ch   = blk * kGdnStateSize + d;
@@ -151,7 +167,7 @@ __global__ void __launch_bounds__(128) gdn_tree_conv_l2_kernel(
 
     // All speculative rows read the original history and the same immutable
     // parent table. Non-speculative updates stay in one CTA per channel block.
-    for (int m = blockIdx.y; m < M; m += gridDim.y) {
+    for (int m = row; m < M; m += conv_rows) {
         const float x_cur = sm_act[m] ? d_qkv[static_cast<size_t>(m) * kGdnConvChannels + ch] : 0.0f;
         if (meta.speculative && !(meta.commit_gdn_root && meta.independent_roots) && m < pv.max_tree_nodes) {
             pv.d_spec_gdn_qkv[(static_cast<size_t>(gdn_layer_idx) * pv.max_tree_nodes + m) * kGdnConvChannels + ch] =
@@ -271,6 +287,8 @@ __global__ void __launch_bounds__(32) gdn_verify_terms_kernel(
     const float* __restrict__ gate, const float* __restrict__ beta,
     GdnVerifyTerms<Rows>* __restrict__ terms
 ) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int vh = blockIdx.x;
     const int m = blockIdx.y;
     const int lane = threadIdx.x;
@@ -315,6 +333,8 @@ __global__ void __launch_bounds__(128) gdn_verify_stripe_kernel(
     const float* __restrict__ v, const GdnVerifyTerms<Rows>* __restrict__ terms,
     float* __restrict__ out
 ) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ float4 keys[Rows][32], queries[Rows][32];
     __shared__ float4 coeff[Rows];
     __shared__ float values[Rows][32];
@@ -422,6 +442,8 @@ __global__ void __launch_bounds__(128) gdn_verify_norm_kernel(
     const GdnVerifyTerms<Rows>* __restrict__ terms, const float* __restrict__ z,
     const float* __restrict__ norm, float* __restrict__ out
 ) {
+    const float gamma = norm ? __ldg(norm + threadIdx.x) : 1.0f;
+    pdl_wait();
     const int m = blockIdx.y;
     const int col = threadIdx.x;
     const int i = (m * kGdnVHeads + blockIdx.x) * kGdnStateSize + col;
@@ -430,7 +452,6 @@ __global__ void __launch_bounds__(128) gdn_verify_norm_kernel(
         return;
     }
     const float y = out[i];
-    const float gamma = norm ? norm[col] : 1.0f;
     const float sigmoid = 1.0f / (1.0f + expf(-z[i]));
     const float partial = warp_sum_f32(y * y);
     __shared__ float sums[4];
@@ -446,10 +467,10 @@ void gdn_verify_short(const AttnPoolDeviceView& pv, int layer, const VerifyTreeM
                       const float* z, const float* norm, float* out, cudaStream_t stream) {
     auto* terms = static_cast<GdnVerifyTerms<Rows>*>(pv.d_scratch_gdn_chunk);
     const dim3 grid(kGdnVHeads, meta.M);
-    gdn_verify_terms_kernel<<<grid, 32, 0, stream>>>(pv, meta, q, k, gate, beta, terms);
-    gdn_verify_stripe_kernel<<<4 * kGdnVHeads, 128, 0, stream>>>(
+    launch_pdl(grid, 32, stream, gdn_verify_terms_kernel<Rows>, pv, meta, q, k, gate, beta, terms);
+    launch_pdl(4 * kGdnVHeads, 128, stream, gdn_verify_stripe_kernel<Rows>,
         pv.d_gdn_state, layer, meta.M, meta.commit_gdn_root, q, k, v, terms, out);
-    gdn_verify_norm_kernel<<<grid, 128, 0, stream>>>(terms, z, norm, out);
+    launch_pdl(grid, 128, stream, gdn_verify_norm_kernel<Rows>, terms, z, norm, out);
 }
 
 // 1c. Unified 512-Thread Gated DeltaNet Recurrence + Per-Head RMSNorm * ssm_norm * sigmoid(z) Kernel!
@@ -1573,23 +1594,15 @@ void launch_gdn_recurrent(
         ? (pv.d_spec_gdn_v + static_cast<size_t>(gdn_layer_idx) * mt * kGdnVHeads * kGdnStateSize)
         : (pv.d_scratch_q + static_cast<size_t>(pv.max_work_rows) * 2 * kGdnKHeads * kGdnStateSize);
 
-    // 1. Alpha & Beta projections + gate/beta epilogue
-    gdn_ab_verify_kernel<<<dim3(2 * kGdnVHeads, (meta.M + 7) / 8), 256, 0, stream>>>(
-        pv,
-        gdn_layer_idx,
+    // 1–2. Schedule convolution and gate projections in the same grid.
+    // Rows that write shared history must still run in sequence.
+    const int conv_rows = meta.speculative ? std::min(meta.M, kMaxTreeNodes) : 1;
+    const dim3 grid_prepare(kGdnConvChannels / kGdnStateSize, conv_rows + (meta.M + 3) / 4);
+    gdn_tree_conv_l2_kernel<<<grid_prepare, kGdnStateSize, 0, stream>>>(
+        pv, gdn_layer_idx, w.ssm_conv1d, d_qkv, d_qn, d_kn, d_v, meta,
         static_cast<const uint16_t*>(w.ssm_alpha.data),
         static_cast<const uint16_t*>(w.ssm_beta.data),
-        w.ssm_dt_bias,
-        w.ssm_a,
-        d_mixed,
-        d_gate,
-        d_beta,
-        meta);
-
-    // 2. Tree-aware / batch-aware causal conv1d(4) + SiLU + L2-norm(q, k)
-    const unsigned conv_rows = meta.speculative ? std::min(meta.M, kMaxTreeNodes) : 1;
-    gdn_tree_conv_l2_kernel<<<dim3(kGdnConvChannels / kGdnStateSize, conv_rows), kGdnStateSize, 0, stream>>>(
-        pv, gdn_layer_idx, w.ssm_conv1d, d_qkv, d_qn, d_kn, d_v, meta);
+        w.ssm_dt_bias, w.ssm_a, d_mixed, d_gate, d_beta);
 
     // 3. Short speculative trees share per-row coefficients across stripes.
     if (meta.speculative && !meta.independent_roots && meta.M >= 2 && meta.M <= 32 &&

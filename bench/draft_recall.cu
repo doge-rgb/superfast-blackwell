@@ -27,7 +27,7 @@ void download(std::vector<T>& host, const T* src, cudaStream_t stream) {
 
 void measure_draft_recall(const LinearWeight& head, const float* x,
                           int32_t* ids, float* lp, int M, int K,
-                          const GemmWeightCache* cache, void* workspace, cudaStream_t stream) {
+                          const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool compact) {
     if (!cache || !cache->find_draft_head(head.data) || !cache->find_q80(head.data) ||
         M != 7 || K != 16 || head.rows != kVocabSize) {
         std::fprintf(stderr, "Expected screened Q8_0 head, seven draft rows and Top-16\n");
@@ -37,7 +37,7 @@ void measure_draft_recall(const LinearWeight& head, const float* x,
     static thread_local unsigned ordinal = 0;
     const unsigned n = ordinal++;
     auto propose = [&](const GemmWeightCache* view) {
-        launch_lm_head_topk_logprobs(head, x, ids, lp, M, K, view, workspace, stream);
+        launch_lm_head_topk_logprobs(head, x, ids, lp, M, K, view, workspace, stream, compact);
     };
     if (n % 8 != 0) {
         propose(cache);

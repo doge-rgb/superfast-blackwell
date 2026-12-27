@@ -123,7 +123,8 @@ void launch_gather_df2_commit_taps(const float* d_src_taps, const int32_t* d_acc
 
 // Emit full 40-layer `qwen4exp` decode / speculative-tree verify forward pass for static bucket `M` (`1..64`).
 // 100% CUDA-Graph capturable! All dynamic inputs are read from fixed device pointers in `buf`.
-void emit_target_decode_forward(
+// Set capture only when constructing a graph. Any dependency error invalidates that graph.
+cudaError_t emit_target_decode_forward(
     const ModelWeights& weights,
     const kernels::GemmWeightCache* gemm_cache,
     void* gemm_ws,
@@ -134,7 +135,8 @@ void emit_target_decode_forward(
     bool record_df2_taps,
     cudaStream_t stream,
     bool independent_roots = false,
-    bool scalar_order = false
+    bool scalar_order = false,
+    bool capture = false
 );
 
 // Emit full 40-layer `qwen4exp` chunked prefill forward pass (`chunk_len` contiguous tokens of `slot` at `pos0`).
@@ -231,7 +233,7 @@ void emit_dflash2_draft_forward(
     kernels::AttnStatePool* attn_pool,
     EngineGpuBuffers& buf,
     int slot,
-    cudaStream_t stream
+    cudaStream_t stream, bool compact = false
 );
 
 } // namespace sf

@@ -16,6 +16,7 @@
 // ============================================================================
 
 #include "sf_server.hpp"
+#include "draft_hints.hpp"
 #include "json.hpp"
 
 #include <arpa/inet.h>
@@ -316,6 +317,8 @@ public:
           timeout_ms_(timeout_ms),
           allow_peek_(allow_peek_disconnect) {}
 
+    ~SseStreamWriter() { drain(); }
+
     bool begin_headers() noexcept {
         std::string hdr =
             "HTTP/1.1 200 OK\r\n"
@@ -329,15 +332,18 @@ public:
             hdr += "Connection: close\r\n\r\n";
         }
         ok_ = send_str(fd_, hdr, timeout_ms_);
+        if (ok_) {
+            try {
+                writer_ = std::thread([this] { write_loop(); });
+            } catch (const std::system_error&) {
+                ok_ = false;
+            }
+        }
         return ok_;
     }
 
     bool write_data(std::string_view json_payload) noexcept {
         if (!ok_) return false;
-        if (allow_peek_ && (++events_ % 8 == 0) && peer_closed_read(fd_)) {
-            ok_ = false;
-            return false;
-        }
         frame_.clear();
         const size_t body_len = 6 + json_payload.size() + 2; // "data: " + payload + "\n\n"
         if (chunked_) {
@@ -354,16 +360,11 @@ public:
             frame_.append(json_payload);
             frame_.append("\n\n", 2);
         }
-        ok_ = send_str(fd_, frame_, timeout_ms_);
-        return ok_;
+        return enqueue();
     }
 
     bool write_typed_event(std::string_view event_type, std::string_view json_payload) noexcept {
         if (!ok_) return false;
-        if (allow_peek_ && (++events_ % 8 == 0) && peer_closed_read(fd_)) {
-            ok_ = false;
-            return false;
-        }
         frame_.clear();
         // "event: " + event_type + "\ndata: " + json_payload + "\n\n"
         const size_t body_len = 7 + event_type.size() + 7 + json_payload.size() + 2;
@@ -385,8 +386,7 @@ public:
             frame_.append(json_payload);
             frame_.append("\n\n", 2);
         }
-        ok_ = send_str(fd_, frame_, timeout_ms_);
-        return ok_;
+        return enqueue();
     }
 
     bool finish(bool send_done_marker = true) noexcept {
@@ -394,7 +394,8 @@ public:
         if (send_done_marker) {
             if (!write_data("[DONE]")) return false;
         }
-        if (chunked_) {
+        drain();
+        if (ok_ && chunked_) {
             ok_ = send_str(fd_, "0\r\n\r\n", timeout_ms_);
         }
         return ok_;
@@ -407,8 +408,59 @@ private:
     bool        chunked_;
     int         timeout_ms_;
     bool        allow_peek_;
-    bool        ok_     = true;
-    uint64_t    events_ = 0;
+    // A request has one producer at a time. The writer owns all socket I/O
+    // between headers and the terminating chunk. Keep stop/tool parsing on
+    // the scheduler so its immediate cancellation semantics are unchanged.
+    std::atomic<bool> ok_{true};
+    std::thread writer_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::string pending_;
+    bool closing_ = false;
+
+    bool enqueue() {
+        {
+            std::lock_guard lock(mutex_);
+            // Drop a stalled stream instead of stalling every active slot.
+            if (closing_ || pending_.size() + frame_.size() > (4u << 20)) {
+                ok_ = false;
+                return false;
+            }
+            pending_.append(frame_);
+        }
+        cv_.notify_one();
+        return ok_;
+    }
+
+    void write_loop() {
+        std::string sending;
+        unsigned batches = 0;
+        for (;;) {
+            {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, [&] { return closing_ || !pending_.empty(); });
+                if (pending_.empty()) return;
+                pending_.swap(sending);
+            }
+            if ((allow_peek_ && (++batches % 8 == 0) && peer_closed_read(fd_)) ||
+                !send_str(fd_, sending, timeout_ms_)) {
+                ok_ = false;
+                return;
+            }
+            sending.clear();
+        }
+    }
+
+    void drain() {
+        if (!writer_.joinable()) return;
+        {
+            std::lock_guard lock(mutex_);
+            closing_ = true;
+        }
+        cv_.notify_one();
+        writer_.join();
+    }
+
     std::string frame_;
 };
 
@@ -1252,6 +1304,7 @@ struct HttpServer::Impl {
     ServerConfig                  cfg;
     const Tokenizer*              tokenizer = nullptr;
     ServerBackend                 backend;
+    std::shared_ptr<const std::vector<uint8_t>> sam_literals;
 
     int                           listen_fd = -1;
     int                           epoll_fd  = -1;
@@ -1293,11 +1346,49 @@ struct HttpServer::Impl {
     mutable std::mutex            mon_mu;
     std::deque<std::shared_ptr<MonitorRecord>> monitor_ring;
     static constexpr size_t       kMonitorCapacity = 100;
+    // Exact repeats should not re-run BPE on every HTTP worker. Equal text
+    // can tokenize differently if markup was supplied as literal user text.
+    // Match segment boundaries and literal spans as well as the bytes.
+    struct Encoding {
+        std::string text;
+        std::vector<TextSpan> spans;
+        std::vector<size_t> cuts;
+        std::vector<int32_t> ids;
+    };
+    std::mutex encoding_mu;
+    std::list<Encoding> encodings;
+
+    bool encode_chat(const FormattedPrompt& prompt, std::vector<int32_t>& ids, std::string& err) {
+        if (prompt.text.size() < 4096 || prompt.text.size() > (4u << 20))
+            return Qwen4ChatFormatter::encode_formatted(*tokenizer, prompt, ids, err);
+        {
+            std::lock_guard lock(encoding_mu);
+            for (auto it = encodings.begin(); it != encodings.end(); ++it) {
+                if (it->cuts != prompt.cuts || it->text != prompt.text ||
+                    !std::equal(it->spans.begin(), it->spans.end(),
+                                prompt.plain_spans.begin(), prompt.plain_spans.end(),
+                                [](TextSpan a, TextSpan b) { return a.begin == b.begin && a.end == b.end; }))
+                    continue;
+                ids = it->ids;
+                encodings.splice(encodings.begin(), encodings, it);
+                return true;
+            }
+        }
+        if (!Qwen4ChatFormatter::encode_formatted(*tokenizer, prompt, ids, err)) return false;
+        if (ids.size() <= 1048576 && prompt.cuts.size() + prompt.plain_spans.size() <= 65536) {
+            std::lock_guard lock(encoding_mu);
+            if (encodings.size() == 4) encodings.pop_back();
+            encodings.push_front({prompt.text, prompt.plain_spans, prompt.cuts, ids});
+        }
+        return true;
+    }
+
     ResponseHistory               response_history;
 
     Impl(const ServerConfig& c, const Tokenizer* tok, ServerBackend b)
         : cfg(c), tokenizer(tok), backend(std::move(b)) {
         if (cfg.worker_threads < 4) cfg.worker_threads = 4;
+        if (tok && tok->loaded()) sam_literals = build_sam_literals(*tok);
     }
 
     void notify_wake() noexcept {
@@ -1662,6 +1753,8 @@ struct HttpServer::Impl {
         obj.set("architecture", st.architecture);
         obj.set("vocab_size", static_cast<int64_t>(tokenizer ? tokenizer->vocab_size() : st.vocab_size));
         obj.set("max_context", static_cast<int64_t>(st.max_context));
+        obj.set("kv_capacity_tokens", st.kv_capacity_tokens);
+        obj.set("kv_pages_total", static_cast<int64_t>(st.kv_pages_total));
         obj.set("max_running", static_cast<int64_t>(st.max_running));
         obj.set("in_flight", static_cast<int64_t>(in_flight.load(std::memory_order_relaxed)));
         send_json(fd, st.loaded ? 200 : 503, obj, keep_alive, cfg.socket_io_timeout_ms);
@@ -1783,6 +1876,8 @@ struct HttpServer::Impl {
         eng.set("model", cfg.model_alias);
         eng.set("loaded", st.loaded);
         eng.set("max_context", static_cast<int64_t>(st.max_context));
+        eng.set("kv_capacity_tokens", st.kv_capacity_tokens);
+        eng.set("kv_pages_total", static_cast<int64_t>(st.kv_pages_total));
         eng.set("max_running", static_cast<int64_t>(st.max_running));
         eng.set("mean_accepted_len", std::round(st.mean_accepted_len * 1000.0) / 1000.0);
 
@@ -1792,6 +1887,8 @@ struct HttpServer::Impl {
         tot.set("completion_tokens", std::max<uint64_t>(total_generated_tokens.load(std::memory_order_relaxed), st.total_generated_tokens));
 
         json::Value root = json::Value::object();
+        root.set("kv_capacity_tokens", st.kv_capacity_tokens);
+        root.set("kv_pages_total", static_cast<int64_t>(st.kv_pages_total));
         root.set("history", std::move(hist));
         root.set("hardware", std::move(hw));
         root.set("live", std::move(live));
@@ -2062,7 +2159,7 @@ struct HttpServer::Impl {
         }
 
         std::vector<int32_t> prompt_ids;
-        if (!Qwen4ChatFormatter::encode_formatted(*tokenizer, formatted, prompt_ids, ferr) || prompt_ids.empty()) {
+        if (!encode_chat(formatted, prompt_ids, ferr) || prompt_ids.empty()) {
             fail(400, ferr.empty() ? "Encoded prompt is empty" : ferr);
             return;
         }
@@ -2262,6 +2359,9 @@ struct HttpServer::Impl {
         GenerateRequest greq{};
         greq.session_id = req.get("user").as_string();
         greq.prompt_tokens = prompt_ids;
+        greq.document_end = document_boundary(*tokenizer, prompt_ids);
+        greq.sam_literals = sam_literals;
+        greq.prediction_tokens = edit_prediction(*tokenizer, formatted.text);
         greq.max_new_tokens = max_new_tokens;
         if (!ignore_eos) {
             greq.stop_token_ids = {kImEndId, kEndOfTextId};
@@ -2670,6 +2770,9 @@ struct HttpServer::Impl {
 
         GenerateRequest greq{};
         greq.prompt_tokens = prompt_ids;
+        greq.document_end = document_boundary(*tokenizer, prompt_ids);
+        greq.sam_literals = sam_literals;
+        greq.prediction_tokens = edit_prediction(*tokenizer, prompt_str);
         greq.max_new_tokens = max_new_tokens;
         if (!ignore_eos) greq.stop_token_ids = {kEndOfTextId, kImEndId};
         greq.ignore_eos = ignore_eos;
@@ -2838,7 +2941,7 @@ struct HttpServer::Impl {
         }
 
         std::vector<int32_t> prompt_ids;
-        if (!Qwen4ChatFormatter::encode_formatted(*tokenizer, formatted, prompt_ids, ferr) || prompt_ids.empty()) {
+        if (!encode_chat(formatted, prompt_ids, ferr) || prompt_ids.empty()) {
             send_openai_error(fd, 400, ferr.empty() ? "Encoded prompt is empty" : ferr, "invalid_request_error", keep_alive, cfg.socket_io_timeout_ms);
             return;
         }
@@ -3306,6 +3409,9 @@ struct HttpServer::Impl {
         bool client_aborted = false;
         GenerateRequest greq{};
         greq.prompt_tokens = prompt_ids;
+        greq.document_end = document_boundary(*tokenizer, prompt_ids);
+        greq.sam_literals = sam_literals;
+        greq.prediction_tokens = edit_prediction(*tokenizer, formatted.text);
         greq.max_new_tokens = max_new_tokens;
         greq.stop_token_ids = {kImEndId, kEndOfTextId};
         greq.sampling = sampling;
@@ -3562,6 +3668,10 @@ struct HttpServer::Impl {
             }
             if (req.path == "/v1/cache/clear" || req.path == "/api/cache/clear") {
                 if (backend.clear_prefix_cache) backend.clear_prefix_cache();
+                {
+                    std::lock_guard lock(encoding_mu);
+                    encodings.clear();
+                }
                 json::Value ok = json::Value::object();
                 ok.set("ok", true);
                 send_json(fd, 200, ok, keep_alive, cfg.socket_io_timeout_ms);
@@ -3880,15 +3990,20 @@ void HttpServer::stop() {
     std::vector<std::shared_ptr<ConnState>> active;
     {
         std::lock_guard<std::mutex> lk(impl_->conn_mu);
-        for (const auto& kv : impl_->conns) active.push_back(kv.second);
+        for (const auto& kv : impl_->conns) {
+            // Wake blocked I/O, keeping descriptor ownership with the worker
+            // until it has joined the SSE writer.
+            active.push_back(kv.second);
+            if (kv.second->fd >= 0) ::shutdown(kv.second->fd, SHUT_RDWR);
+        }
     }
-    for (const auto& cs : active) impl_->close_conn(cs);
 
     impl_->work_cv.notify_all();
     for (auto& w : impl_->workers) {
         if (w.joinable()) w.join();
     }
     impl_->workers.clear();
+    for (const auto& cs : active) impl_->close_conn(cs);
 
     if (impl_->metrics_thread.joinable()) impl_->metrics_thread.join();
 

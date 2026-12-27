@@ -22,6 +22,7 @@
 namespace sf {
 
 struct PrefixMatchResult {
+    int32_t target_argmax  = -1;  // Full-vocabulary target result from this exact checkpoint
     bool    hit            = false;
     int     cache_slot     = -1;
     int32_t matched_len    = 0;     // Number of prompt tokens restored (`1 <= matched_len <= prompt_len`)
@@ -45,6 +46,14 @@ public:
     }
 
     bool enabled() const noexcept { return num_slots_ > 0; }
+
+    bool has_exact(const std::vector<int32_t>& prompt) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (const auto& entry : entries_) {
+            if (entry.valid && entry.has_head_mixed && entry.tokens == prompt) return true;
+        }
+        return false;
+    }
 
     void clear(kernels::AttnStatePool* attn_pool = nullptr, cudaStream_t stream = nullptr) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -149,11 +158,13 @@ public:
             }
         }
 
+        if (best_len == prompt_len && !restored_head) return res;
         total_hit_tokens_ += static_cast<uint64_t>(best_len);
         res.hit            = true;
         res.cache_slot     = hit.cache_slot;
         res.matched_len    = best_len;
         res.has_head_mixed = restored_head;
+        if (restored_head) res.target_argmax = hit.target_argmax;
         return res;
     }
 
@@ -188,36 +199,32 @@ public:
         kernels::AttnStatePool* attn_pool,
         float* d_ple_hist_all,
         const float* d_head_mixed_src, // optional [kHiddenSize] on device (nullptr if mid-prompt cut)
-        cudaStream_t stream
+        cudaStream_t stream,
+        int32_t target_argmax = -1
     ) {
         if (num_slots_ <= 0 || !seq_tokens || ckpt_len < 8 || !attn_pool) return false;
 
         const uint64_t h = hash_prefix(seq_tokens, ckpt_len);
         std::lock_guard<std::mutex> lock(mu_);
 
-        for (auto& e : entries_) {
-            if (e.valid && e.prefix_hash == h && static_cast<int32_t>(e.tokens.size()) == ckpt_len &&
-                std::memcmp(e.tokens.data(), seq_tokens, static_cast<size_t>(ckpt_len) * sizeof(int32_t)) == 0) {
-                e.last_tick = ++tick_;
-                if (!session_id.empty()) e.session_id = session_id;
-                if (!e.has_head_mixed && d_head_mixed_src != nullptr) {
-                    e.head_mixed.resize(kHiddenSize);
-                    if (cudaMemcpyAsync(e.head_mixed.data(), d_head_mixed_src,
-                                        kHiddenSize * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
-                        cudaStreamSynchronize(stream) == cudaSuccess) {
-                        e.has_head_mixed = true;
-                    }
-                }
-                return true;
-            }
-        }
-
         int target_idx = -1;
         for (int i = 0; i < num_slots_; ++i) {
-            if (!entries_[static_cast<size_t>(i)].valid) {
+            auto& e = entries_[static_cast<size_t>(i)];
+            if (!e.valid) {
+                if (target_idx < 0) target_idx = i;
+                continue;
+            }
+            if (e.prefix_hash != h || static_cast<int32_t>(e.tokens.size()) != ckpt_len ||
+                std::memcmp(e.tokens.data(), seq_tokens, static_cast<size_t>(ckpt_len) * sizeof(int32_t))) continue;
+            if (d_head_mixed_src && (!e.has_head_mixed || (target_argmax >= 0 && e.target_argmax < 0))) {
+                // Replace the whole snapshot. A headless decode checkpoint
+                // may have used a different reduction order than prefill.
                 target_idx = i;
                 break;
             }
+            e.last_tick = ++tick_;
+            if (!session_id.empty()) e.session_id = session_id;
+            return true;
         }
         if (target_idx < 0 && !session_id.empty()) {
             int same_sess_cnt = 0;
@@ -248,6 +255,8 @@ public:
         if (!kernels::attn_slot_copy_prefix(attn_pool, dst.cache_slot, src_active_slot, ckpt_len, stream)) {
             return false;
         }
+        dst.valid = false;
+        dst.target_argmax = -1;
         if (d_ple_hist_all != nullptr) {
             constexpr size_t kPleSlotFloats = static_cast<size_t>(kHcDim) * static_cast<size_t>(kPleHistoryRows);
             const float* src_ple = d_ple_hist_all + static_cast<size_t>(src_active_slot) * kPleSlotFloats;
@@ -266,6 +275,7 @@ public:
                                 kHiddenSize * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
                 cudaStreamSynchronize(stream) == cudaSuccess) {
                 dst.has_head_mixed = true;
+                dst.target_argmax = target_argmax;
             } else {
                 dst.head_mixed.clear();
             }
@@ -301,20 +311,33 @@ public:
         return true;
     }
 
-    // Find last chat-turn boundary (`<|im_end|>` + optional `\n`) strictly inside `(start_pos + 8 .. prefill_end - 8)`
-    static int32_t find_system_or_turn_cut(const int32_t* tokens, int32_t start_pos, int32_t prefill_end) noexcept {
-        for (int32_t i = prefill_end - 8; i >= std::max<int32_t>(start_pos + 8, 8); --i) {
-            if (tokens[i] == kTokImEnd) {
-                int32_t cut = i + 1;
-                if (cut < prefill_end && tokens[cut] != kTokImStart) ++cut;
-                if (cut > start_pos && cut < prefill_end) return cut;
-            }
+    // Skip the assistant generation header. A checkpoint there already
+    // contains the current question, even when the template has a long footer.
+    static int32_t find_system_or_turn_cut(const int32_t* tokens, int32_t start, int32_t end) noexcept {
+        bool last_turn = true;
+        for (int32_t i = end - 1; i >= start + 62; --i) {
+            if (tokens[i] != kTokImEnd) continue;
+            int32_t cut = i + 1;
+            if (cut < end && tokens[cut] != kTokImStart) ++cut;
+            const bool footer = last_turn && cut + 3 < end && tokens[cut] == kTokImStart &&
+                                tokens[cut + 3] == kTokThinkStart;
+            last_turn = false;
+            if (!footer && cut >= start + 64 && end - cut >= 8) return cut;
         }
         return -1;
     }
 
+    static int32_t checkpoint_cut(const int32_t* tokens, int32_t start, int32_t end) noexcept {
+        const int32_t tc = find_system_or_turn_cut(tokens, start, end);
+        if (tc >= start + 64 && (end < 768 || end - tc <= 256)) return tc;
+        if (end < 768) return -1;
+        const int32_t body = (end - 96) & ~(kKvPageSize - 1);
+        return body >= start + 128 ? body : -1;
+    }
+
 private:
     struct Entry {
+        int32_t              target_argmax  = -1;
         int                  cache_slot     = -1;
         bool                 valid          = false;
         bool                 has_head_mixed = false;

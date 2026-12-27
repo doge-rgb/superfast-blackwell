@@ -3,6 +3,7 @@
 //   Kernels for 40-Layer qwen4exp + 5-Layer DFlash2 Runtime (`sm_121a`)
 // ============================================================================
 
+#include "sf_pdl.cuh"
 #include "engine_kernels.cuh"
 
 #include <algorithm>
@@ -320,7 +321,7 @@ void launch_gather_df2_commit_taps(
 // ============================================================================
 // Full 40-Layer qwen4exp Decode / Speculative-Tree Verify Forward Pass
 // ============================================================================
-void emit_target_decode_forward(
+cudaError_t emit_target_decode_forward(
     const ModelWeights& weights,
     const kernels::GemmWeightCache* gemm_cache,
     void* gemm_ws,
@@ -331,8 +332,10 @@ void emit_target_decode_forward(
     bool record_df2_taps,
     cudaStream_t stream,
     bool independent_roots,
-    bool scalar_order
+    bool scalar_order,
+    bool capture
 ) {
+    kernels::PdlScope pdl(capture);
     // The reference width selects arithmetic only. Storage and launches
     // always use the actual row count, including for unpadded M=1.
     const int hc_reference_rows = scalar_order ? 1 : 8;
@@ -438,9 +441,10 @@ void emit_target_decode_forward(
             buf.d_inj_ffn,
             M, gemm_ws, stream, nullptr, 0, hc_reference_rows);
 
-        kernels::launch_moe_layer(
+        const cudaError_t moe_status = kernels::launch_moe_layer(
             lw.moe, l, buf.d_mixed, buf.d_block_out,
-            M, gemm_cache, gemm_ws, stream, tree_meta.d_active_row, scalar_order);
+            M, gemm_cache, gemm_ws, stream, tree_meta.d_active_row, scalar_order, capture);
+        if (moe_status != cudaSuccess) return moe_status;
         pending_ffn_write = true;
     }
 
@@ -463,6 +467,7 @@ void emit_target_decode_forward(
             weights.lm_head, buf.d_head_mixed, buf.d_out_tokens,
             M, gemm_cache, gemm_ws, stream);
     }
+    return pdl.status();
 }
 
 // ============================================================================
@@ -483,8 +488,10 @@ void emit_target_prefill_chunk(
     cudaStream_t stream
 ) {
     if (chunk_len <= 0) return;
+    // A new checkpoint can make the whole next chunk eligible. Commit each
+    // circular KV position at most once, retaining only its newest value.
     const int tail_n   = (weights.dflash2.loaded && tap_tail_rows > 0)
-                             ? std::min({tap_tail_rows, chunk_len, buf.max_df2_tap_rows})
+                             ? std::min({tap_tail_rows, chunk_len, buf.max_df2_tap_rows, kDfWindow})
                              : 0;
     const int tail_off = chunk_len - tail_n;
 
@@ -950,7 +957,7 @@ void emit_dflash2_draft_forward(
     kernels::AttnStatePool* attn_pool,
     EngineGpuBuffers& buf,
     int slot,
-    cudaStream_t stream
+    cudaStream_t stream, bool compact
 ) {
     const DFlash2Weights& df = weights.dflash2;
     if (!df.loaded) return;
@@ -1024,7 +1031,7 @@ void emit_dflash2_draft_forward(
     kernels::launch_lm_head_topk_logprobs(
         weights.lm_head, buf.d_df2_final_norm,
         buf.d_df2_top_ids, buf.d_df2_top_lps,
-        D1, kDfTopK, gemm_cache, gemm_ws, stream);
+        D1, kDfTopK, gemm_cache, gemm_ws, stream, compact);
 
     kernels::launch_linear(
         df.sel_hidden_proj, buf.d_df2_final_norm, buf.d_df2_sel_h,

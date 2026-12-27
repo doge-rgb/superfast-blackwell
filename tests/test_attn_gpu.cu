@@ -11,7 +11,7 @@
 //     and transactional KV page exhaustion
 //   - 5-Layer DFlash2 Block Drafter KV Commit + Sliding-Window (2048) GQA +
 //     CUDA Graph Capture & Replay
-// Peak GPU memory footprint: < 650 MiB (< 1 GiB budget strictly enforced!)
+// Compact tests stay below 1 GiB. SF_TEST_1M also exercises a production pool.
 // ============================================================================
 
 #include "../kernels/attn/sf_attn_internal.cuh"
@@ -1700,6 +1700,72 @@ void run_page_exhaustion_test(AttnStatePool* backing, cudaStream_t stream) {
     std::printf("[PASS] KV page exhaustion preserves mappings and state before exact-fit retry\n");
 }
 
+// Touch the last INT8 K/V group for every logical position. Separate
+// write/read grids catch 32-bit byte offsets wrapping above four GiB.
+template<bool Write>
+__global__ void check_pool_positions(AttnPoolDeviceView pv, int slot, int* errors) {
+    const int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= pv.max_context) return;
+    const int page = pv.d_page_table[slot * pv.max_pages_per_slot + pos / kKvPageSize];
+    const size_t row = paged_kv_row_idx(page, kNumQsaLayers - 1, kQsaKvHeads - 1, pos % kKvPageSize);
+    const size_t offset = (row + 1) * kQsaHeadDim - sizeof(uint32_t);
+    auto* k = reinterpret_cast<uint32_t*>(pv.d_kv_k_codes + offset);
+    auto* v = reinterpret_cast<uint32_t*>(pv.d_kv_v_codes + offset);
+    const uint32_t tag = (slot << 20) + pos + 1;
+    if constexpr (Write) {
+        *k = tag;
+        *v = ~tag;
+    } else if (*k != tag || *v != ~tag) {
+        atomicAdd(errors, 1);
+    }
+}
+
+void run_elastic_pool_test(cudaStream_t stream) {
+    AttnPoolConfig cfg{};
+    cfg.max_slots = 64 + 32;
+    cfg.max_context = 1 << 20;
+    AttnStatePool* pool = nullptr;
+    std::string err;
+    auto check = [&](bool ok, const char* what) {
+        if (ok) return;
+        std::fprintf(stderr, "FAIL: elastic pool %s %s\n", what, err.c_str());
+        std::exit(1);
+    };
+    check(attn_pool_create(cfg, &pool, err), "allocation");
+    check(pool->initial_floor_pages == 2, "idle reservation");
+    const auto free = pool->free_pages.size();
+    check(free == 16384 + 256, "page budget");
+    int* errors = nullptr;
+    CUDA_CHECK(cudaMalloc(&errors, sizeof(int)));
+    CUDA_CHECK(cudaMemsetAsync(errors, 0, sizeof(int), stream));
+    for (int slot : {0, 63}) {
+        check(attn_ensure_writable_pages(pool, slot, 0, cfg.max_context, stream), "full context");
+        std::vector<int> pages(16384);
+        CUDA_CHECK(cudaMemcpyAsync(pages.data(), pool->view.d_page_table + slot * pages.size(),
+                                   pages.size() * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::sort(pages.begin(), pages.end());
+        check(pages.front() >= 0 && pages.back() < pool->view.num_phys_pages &&
+              std::adjacent_find(pages.begin(), pages.end()) == pages.end(), "distinct device pages");
+        check_pool_positions<true><<<4096, 256, 0, stream>>>(pool->view, slot, errors);
+        check_pool_positions<false><<<4096, 256, 0, stream>>>(pool->view, slot, errors);
+        int failures;
+        CUDA_CHECK(cudaMemcpyAsync(&failures, errors, sizeof(int), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        check(failures == 0, "K/V address wraparound");
+        check(attn_slot_copy_prefix(pool, 95, slot, cfg.max_context - 1, stream), "share prefix");
+        attn_slot_reset(pool, slot, stream);
+        check(pool->free_pages.size() == free - 16382, "preserve shared pages");
+        attn_slot_reset(pool, 95, stream);
+        check(pool->free_pages.size() == free, "return all pages");
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(errors));
+    std::printf("[PASS] %d physical pages, two full 1M K/V readbacks, COW and reset\n",
+                pool->view.num_phys_pages);
+    attn_pool_destroy(pool);
+}
+
 } // namespace
 
 int main() {
@@ -1753,6 +1819,7 @@ int main() {
     run_suite_qsa_for_precision(KvPrecision::INT8, "INT8", 1.0e-3f, stream);
     run_suite_qsa_for_precision(KvPrecision::FP8,  "FP8",  1.0e-3f, stream);
 
+    if (std::getenv("SF_TEST_1M")) run_elastic_pool_test(stream);
     CUDA_CHECK(cudaStreamDestroy(stream));
     std::printf("=== ALL test_attn_gpu SUITES PASSED! ===\n");
     return 0;

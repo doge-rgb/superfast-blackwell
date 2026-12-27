@@ -376,6 +376,7 @@ def stream_chat_completion(
     timeout: float = 300.0,
     include_usage: bool = True,
     extra_body: dict[str, Any] | None = None,
+    strict_usage: bool = False,
 ) -> StreamResult:
     host, port, base_path = parse_base_url(base_url)
     payload: dict[str, Any] = {
@@ -416,7 +417,7 @@ def stream_chat_completion(
         conn.request("POST", f"{base_path}/v1/chat/completions", body=body_bytes, headers=headers)
         resp = conn.getresponse()
         status = resp.status
-        if status == 400 and include_usage:
+        if status == 400 and include_usage and not strict_usage:
             conn.close()
             return stream_chat_completion(
                 base_url,
@@ -498,6 +499,11 @@ def stream_chat_completion(
                 if not cached_tokens and timings.get("cache_n"):
                     cached_tokens = int(timings["cache_n"])
 
+        if strict_usage:
+            # Include the final HTTP chunk as well as the SSE terminator.
+            resp.read()
+            if not token_times or not prompt_tokens or not completion_tokens:
+                return StreamResult(ok=False, status_code=status, error="Missing token event or token counts")
         t_end = time.perf_counter()
     except Exception as exc:
         return StreamResult(ok=False, error=f"{type(exc).__name__}: {exc}")
@@ -530,7 +536,7 @@ def stream_chat_completion(
     decode_s = max(t_last - t_first, 0.0)
 
     prefill_tps = prompt_tokens / ttft_s
-    if completion_tokens > 1 and decode_s > 1e-5:
+    if completion_tokens > 1 and decode_s > (0 if strict_usage else 1e-5):
         decode_tps = (completion_tokens - 1) / decode_s
     elif server_timings.get("predicted_per_second"):
         decode_tps = float(server_timings["predicted_per_second"])
@@ -962,13 +968,17 @@ def run_accuracy_suite(
     model: str,
     chars_per_token: float,
     needle_tokens: int = 16500,
+    *,
+    fixed_needle_prompt: str | None = None,
+    extra_body: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     passkey = "BLACKWELL-SPARK-73941-OMEGA"
     # The archive and calibration document have different token densities.
     # Count the untemplated archive without prefilling it or warming a prefix.
     host, port, base_path = parse_base_url(base_url)
     estimate = needle_tokens
-    for _ in range(3):
+    needle_prompt = fixed_needle_prompt
+    for _ in range(0 if fixed_needle_prompt else 3):
         needle_prompt = build_needle_prompt(
             target_tokens=estimate, passkey=passkey, depth_ratio=0.55,
             chars_per_token=chars_per_token,
@@ -1053,6 +1063,7 @@ def run_accuracy_suite(
             max_tokens=max_toks,
             temperature=0.0,
             reasoning_effort="none",
+            extra_body=extra_body,
         )
         passed, detail = (validator(res.content) if res.ok else (False, res.error))
         results.append(
@@ -1617,6 +1628,12 @@ def run_ephemeral_self_test() -> int:
         assert "--api-key=[redacted]" in report_command("example --api-key=fake")
         ready, _ = check_server_health(url)
         assert ready, "Mock server health check failed"
+        strict = stream_chat_completion(url, "mock", [{"role": "user", "content": "strict"}],
+                                        strict_usage=True)
+        assert strict.ok and strict.counted_tokens and strict.total_ms >= strict.ttft_ms
+        missing = stream_chat_completion(url, "mock", [{"role": "user", "content": "missing"}],
+                                         strict_usage=True, include_usage=False)
+        assert not missing.ok and missing.error
         for failure in ("test_partial", "test_error"):
             partial = stream_chat_completion(url, "mock", [{"role": "user", "content": "partial"}],
                                              extra_body={failure: True})

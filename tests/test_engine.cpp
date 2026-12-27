@@ -10,6 +10,7 @@
 #include "sf_engine.hpp"
 #include "sf_pack.hpp"
 #include "sf_paths.hpp"
+#include "../src/engine/prefix_cache.hpp"
 
 #include <unistd.h>
 
@@ -76,16 +77,16 @@ std::vector<int32_t> to_vec(const int32_t (&arr)[N]) {
     return std::vector<int32_t>(arr, arr + N);
 }
 
-// Build a ~640-token ChatML prompt exercising Tier-3 chunked prefill + PrefixCheckpointCache
+// Build a ~2K-token ChatML prompt exercising Tier-3 chunked prefill + PrefixCheckpointCache
 std::vector<int32_t> build_long_prefill_prompt() {
     // Prefix: `<|im_start|>system\nThought process is off.<|im_end|>\n<|im_start|>user\n`
     std::vector<int32_t> out(kPromptJson, kPromptJson + 16);
-    // Repeat structured technical clause body (~580 tokens)
+    // Repeat structured technical clause body (~2K tokens)
     const int32_t body_clause[] = {
         30053, 12, 14004, 8884, 1471, 62, 16, 17, 16, 64, 318, 17, 20, 21, 11312, 11,
         220, 23, 4393, 553, 198
     };
-    while (out.size() < 596) {
+    while (out.size() < 2048) {
         out.insert(out.end(), std::begin(body_clause), std::end(body_clause));
     }
     // Tail question: "What is 17 + 25? Reply with the exact integer only.<|im_end|>\n<|im_start|>assistant\n<think></think>"
@@ -278,13 +279,15 @@ void print_mismatch_detail(const char* label,
 int main(int argc, char** argv) {
     std::string model_path = sf::default_model_path();
     bool wide_batch = false;
-    bool two_block = false;
+    bool two_block = sf::EngineConfig{}.allow_two_block_df;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
         if ((arg == "--model" || arg == "-m") && i + 1 < argc) {
             model_path = argv[++i];
         } else if (arg == "--two-block-df") {
             two_block = true;
+        } else if (arg == "--no-two-block-df") {
+            two_block = false;
         } else if (arg == "--wide-batch") {
             wide_batch = true;
         } else if (!arg.empty() && arg[0] != '-') {
@@ -309,7 +312,8 @@ int main(int argc, char** argv) {
     cfg.max_running        = wide_batch ? 64 : 16;
     cfg.kv_dtype           = "int8";
     cfg.drafter            = sf::DrafterMode::Hybrid;
-    cfg.spec_tree_budget   = 24;
+    cfg.spec_tree_budget   = 32;
+    cfg.spec_max_chain     = 31;
     cfg.allow_two_block_df = two_block;
     cfg.enable_cuda_graphs = true;
     cfg.warmup_graphs      = true;
@@ -446,6 +450,28 @@ int main(int argc, char** argv) {
             CHECK_TRUE(r_hybrid.draft_accepted > 0 && r_hybrid.mean_accepted_len > 2.0,
                        "%s: Hybrid speculation had unexpectedly low dl=%.2f", fx.name, r_hybrid.mean_accepted_len);
 
+            // Give the verifier one full-width correct chain, then a
+            // deliberate error inside the next chain. A wrong-path KV or
+            // recurrent-state commit would change the subsequent trajectory.
+            if (std::strcmp(fx.name, "CppRefactor") == 0) {
+                constexpr size_t wrong = 47;
+                CHECK_TRUE(r_m1.output_tokens.size() > wrong, "Copy parity reference too short");
+                if (r_m1.output_tokens.size() > wrong) {
+                    engine.clear_prefix_cache();
+                    sf::GenerateRequest copy{};
+                    copy.prompt_tokens = fx.prompt;
+                    copy.max_new_tokens = fx.max_toks;
+                    copy.prediction_tokens = r_m1.output_tokens;
+                    copy.prediction_tokens[wrong] = (copy.prediction_tokens[wrong] + 1) % sf::kVocabSize;
+                    const auto corrected = engine.generate(copy);
+                    CHECK_TRUE(corrected.ok && corrected.output_tokens == r_m1.output_tokens,
+                               "Bad edit hint changed the verified output");
+                    CHECK_TRUE(corrected.suffix_accepted >= 45,
+                               "Expected 31 + 14 verified copy tokens, got %lld",
+                               static_cast<long long>(corrected.suffix_accepted));
+                }
+            }
+
             total_df2_acc += r_hybrid.dflash2_accepted;
             total_sfx_acc += r_hybrid.suffix_accepted;
 
@@ -569,11 +595,25 @@ int main(int argc, char** argv) {
     // ========================================================================
     {
         const std::vector<int32_t> long_prompt = build_long_prefill_prompt();
+        using Cache = sf::PrefixCheckpointCache;
+        std::vector<int32_t> prompt(512, 1);
+        CHECK_TRUE(Cache::checkpoint_cut(prompt.data(), 0, 512) == -1, "Short prompt split");
+        prompt[340] = sf::kTokImEnd;
+        CHECK_TRUE(Cache::checkpoint_cut(prompt.data(), 0, 512) == 342, "Missed real turn");
+        prompt.assign(29300, 1);
+        prompt[29288] = sf::kTokImEnd;
+        prompt[29290] = sf::kTokImStart;
+        prompt[29293] = sf::kTokThinkStart;
+        CHECK_TRUE(Cache::checkpoint_cut(prompt.data(), 0, 29300) == ((29300 - 96) & ~63),
+                   "Generation footer was mistaken for a reusable turn");
+        prompt[29100] = sf::kTokImEnd;
+        CHECK_TRUE(Cache::checkpoint_cut(prompt.data(), 0, 29300) == 29102, "Missed prior turn");
         engine.clear_prefix_cache();
 
         sf::GenerateRequest cold_req{};
         cold_req.session_id           = "sess_cache_test";
         cold_req.prompt_tokens        = long_prompt;
+        cold_req.document_end         = static_cast<int32_t>(long_prompt.size()) - 24;
         cold_req.max_new_tokens       = 24;
         cold_req.sampling.temperature = 0.0f;
         const sf::GenerateResult r_cold = engine.generate(cold_req);
@@ -591,18 +631,24 @@ int main(int argc, char** argv) {
         CHECK_TRUE(r_warm_exact.ttft_ms < 15.0,
                    "Expected Tier-1 warm TTFT < 15 ms, got %.2f ms", r_warm_exact.ttft_ms);
 
-        // Tier-2 Shared-Document Body Prefix Hit (alter question token at N - 19, changing '25' -> '26')
+        auto question = cold_req;
+        question.prompt_tokens[long_prompt.size() - 15] ^= 1;
+        const auto changed = engine.generate(question);
+        CHECK_TRUE(changed.ok && changed.cached_prefix_tokens == question.document_end,
+                   "Expected an exact document hit before the short question, got %d", changed.cached_prefix_tokens);
+
+        // An edit 80 tokens from the end missed the former 17-token checkpoint.
         sf::GenerateRequest mod_req = cold_req;
-        const size_t flip_idx = mod_req.prompt_tokens.size() - 16; // inside tail question (`body_cut` is `<= N - 17`)
+        const size_t flip_idx = mod_req.prompt_tokens.size() - 80;
         mod_req.prompt_tokens[flip_idx] = (mod_req.prompt_tokens[flip_idx] == 20) ? 21 : 20;
         const sf::GenerateResult r_warm_doc = engine.generate(mod_req);
 
         engine.clear_prefix_cache();
         const sf::GenerateResult r_cold_doc = engine.generate(mod_req);
 
-        CHECK_TRUE(r_warm_doc.cached_prefix_tokens >= static_cast<int32_t>(long_prompt.size()) - 32,
-                   "Tier-2 shared-doc expected >= %zu cached tokens, got %d",
-                   long_prompt.size() - 32, r_warm_doc.cached_prefix_tokens);
+        CHECK_TRUE(r_warm_doc.cached_prefix_tokens == ((static_cast<int32_t>(long_prompt.size()) - 96) & ~63),
+                   "Tier-2 shared-doc expected %zu cached tokens, got %d",
+                   (long_prompt.size() - 96) & ~size_t(63), r_warm_doc.cached_prefix_tokens);
         print_mismatch_detail("Tier-2 Shared-Doc Warm vs Cold", r_cold_doc.output_tokens, r_warm_doc.output_tokens, decoder);
         CHECK_TRUE(r_warm_doc.output_tokens == r_cold_doc.output_tokens,
                    "Tier-2 shared-doc warm prefix-cached output diverged from cold prefill!");
@@ -614,6 +660,10 @@ int main(int argc, char** argv) {
                     long_prompt.size(), r_cold.ttft_ms, r_cold.prefill_tok_per_s,
                     r_warm_exact.ttft_ms, r_warm_doc.ttft_ms,
                     r_warm_doc.cached_prefix_tokens, long_prompt.size());
+        engine.clear_prefix_cache();
+        const auto changed_cold = engine.generate(question);
+        CHECK_TRUE(changed_cold.ok && changed_cold.output_tokens == changed.output_tokens,
+                   "Question checkpoint changed the cold result");
     }
 
     // ========================================================================

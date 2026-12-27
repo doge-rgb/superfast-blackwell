@@ -7,6 +7,7 @@
 #include "sf_engine.hpp"
 
 #include "engine_kernels.cuh"
+#include "edit_drafter.hpp"
 #include "gumbel_sampler.cuh"
 #include "prefix_cache.hpp"
 #include "suffix_automaton.hpp"
@@ -20,6 +21,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <future>
@@ -117,6 +119,14 @@ struct Engine::Impl {
         std::function<void(GenerateResult)> on_done;
     };
 
+    struct EditState {
+        CopyPredictionDrafter copy;
+        SkeletonSamIndex sam;
+        TargetLogitRecycler recycler;
+        size_t start = 0;
+        size_t indexed = 0;
+    };
+
     struct ActiveSlot {
         int                                 slot_id        = 0;
         SlotPhase                           phase          = SlotPhase::Idle;
@@ -138,6 +148,9 @@ struct Engine::Impl {
         uint64_t                            effective_seed         = 0;
 
         SuffixAutomaton                     suffix{3, 64, 131072};
+        bool                                suffix_ready = false;
+        std::unique_ptr<EditState>           edits;
+        NeuralAcceptance                    neural;
         SpecTreePlan                        step_plan{};
         int                                 batch_row0     = 0;
     };
@@ -173,7 +186,7 @@ struct Engine::Impl {
 
     // Static Captured CUDA Graphs:
     //   target_graphs_[bucket_idx][bit 0 = full logits, bit 1 = independent roots]
-    //   df2_graphs_[slot_id]
+    //   df2_graphs_[2 * slot_id + compact]
     cudaGraphExec_t                     target_graphs_[11][4]{};
     bool                                target_graph_tried_[11][4]{};
     std::vector<cudaGraphExec_t>        df2_graphs_;
@@ -185,7 +198,6 @@ struct Engine::Impl {
     PrefixCheckpointCache               prefix_cache_;
     SessionSuffixPool                   suffix_pool_{48};
     AdaptiveBucketCosts                 bucket_costs_{};
-    float                               two_block_thresh_ = 0.68f;
 
     // Scheduler queue & active slots
     mutable std::mutex                  gpu_step_mu_;
@@ -231,6 +243,7 @@ struct Engine::Impl {
         const auto t_load0 = Clock::now();
         cfg_ = cfg;
         cfg_.max_context = std::clamp<int>(cfg_.max_context, 1, 1048576);
+        if (cfg_.kv_pool_tokens <= 0) cfg_.kv_pool_tokens = cfg_.max_context;
 
         auto fail = [&](const std::string& msg) -> bool {
             if (err_out) *err_out = msg;
@@ -274,38 +287,60 @@ struct Engine::Impl {
 
         // 3. Size active slots + dedicated prefix-cache checkpoint slots within unified memory headroom
         active_slots_ = std::clamp<int>(cfg_.max_running, 1, kMaxBatchRunning);
-        cache_slots_  = cfg_.enable_prefix_cache ? 16 : 0;
+        cache_slots_  = cfg_.enable_prefix_cache ? 32 : 0;
         // Keep total slots comfortable inside unified RAM alongside 33.1 GiB model
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            // On an integrated GPU, cudaMemGetInfo may omit Linux's
+            // reclaimable file cache, including the already uploaded pack.
+            // Use the host estimate only when CPU and GPU share physical RAM.
+            int integrated = 0;
+            if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, cfg_.device_id) == cudaSuccess &&
+                integrated) {
+                if (auto* mem = std::fopen("/proc/meminfo", "r")) {
+                    char line[256];
+                    size_t kib = 0;
+                    while (std::fgets(line, sizeof(line), mem)) {
+                        if (std::sscanf(line, "MemAvailable: %zu kB", &kib) == 1) {
+                            free_b = std::min(total_b, kib * 1024);
+                            break;
+                        }
+                    }
+                    std::fclose(mem);
+                }
+            }
             const size_t reserve_b = static_cast<size_t>(std::max<int32_t>(cfg_.vram_reserve_mib, 4096)) << 20;
-            const size_t usable_b  = (free_b > reserve_b + (3ULL << 30)) ? (free_b - reserve_b - (3ULL << 30)) : (2ULL << 30);
+            // Budget the page pool, COW headroom and activation scratch before
+            // sizing optional snapshots. Preserve the requested concurrency.
+            const size_t token_bytes = parse_kv_precision(cfg_.kv_dtype) == kernels::KvPrecision::BF16
+                                     ? 22 * 1024 : 12 * 1024;
+            const size_t pages_b = (size_t(std::max(cfg_.kv_pool_tokens, 65536)) +
+                                    (257 + 2 * (active_slots_ + cache_slots_)) * kKvPageSize) * token_bytes;
+            const size_t fixed_b = reserve_b + pages_b + (3ULL << 30);
+            const size_t usable_b = free_b > fixed_b ? free_b - fixed_b : 0;
             // Each slot's fixed GDN+DFlash2+PLE footprint is ~66 MiB
-            const int max_affordable_slots = std::max(2, static_cast<int>(usable_b / (72ULL << 20)));
+            const int max_affordable_slots = static_cast<int>(usable_b / (72ULL << 20));
             if (active_slots_ + cache_slots_ > max_affordable_slots) {
                 cache_slots_ = std::max(0, std::min(cache_slots_, max_affordable_slots - active_slots_));
-                if (active_slots_ > max_affordable_slots) active_slots_ = max_affordable_slots;
+                if (active_slots_ > max_affordable_slots)
+                    return fail("insufficient memory for requested KV pool, active slots and reserve (" +
+                                std::to_string(free_b >> 20) + " MiB available, " +
+                                std::to_string((fixed_b >> 20) + 72 * active_slots_) + " MiB required)");
             }
         }
         total_slots_ = active_slots_ + cache_slots_;
 
-        size_t free_before_kv = 0;
-        (void)cudaMemGetInfo(&free_before_kv, &total_b);
-
         kernels::AttnPoolConfig acfg{};
         acfg.max_slots      = total_slots_;
         acfg.max_context    = std::clamp<int>(cfg_.max_context, 4096, 1048576);
+        acfg.kv_pool_tokens = cfg_.kv_pool_tokens;
         acfg.max_tree_nodes = kMaxTreeNodes;
         acfg.kv_precision   = parse_kv_precision(cfg_.kv_dtype);
         if (!kernels::attn_pool_create(acfg, &attn_pool_, perr)) {
             return fail("attn_pool_create failed: " + perr);
         }
 
-        size_t free_after_kv = 0;
-        (void)cudaMemGetInfo(&free_after_kv, &total_b);
-        kv_pool_gib_ = (free_before_kv > free_after_kv)
-                           ? (static_cast<double>(free_before_kv - free_after_kv) / (1024.0 * 1024.0 * 1024.0))
-                           : 0.0;
+        kv_pool_gib_ = static_cast<double>(kernels::attn_pool_allocated_bytes(attn_pool_)) / (1ULL << 30);
         kv_capacity_tokens_.store(kernels::attn_pool_capacity_tokens(attn_pool_),
                                   std::memory_order_relaxed);
 
@@ -325,8 +360,8 @@ struct Engine::Impl {
         for (int i = 0; i < active_slots_; ++i) {
             slots_[static_cast<size_t>(i)].slot_id = i;
         }
-        df2_graphs_.assign(static_cast<size_t>(active_slots_), nullptr);
-        df2_graph_tried_.assign(static_cast<size_t>(active_slots_), 0u);
+        df2_graphs_.assign(2 * static_cast<size_t>(active_slots_), nullptr);
+        df2_graph_tried_.assign(2 * static_cast<size_t>(active_slots_), 0u);
 
         // 6. Warmup & Pre-Capture Full-Model CUDA Graphs (40-layer Target + 5-layer DFlash2)
         if (cfg_.enable_cuda_graphs && cfg_.warmup_graphs) {
@@ -474,11 +509,11 @@ struct Engine::Impl {
             (void)cudaGetLastError();
             return nullptr;
         }
-        emit_target_decode_forward(
+        const cudaError_t emitted = emit_target_decode_forward(
             weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
-            M, full_logits, weights_.dflash2.loaded, stream_, roots, cfg_.scalar_order);
+            M, full_logits, weights_.dflash2.loaded, stream_, roots, cfg_.scalar_order, /*capture=*/true);
         const cudaError_t ce = cudaStreamEndCapture(stream_, &graph);
-        if (ce != cudaSuccess || graph == nullptr) {
+        if (emitted != cudaSuccess || ce != cudaSuccess || graph == nullptr) {
             if (graph) cudaGraphDestroy(graph);
             (void)cudaGetLastError();
             return nullptr;
@@ -498,18 +533,19 @@ struct Engine::Impl {
         return exec;
     }
 
-    cudaGraphExec_t get_or_capture_df2_graph(int slot) {
+    cudaGraphExec_t get_or_capture_df2_graph(int slot, bool compact) {
+        const size_t idx = 2 * static_cast<size_t>(slot) + compact;
         if (!cfg_.enable_cuda_graphs || !weights_.dflash2.loaded ||
-            slot < 0 || slot >= static_cast<int>(df2_graphs_.size())) {
+            slot < 0 || idx >= df2_graphs_.size()) {
             return nullptr;
         }
-        if (df2_graphs_[static_cast<size_t>(slot)] != nullptr) {
-            return df2_graphs_[static_cast<size_t>(slot)];
+        if (df2_graphs_[idx] != nullptr) {
+            return df2_graphs_[idx];
         }
-        if (df2_graph_tried_[static_cast<size_t>(slot)] != 0u) {
+        if (df2_graph_tried_[idx] != 0u) {
             return nullptr;
         }
-        df2_graph_tried_[static_cast<size_t>(slot)] = 1u;
+        df2_graph_tried_[idx] = 1u;
 
         cudaStreamSynchronize(stream_);
         cudaGraph_t graph = nullptr;
@@ -517,7 +553,7 @@ struct Engine::Impl {
             (void)cudaGetLastError();
             return nullptr;
         }
-        emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, slot, stream_);
+        emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, slot, stream_, compact);
         const cudaError_t ce = cudaStreamEndCapture(stream_, &graph);
         if (ce != cudaSuccess || graph == nullptr) {
             if (graph) cudaGraphDestroy(graph);
@@ -534,7 +570,7 @@ struct Engine::Impl {
         }
         (void)cudaGraphUpload(exec, stream_);
         cudaStreamSynchronize(stream_);
-        df2_graphs_[static_cast<size_t>(slot)] = exec;
+        df2_graphs_[idx] = exec;
         captured_df2_cnt_.fetch_add(1, std::memory_order_relaxed);
         return exec;
     }
@@ -557,7 +593,7 @@ struct Engine::Impl {
         cudaStreamSynchronize(stream_);
 
         // 2. Pre-capture hot C=1 & multi-stream buckets so first request experiences zero capture latency!
-        for (int b : {1, 4, 8, 12, 16, 20, 24, 32}) {
+        for (int b : {1, 2, 4, 8, 12, 16, 20, 24, 32}) {
             (void)get_or_capture_target_graph(b, /*full_logits=*/false);
         }
         for (int b : {1, 16, 24}) {
@@ -567,7 +603,8 @@ struct Engine::Impl {
             if (active_slots_ >= b) (void)get_or_capture_target_graph(b, false, true);
         }
         if (weights_.dflash2.loaded) {
-            (void)get_or_capture_df2_graph(0);
+            (void)get_or_capture_df2_graph(0, false);
+            (void)get_or_capture_df2_graph(0, true);
             kernels::attn_slot_reset(attn_pool_, 0, stream_);
         }
         cudaStreamSynchronize(stream_);
@@ -605,18 +642,18 @@ struct Engine::Impl {
         }
     }
 
-    void run_df2_draft_slot(int slot, int32_t anchor_tok, int32_t pos0) {
+    void run_df2_draft_slot(int slot, int32_t anchor_tok, int32_t pos0, bool compact) {
         gpu_buf_.h_df2_stage_pin[0] = anchor_tok;
         gpu_buf_.h_df2_stage_pin[1] = pos0;
         cudaMemcpyAsync(gpu_buf_.d_df2_block_toks, &gpu_buf_.h_df2_stage_pin[0],
                         sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
         cudaMemcpyAsync(gpu_buf_.d_df2_pos0, &gpu_buf_.h_df2_stage_pin[1],
                         sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-        if (cudaGraphExec_t g = get_or_capture_df2_graph(slot)) {
+        if (cudaGraphExec_t g = get_or_capture_df2_graph(slot, compact)) {
             if (cudaGraphLaunch(g, stream_) == cudaSuccess) return;
             (void)cudaGetLastError();
         }
-        emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, slot, stream_);
+        emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, slot, stream_, compact);
     }
 
     // ------------------------------------------------------------------------
@@ -792,8 +829,7 @@ struct Engine::Impl {
                     attn_pool_, st.slot_id, prefix_len, stop, stream_);
             };
             if (reserve()) return true;
-            if (prefix_cache_.live_checkpoints() > 0) {
-                prefix_cache_.clear(attn_pool_, stream_);
+            while (prefix_cache_.evict_lru(attn_pool_, stream_)) {
                 if (reserve()) return true;
             }
             st.res.error_message = "insufficient KV pages for requested prompt and generation";
@@ -853,9 +889,6 @@ struct Engine::Impl {
         total_requests_.fetch_add(1, std::memory_order_relaxed);
         total_prompt_toks_.fetch_add(static_cast<uint64_t>(N_p), std::memory_order_relaxed);
 
-        // Warm-start O(1) Suffix Automaton from SessionSuffixPool
-        suffix_pool_.checkout_or_sync(st.req.session_id, prompt.data(), prompt.size(), st.suffix);
-
         const auto t_pf0 = Clock::now();
         const bool need_logits = request_needs_full_logits(st.req.sampling);
 
@@ -895,21 +928,27 @@ struct Engine::Impl {
 
         // --------------------------------------------------------------------
         // TIER 1: 100% Full-Prompt Cache Hit (`L_0 == N_p && has_head_mixed`)
-        //   Zero 40-layer pass! Runs ONLY `lm_head` on restored `d_head_mixed` (<1.5 ms TTFT!)
+        //   Restore the target argmax or run the head on the saved hidden state.
         // --------------------------------------------------------------------
         if (L_0 == N_p && pmatch.has_head_mixed) {
-            if (need_logits) {
-                kernels::launch_lm_head_logits(
-                    weights_.lm_head, gpu_buf_.d_head_mixed, gpu_buf_.d_logits,
-                    /*M=*/1, gemm_cache_, gemm_ws_, stream_);
+            // Only a deterministic, unpenalized sample may reuse an exact
+            // full-vocabulary target result. All drafts still require verification.
+            if (!need_logits && pmatch.target_argmax >= 0) {
+                first_tok = pmatch.target_argmax;
             } else {
-                kernels::launch_lm_head_argmax(
-                    weights_.lm_head, gpu_buf_.d_head_mixed, gpu_buf_.d_out_tokens,
-                    /*M=*/1, gemm_cache_, gemm_ws_, stream_);
+                if (need_logits) {
+                    kernels::launch_lm_head_logits(
+                        weights_.lm_head, gpu_buf_.d_head_mixed, gpu_buf_.d_logits,
+                        /*M=*/1, gemm_cache_, gemm_ws_, stream_);
+                } else {
+                    kernels::launch_lm_head_argmax(
+                        weights_.lm_head, gpu_buf_.d_head_mixed, gpu_buf_.d_out_tokens,
+                        /*M=*/1, gemm_cache_, gemm_ws_, stream_);
+                }
+                first_tok = sample_single_row_from_head(
+                    st, /*draw_pos=*/N_p - 1, prompt[static_cast<size_t>(N_p - 1)],
+                    /*logits_already_computed=*/false, &first_lp);
             }
-            first_tok = sample_single_row_from_head(
-                st, /*draw_pos=*/N_p - 1, prompt[static_cast<size_t>(N_p - 1)],
-                /*logits_already_computed=*/false, &first_lp);
             st.committed_len = N_p;
             st.seq_tokens.assign(prompt.begin(), prompt.end());
         }
@@ -1022,30 +1061,28 @@ struct Engine::Impl {
         // --------------------------------------------------------------------
         // TIER 3: High-TFLOPS Chunked Tensor Core Prefill (`N_p - L_0 >= 2`)
         //   Evaluates `lm_head` ONLY on the 1 final row (`M = 1`), zero wasted pass!
-        //   - For `N_p <= 256`: run ONE single undivided pass and checkpoint at `N_p`.
-        //   - For `N_p > 256`: use `body_cut = (N_p - 17) & ~3` so the tail chunk is ALWAYS
-        //     `17 .. 20` tokens (`<= 24`, hitting fast narrow-M decode MoE without re-sweeping
-        //     the 18.12 GiB expert slab!) while caching the shared document prefix!
+        // Short prompts need only a full-head checkpoint. A shared document
+        // also gets a page-aligned snapshot before the trailing question.
         // --------------------------------------------------------------------
         else {
-            const bool cache_on = (cfg_.enable_prefix_cache && prefix_cache_.enabled());
-            int32_t mid_cut = -1;
-            if (cache_on && N_p > 256) {
-                const int32_t tc = PrefixCheckpointCache::find_system_or_turn_cut(prompt.data(), L_0, N_p);
-                if (tc >= L_0 + 128 && N_p - tc >= 8 && N_p - tc <= 24) {
-                    mid_cut = tc;
-                } else {
-                    const int32_t body_cut = (N_p - 17) & ~3; // Guarantees 17 <= N_p - body_cut <= 20 (strictly <= 24!)
-                    if (body_cut > L_0 + 64) {
-                        mid_cut = body_cut;
-                    } else if (tc >= L_0 + 128 && N_p - tc >= 16) {
-                        mid_cut = tc;
-                    }
-                }
+            const bool cache_on = cfg_.enable_prefix_cache && prefix_cache_.enabled();
+            const int32_t mid_cut = cache_on
+                ? PrefixCheckpointCache::checkpoint_cut(prompt.data(), L_0, N_p) : -1;
+            // Preserve the page-aligned fallback for longer edits. Also
+            // capture the start of a short question where the tokenizer
+            // found a paragraph boundary, even if that page is partial.
+            const int32_t doc = st.req.document_end;
+            const int32_t question_cut = cache_on && N_p >= 2048 && doc >= N_p - 80 &&
+                doc <= N_p - 12 && doc > L_0 && doc > mid_cut &&
+                (mid_cut >= 0 || L_0 == ((N_p - 96) & ~(kKvPageSize - 1))) ? doc : -1;
+            // Keep one earlier natural chunk boundary for longer edits. Avoid
+            // a second split, and populate the full draft ring for both cuts.
+            int32_t chunk_cut = -1;
+            if (mid_cut > 0 && N_p >= 8192 && prefix_cache_.live_checkpoints() + 3 < cache_slots_) {
+                const int32_t last = L_0 + ((mid_cut - L_0 - 1) / prefill_chunk_) * prefill_chunk_;
+                if (last > L_0 && N_p - last >= 256) chunk_cut = last;
             }
-            // A later request can replace the saved prompt tail with a
-            // shorter one. Keep a full ring at the earliest checkpoint.
-            const int32_t first_end = mid_cut > 0 ? mid_cut : N_p;
+            const int32_t first_end = chunk_cut > 0 ? chunk_cut : mid_cut > 0 ? mid_cut : N_p;
             const int32_t df2_win_start = std::max<int32_t>(0, first_end - kDfWindow);
 
             std::vector<int32_t> chunk_prev2;
@@ -1053,8 +1090,9 @@ struct Engine::Impl {
             while (cur_pos < N_p) {
                 int32_t next_end = std::min<int32_t>(N_p, cur_pos + prefill_chunk_);
                 if (mid_cut > cur_pos && mid_cut < next_end) {
-                    next_end = mid_cut; // Pause at most ONCE at `<= 20`-token tail boundary
+                    next_end = mid_cut;
                 }
+                if (question_cut > cur_pos && question_cut < next_end) next_end = question_cut;
                 const int chunk_len = next_end - cur_pos;
                 const bool is_final = (next_end == N_p);
                 const int tap_tail  = (next_end > df2_win_start)
@@ -1085,7 +1123,7 @@ struct Engine::Impl {
 
                 cur_pos = next_end;
 
-                if (cache_on && mid_cut > 0 && cur_pos == mid_cut) {
+                if (cur_pos == mid_cut || cur_pos == chunk_cut || cur_pos == question_cut) {
                     prefix_cache_.save_checkpoint(
                         st.req.session_id, prompt.data(), cur_pos, st.slot_id,
                         attn_pool_, gpu_buf_.d_ple_hist, /*d_head_mixed_src=*/nullptr, stream_);
@@ -1120,7 +1158,7 @@ struct Engine::Impl {
         if (save_head_mixed_ptr != nullptr && cfg_.enable_prefix_cache && prefix_cache_.enabled() && N_p >= 8) {
             prefix_cache_.save_checkpoint(
                 st.req.session_id, prompt.data(), N_p, st.slot_id,
-                attn_pool_, gpu_buf_.d_ple_hist, save_head_mixed_ptr, stream_);
+                attn_pool_, gpu_buf_.d_ple_hist, save_head_mixed_ptr, stream_, need_logits ? -1 : first_tok);
         }
 
         if (st.req.max_new_tokens <= 0 || !keep_going) {
@@ -1192,8 +1230,6 @@ struct Engine::Impl {
 
             total_requests_.fetch_add(1, std::memory_order_relaxed);
             total_prompt_toks_.fetch_add(static_cast<uint64_t>(np), std::memory_order_relaxed);
-            suffix_pool_.checkout_or_sync(st.req.session_id, st.req.prompt_tokens.data(),
-                                          st.req.prompt_tokens.size(), st.suffix);
 
             const auto t_pf0 = Clock::now();
             const bool need_log = request_needs_full_logits(st.req.sampling);
@@ -1440,9 +1476,19 @@ struct Engine::Impl {
         lat.top_k = kDfTopK;
         lat.has_pairs = lat.pairs_include_unary = lat.has_primary_path = true;
 
+        // Compact only the proposal distribution. Include the pending anchor
+        // and the speculative history of block two in the coverage check.
+        static const bool force_full = std::getenv("SF_DFLASH_FULL_HEAD") != nullptr;
+        auto covered = [](int32_t id) {
+            return id >= 0 && (id < kDraftCommonRows || (id >= kDraftTailStart && id < kVocabSize));
+        };
+        const auto first = st.seq_tokens.end() - std::min<size_t>(31, st.seq_tokens.size());
+        const bool common = !force_full && covered(st.pending_anchor) &&
+                            std::all_of(first, st.seq_tokens.end(), covered);
         auto draft = [&](int offset, int anchor) {
             const auto start = Clock::now();
-            run_df2_draft_slot(st.slot_id, anchor, st.committed_len + offset);
+            const bool compact = common && std::all_of(lat.primary_ids, lat.primary_ids + offset, covered);
+            run_df2_draft_slot(st.slot_id, anchor, st.committed_len + offset, compact);
             cudaStreamSynchronize(stream_);
             bucket_costs_.observe_draft_ms(elapsed_ms(start, Clock::now()));
             lat.num_positions = offset + horizon;
@@ -1464,7 +1510,71 @@ struct Engine::Impl {
         // mask with the predicted anchor. Only target-verified taps are committed.
         float reach = 1.0f;
         for (int p = 0; p < horizon; ++p) reach *= lat.primary_conf[p];
-        if (reach >= 0.40f) draft(horizon, lat.primary_ids[horizon - 1]);
+        if (st.neural.extend(reach)) {
+            // extend_neural_plan can fill these positions without another
+            // graph replay if the first block continues a verified span.
+            if (st.edits && st.edits->copy.continuation(lat.primary_ids, horizon, 8, 6).size() >= 7)
+                return;
+            draft(horizon, lat.primary_ids[horizon - 1]);
+        }
+    }
+
+    // Index verified history lazily, after TTFT. Restrict the more expensive
+    // structural index to the recent tail, even for a 1M-token document.
+    bool propose_edit(ActiveSlot& st, int cap, int& copy_offered) {
+        const size_t n = st.suffix.size();
+        const int32_t* tokens = st.suffix.data();
+        if (cap <= 0 || !n) return false;
+        if (!st.edits || n - st.edits->start > 32768) {
+            st.edits = std::make_unique<EditState>();
+            st.edits->start = st.edits->indexed = n - std::min<size_t>(n, 8192);
+        }
+        auto& edit = *st.edits;
+        auto& copy = edit.copy;
+        copy.add_source_tokens(tokens + edit.indexed, n - edit.indexed);
+        edit.indexed = n;
+        if (st.res.generated_tokens == 1 && !st.req.prediction_tokens.empty())
+            copy.set_prediction(std::move(st.req.prediction_tokens), st.pending_anchor);
+        auto chain = copy.propose_copy(tokens, n, cap);
+        // A four-token suffix is useful again after a successful copy.
+        // A fresh incidental match needs greater support before skipping
+        // the neural block, especially in tables and ordinary prose.
+        const bool locked = copy.predicted() || copy.resumed() ||
+                            copy.last_match() >= (copy.current_width() > 8 ? 4 : 10);
+        const bool from_copy = locked && chain.size() >= size_t(std::min(4, cap));
+        if (!from_copy) {
+            if (!st.req.sam_literals || cap < 8) return false;
+            const auto& literals = *st.req.sam_literals;
+            const auto* recent = tokens + edit.start;
+            const size_t length = n - edit.start;
+            edit.sam.append(recent, length, literals);
+            chain = edit.sam.extend_chain(recent, length, literals, cap);
+            if (chain.size() < 8) return false;
+        }
+        st.step_plan = TreePlanner::build_copy_chain(st.pending_anchor, st.committed_len, chain);
+        if (from_copy) copy_offered = st.step_plan.primary_depth;
+        return st.step_plan.num_nodes > 1;
+    }
+
+    // A confident neural block may end inside a known edited span. Probe
+    // its continuation without training on any hypothetical token.
+    static void extend_neural_plan(ActiveSlot& st, int cap) {
+        auto& pl = st.step_plan;
+        const int n = pl.num_nodes;
+        if (!st.edits || n < 4 || n != pl.max_depth + 1 || n > cap) return;
+        if (n == kDfBlockSize && pl.reach_prob[n - 1] >= 0.28f && cap >= n + 3) {
+            const auto& copy = st.edits->copy;
+            const auto tail = copy.continuation(pl.tokens + 1, n - 1, std::min(cap - n + 1, 8), 6);
+            if (tail.size() >= 4)
+                for (int32_t tok : tail) TreePlanner::extend_chain(pl, tok);
+            return;
+        }
+        // Recycle only into spare rows, with no larger graph bucket.
+        if (n == pl.bucket_m) return;
+        const auto& recycler = st.edits->recycler;
+        const int32_t next = recycler.lookup(pl.tokens[n - 2], pl.tokens[n - 1]);
+        if (next >= 0 && recycler.lookup(pl.tokens[n - 3], pl.tokens[n - 2]) == pl.tokens[n - 1])
+            TreePlanner::extend_chain(pl, next);
     }
 
     // ------------------------------------------------------------------------
@@ -1517,6 +1627,8 @@ struct Engine::Impl {
 
         const bool save_checkpoints = cfg_.enable_prefix_cache && prefix_cache_.enabled();
         bool needs_df2_history[kMaxTreeNodes]{};
+        int copy_offered[kMaxTreeNodes]{};
+        int neural_offered[kMaxTreeNodes]{};
         const bool use_suffix =
             (eff_drafter == DrafterMode::Hybrid || eff_drafter == DrafterMode::Suffix) &&
             (per_slot_budget > 1);
@@ -1533,14 +1645,6 @@ struct Engine::Impl {
             ActiveSlot& st = *batch[static_cast<size_t>(i)];
             const int rem_gen = st.req.max_new_tokens - st.res.generated_tokens;
 
-            // Keep `st.suffix` synchronized up through `[seq_tokens ..., pending_anchor]`
-            if (st.suffix.size() == static_cast<size_t>(st.committed_len)) {
-                st.suffix.append(st.pending_anchor);
-            } else if (st.suffix.size() != static_cast<size_t>(st.committed_len + 1)) {
-                st.suffix.sync(st.seq_tokens.data(), st.seq_tokens.size());
-                st.suffix.append(st.pending_anchor);
-            }
-
             DrafterMode slot_mode = eff_drafter;
             // A slot can resume neural drafting when the rest of its batch
             // retires. Determine that eligibility before the batch row cap.
@@ -1553,18 +1657,35 @@ struct Engine::Impl {
             bool slot_sfx = use_suffix &&
                 (slot_mode == DrafterMode::Hybrid || slot_mode == DrafterMode::Suffix);
 
+            // Never delay first-token delivery for indexing. If a large
+            // batch shrinks, initialize from all tokens verified so far.
+            if (slot_sfx && slot_b > 1 && !st.suffix_ready) {
+                // Bound the advisory index independently of the full target context.
+                const size_t history = std::min<size_t>(st.seq_tokens.size(), 131072);
+                suffix_pool_.checkout_or_sync(st.req.session_id,
+                    st.seq_tokens.data() + (st.seq_tokens.size() - history), history, st.suffix);
+                st.suffix.append(st.pending_anchor);
+                st.suffix_ready = true;
+            }
+
             // In multi-stream batches (C >= 2), only expand Suffix tokens on high-certainty Order-6/12 matches
             // so general prose stays in compact M = C Tensor Core buckets without wasted MoE DRAM traffic!
-            if (C >= 2 && slot_sfx) {
+            if (C >= 2 && slot_sfx && slot_b > 1 && st.req.prediction_tokens.empty() &&
+                !(st.edits && st.edits->copy.predicted())) {
                 SuffixBranchProposal peek_c{};
                 if (st.suffix.propose_branches(slot_b, 1, &peek_c) <= 0 || peek_c.match_len < 6) {
                     slot_sfx = false;
                 }
             }
 
+            const int cap = std::min(slot_b - 1, std::clamp(cfg_.spec_max_chain, 1, kMaxSpecTreeNodes - 1));
             if (slot_b <= 1 || (!slot_df2 && !slot_sfx) || rem_gen <= 0 ||
                 st.committed_len + slot_b + 2 >= cfg_.max_context) {
                 st.step_plan = TreePlanner::build_single_token(st.pending_anchor, st.committed_len);
+            } else if (slot_sfx && (C == 1 || !st.req.prediction_tokens.empty() || st.edits) &&
+                       st.req.sampling.temperature <= 0.25f && propose_edit(st, cap, copy_offered[i])) {
+                // The same target forward and exact walk below verify every
+                // copy, substitution and skeleton proposal.
             } else {
                 // A long match can supply the proposals without a draft pass.
                 bool skip_df2_for_sfx_lockon = false;
@@ -1598,6 +1719,10 @@ struct Engine::Impl {
                     slot_sfx ? &st.suffix : nullptr,
                     bucket_costs_,
                     run_df2_now);
+                if (run_df2_now) {
+                    neural_offered[i] = std::min(st.step_plan.primary_depth, kDfBlockSize - 1);
+                    extend_neural_plan(st, cap);
+                }
             }
 
             st.batch_row0 = total_rows;
@@ -1767,6 +1892,22 @@ struct Engine::Impl {
             const SpecTreePlan& pl = st.step_plan;
             const TreeVerifyOutcome out = TreePlanner::verify_tree_picks(
                 pl, gpu_buf_.h_out_tokens + st.batch_row0);
+            if (st.edits) {
+                // Learn substitutions only from a verified prefix and the
+                // subsequent correction. Rejected rows supply hints only.
+                st.edits->copy.record_outcome(copy_offered[i], out.num_accepted_tokens - 1);
+                for (int m = 0; m < pl.num_nodes; ++m) {
+                    const int g = st.batch_row0 + m;
+                    st.edits->recycler.record(hm.prev2_ids[2 * g + 1], pl.tokens[m],
+                                              gpu_buf_.h_out_tokens[g]);
+                }
+            }
+            if (neural_offered[i]) {
+                const int offered = neural_offered[i];
+                const int count = std::min(offered, out.num_accepted_tokens - 1);
+                const int hits = std::count(out.emitted_sources, out.emitted_sources + count, TokenSource::DFlash);
+                st.neural.observe(hits, offered);
+            }
             const int keep_off = total_keep;
             int n_keep = 0;
             bool slot_alive = true;
@@ -1799,10 +1940,8 @@ struct Engine::Impl {
                 st.committed_len += n_keep;
                 st.pending_anchor = out.emitted_tokens[n_keep - 1];
 
-                // Append newly emitted tokens `[0 .. n_keep - 2]` into `st.suffix`
-                for (int k = 0; k + 1 < n_keep; ++k) {
-                    st.suffix.append(out.emitted_tokens[k]);
-                }
+                // The suffix index includes the new pending anchor.
+                if (st.suffix_ready) st.suffix.append(out.emitted_tokens, n_keep);
             }
 
             cinfo[i].st         = &st;
@@ -1909,9 +2048,8 @@ struct Engine::Impl {
 
         // Save completed conversation history into `SessionSuffixPool` & `PrefixCheckpointCache`
         if (st.res.ok && !st.seq_tokens.empty()) {
-            st.suffix.sync(st.seq_tokens.data(), st.seq_tokens.size());
-            if (st.pending_anchor > 0) st.suffix.append(st.pending_anchor);
-            suffix_pool_.checkin(st.req.session_id, st.suffix);
+            if (st.suffix_ready && st.suffix.size() <= 131072)
+                suffix_pool_.checkin(st.req.session_id, st.suffix);
 
             if (cfg_.enable_prefix_cache && prefix_cache_.enabled() &&
                 st.committed_len >= 16 && st.committed_len > st.res.prompt_tokens) {
@@ -1958,6 +2096,9 @@ struct Engine::Impl {
         auto cb    = std::move(st.on_done);
         auto final = std::move(st.res);
         st.phase   = SlotPhase::Idle;
+        st.suffix_ready = false;
+        st.edits.reset();
+        st.neural = {};
         st.seq_tokens.clear();
         st.committed_len = 0;
 
@@ -2021,7 +2162,8 @@ struct Engine::Impl {
                 // poll in 220 us steps ONLY while new requests keep arriving (single C=1 requests add just
                 // 0.22 ms, while 32 concurrent HTTP threads coalesce into ONE fused 40-layer prefill!).
                 if (!pending_queue_.empty() && active_slots_ > 1 &&
-                    pending_queue_.size() < static_cast<size_t>(active_slots_)) {
+                    pending_queue_.size() < static_cast<size_t>(active_slots_) &&
+                    !(pending_queue_.size() == 1 && prefix_cache_.has_exact(pending_queue_.front().req.prompt_tokens))) {
                     for (int spin = 0; spin < 14; ++spin) {
                         const size_t prev_q = pending_queue_.size();
                         if (prev_q >= static_cast<size_t>(active_slots_)) break;

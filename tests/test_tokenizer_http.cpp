@@ -826,6 +826,8 @@ int main() {
         st.loaded = true;
         st.model_alias = "qwen4-35b-a3b";
         st.max_context = 1048576;
+        st.kv_pages_total = 16832;
+        st.kv_capacity_tokens = st.kv_pages_total * 64;
         st.max_running = 32;
         st.load_time_ms = 618.4;
         st.model_mapped_gib = 20.81;
@@ -1006,6 +1008,8 @@ int main() {
         CHECK(h.status == 200);
         sf::json::Value hj;
         CHECK(sf::json::parse(h.body, hj));
+        CHECK(hj.get("kv_pages_total").as_int() == 16832);
+        CHECK(hj.get("kv_capacity_tokens").as_int() == 16832 * 64);
         CHECK(hj.get("loaded").as_bool() == true);
         CHECK(hj.get("model").as_string() == "qwen4-35b-a3b");
 
@@ -1019,6 +1023,8 @@ int main() {
         CHECK(met.status == 200);
         sf::json::Value mj;
         CHECK(sf::json::parse(met.body, mj));
+        CHECK(mj.get("kv_pages_total").as_int() == 16832);
+        CHECK(mj.get("kv_capacity_tokens").as_int() == 16832 * 64);
         CHECK(mj.get("history").get("tok_s").is_array());
         CHECK(mj.get("hardware").get("gpus").is_array());
 
