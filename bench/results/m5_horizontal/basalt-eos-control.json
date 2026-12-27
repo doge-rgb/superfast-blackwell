@@ -1,0 +1,246 @@
+[
+  {
+    "request": {
+      "temperature": 0,
+      "top_p": 1,
+      "top_k": 0,
+      "seed": 42,
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Reply with exactly OK."
+        }
+      ],
+      "ignore_eos": false,
+      "max_tokens": 16,
+      "model": "qwen4-35b-a3b"
+    },
+    "status": 200,
+    "events": [
+      {
+        "id": "chatcmpl-b3c884366093492cb73bdd4a",
+        "object": "chat.completion.chunk",
+        "created": 1798363797,
+        "model": "qwen4-35b-a3b",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant",
+              "content": ""
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-b3c884366093492cb73bdd4a",
+        "object": "chat.completion.chunk",
+        "created": 1798363797,
+        "model": "qwen4-35b-a3b",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "OK"
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-b3c884366093492cb73bdd4a",
+        "object": "chat.completion.chunk",
+        "created": 1798363797,
+        "model": "qwen4-35b-a3b",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "."
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-b3c884366093492cb73bdd4a",
+        "object": "chat.completion.chunk",
+        "created": 1798363797,
+        "model": "qwen4-35b-a3b",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": null,
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 28,
+          "prompt_ms": 108.9,
+          "prompt_per_token_ms": 3.889,
+          "prompt_per_second": 257.1,
+          "predicted_n": 3,
+          "predicted_ms": 104.3,
+          "predicted_per_token_ms": 34.767,
+          "predicted_per_second": 28.8,
+          "read_ms": 108.6,
+          "read_per_second": 257.8,
+          "decode_windows": 3,
+          "decode_window_tokens": 3,
+          "draft_n": 12,
+          "draft_n_accepted": 2
+        }
+      },
+      {
+        "id": "chatcmpl-b3c884366093492cb73bdd4a",
+        "object": "chat.completion.chunk",
+        "created": 1798363797,
+        "model": "qwen4-35b-a3b",
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 28,
+          "completion_tokens": 3,
+          "total_tokens": 31,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          }
+        }
+      }
+    ]
+  },
+  {
+    "request": {
+      "temperature": 0,
+      "top_p": 1,
+      "top_k": 0,
+      "seed": 42,
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Reply with exactly OK."
+        }
+      ],
+      "ignore_eos": true,
+      "max_tokens": 16,
+      "model": "qwen4-35b-a3b"
+    },
+    "status": 200,
+    "events": [
+      {
+        "id": "chatcmpl-5ab12a0e61524bc6b6083024",
+        "object": "chat.completion.chunk",
+        "created": 1798363797,
+        "model": "qwen4-35b-a3b",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant",
+              "content": ""
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-5ab12a0e61524bc6b6083024",
+        "object": "chat.completion.chunk",
+        "created": 1798363797,
+        "model": "qwen4-35b-a3b",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "OK"
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-5ab12a0e61524bc6b6083024",
+        "object": "chat.completion.chunk",
+        "created": 1798363797,
+        "model": "qwen4-35b-a3b",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "."
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-5ab12a0e61524bc6b6083024",
+        "object": "chat.completion.chunk",
+        "created": 1798363797,
+        "model": "qwen4-35b-a3b",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": null,
+        "timings": {
+          "cache_n": 23,
+          "prompt_n": 5,
+          "prompt_ms": 6.6,
+          "prompt_per_token_ms": 1.32,
+          "prompt_per_second": 757.6,
+          "predicted_n": 3,
+          "predicted_ms": 125.3,
+          "predicted_per_token_ms": 41.767,
+          "predicted_per_second": 23.9,
+          "read_ms": 0.0,
+          "read_per_second": null,
+          "decode_windows": 3,
+          "decode_window_tokens": 3,
+          "draft_n": 12,
+          "draft_n_accepted": 2
+        }
+      },
+      {
+        "id": "chatcmpl-5ab12a0e61524bc6b6083024",
+        "object": "chat.completion.chunk",
+        "created": 1798363797,
+        "model": "qwen4-35b-a3b",
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 28,
+          "completion_tokens": 3,
+          "total_tokens": 31,
+          "prompt_tokens_details": {
+            "cached_tokens": 23
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          }
+        }
+      }
+    ]
+  }
+]

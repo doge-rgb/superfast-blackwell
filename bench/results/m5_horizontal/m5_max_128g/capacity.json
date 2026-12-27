@@ -1,0 +1,26 @@
+{
+  "source": "bench/smoke_m5.py --pool 1048576",
+  "phase": "A",
+  "page_tokens": 64,
+  "kv_pool_tokens": 1048576,
+  "metrics": {
+    "mtp": {
+      "spec_mode": "mtp",
+      "kv_total_pages": 16384,
+      "kv_pool_bytes": 27313307648,
+      "metal_allocated_bytes": 95918213120,
+      "metal_current_allocated_bytes": 95924207616,
+      "bf16_fallback_dispatches": 0,
+      "max_verify_slots": 8
+    },
+    "dflash2-tree": {
+      "spec_mode": "dflash2-tree",
+      "kv_total_pages": 16384,
+      "kv_pool_bytes": 27313307648,
+      "metal_allocated_bytes": 96708577280,
+      "metal_current_allocated_bytes": 96714571776,
+      "bf16_fallback_dispatches": 0,
+      "max_verify_slots": 8
+    }
+  }
+}

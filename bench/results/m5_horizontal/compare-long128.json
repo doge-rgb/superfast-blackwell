@@ -1,0 +1,120 @@
+{
+  "strategies": [
+    "dflash2-tree",
+    "dflash2-tree"
+  ],
+  "errors": [],
+  "warnings": [],
+  "strict_output": false,
+  "exact_output_matches": 0,
+  "total_requests": 3,
+  "superfast_counter_deltas": [
+    {
+      "ll12_direct_dispatches": 2800,
+      "ll12_group_dispatches": 0,
+      "ll12_tiled_dispatches": 6440,
+      "bf16_fallback_dispatches": 0,
+      "emitted_tokens_total": 96
+    },
+    null
+  ],
+  "median_decode_tps": [
+    {},
+    {}
+  ],
+  "batches": {
+    "sf/128k/cold": {
+      "comparable": true,
+      "cached_fraction": {
+        "baseline": [
+          0.0
+        ],
+        "candidate": [
+          0.0
+        ]
+      },
+      "exact_output_match": false,
+      "quality": [
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 1,
+          "completion_tokens": [
+            32,
+            32
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        }
+      ],
+      "wall_speedup": 3.238767471620916,
+      "ttft_speedup": 3.247875957333125,
+      "decode_speedup": 1.9443268307790305
+    },
+    "sf/128k/repeat": {
+      "comparable": true,
+      "cached_fraction": {
+        "baseline": [
+          1.0
+        ],
+        "candidate": [
+          1.0
+        ]
+      },
+      "exact_output_match": false,
+      "quality": [
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 1,
+          "completion_tokens": [
+            32,
+            32
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        }
+      ],
+      "wall_speedup": 1.765450009969407,
+      "ttft_speedup": 0.9038785770221686,
+      "decode_speedup": 1.7970641959317237
+    },
+    "sf/128k/reask": {
+      "comparable": true,
+      "cached_fraction": {
+        "baseline": [
+          0.9992941951471995
+        ],
+        "candidate": [
+          0.9997961008203021
+        ]
+      },
+      "exact_output_match": false,
+      "quality": [
+        {
+          "exact_output_match": false,
+          "common_prefix_chars": 0,
+          "completion_tokens": [
+            32,
+            32
+          ],
+          "completion_tokens_delta": 0,
+          "finish_reason": [
+            "length",
+            "length"
+          ],
+          "ignore_eos": true
+        }
+      ],
+      "wall_speedup": 2.798482918142941,
+      "ttft_speedup": 5.023322217096786,
+      "decode_speedup": 2.4340812103975757
+    }
+  }
+}

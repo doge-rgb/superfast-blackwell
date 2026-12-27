@@ -1,6 +1,6 @@
 # superfast-blackwell
 
-**English** | [Simplified Chinese](README.zh-CN.md)
+**English** | [简体中文](README.zh-CN.md)
 
 [Basalt](https://github.com/jesdga95/basalt) is currently our fastest local LLM inference baseline on NVIDIA Blackwell. **superfast-blackwell** is a bare-metal, zero-framework C++20/CUDA engine for `sm_121a`. It runs `Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt` + **DFlash2** across a native **1M (`1,048,576`-token)** context window without Basalt, vLLM, TensorRT-LLM, llama.cpp, PyTorch or cuBLAS.
 
@@ -50,6 +50,82 @@ Both engines served 151 identical streaming HTTP requests at temperature zero wi
 | `32k` follow-up TTFT, ms / E2E, tok/s | **63.37** / **80.25** | 175.93 / 66.07 | **2.78×** / **1.21×** |
 | Deterministic accuracy | 5/5 | 5/5 | — |
 | [Live agent tool calls](bench/results/live_agent_tools.json) | 13/13 | — | — |
+
+## Cross-Device Benchmark vs Apple M5 Max (40-Core GPU · 128 GiB)
+
+[Report](bench/results/m5_horizontal/BENCHMARK_VS_M5_MAX_128G.md) · [Summary JSON](bench/results/m5_horizontal/summary_vs_m5_max_128g.json) · [Raw JSON](bench/results/m5_horizontal/)
+
+**RTX Spark N1X** (Blackwell, 120 GiB) ran `superfast-blackwell` at `ecfa73e` with Qwen4-35B-A3B 1.8-NVFP4 + DFlash2, 64 slots and a 1M physical INT8 KV pool (1,077,248 tokens). **M5 Max** ran Qwen4-35B-A3B Full BF16 LL12 with MTP or DFlash2. The [superfast archive at `a7a6226`](https://github.com/doge-rgb/superfast/tree/a7a6226) covers 512K–1M BF16 KV. Timed runs used 512K physical KV, 1M logical context and eight slots (16 for C16). The 1M physical run measured capacity only.
+
+The same 80 streaming requests ran on both DFlash2 systems. The M5 MTP archive covers the 45 portable requests. Weight precision, engines and cache policies differ. Only the two Code Rename outputs matched exactly across devices.
+
+| Single stream · output tokens | RTX Spark NVFP4 (DFlash2) | M5 Max BF16 LL12 (MTP) | M5 Max BF16 LL12 (DFlash2) | Speedup (vs MTP / vs DFlash2) |
+| --- | ---: | ---: | ---: | ---: |
+| `llm/C1` Chinese 400 · TTFT, ms | **61.39** | 187.94 | 186.93 | 3.06× / 3.04× |
+| `llm/C1` Chinese 400 · E2E (decode), tok/s | **80.64** (81.49) | 53.82 (55.08) | 54.00 (55.26) | 1.50× / 1.49× |
+| `sf/C1` English 256 · TTFT, ms | **76.33** | 242.23 | 262.43 | 3.17× / 3.44× |
+| `sf/C1` English 256 · E2E (decode), tok/s | **94.59** (97.00) | 54.05 (56.74) | 53.72 (56.63) | 1.75× / 1.76× |
+| Story · 256 · first TTFT, ms | **62.27** | 95.47 | 95.63 | 1.53× / 1.54× |
+| Story · 256 · E2E, tok/s | **81.52** | 52.99 | 47.82 | 1.54× / 1.70× |
+| Story · 256 · decode, tok/s | **81.26** | 53.39 | 48.50 | 1.52× / 1.68× |
+| Code Rename · 597 (EOS) · first TTFT, ms | **348.29** | 1,299.03 | 1,263.46 | 3.73× / 3.63× |
+| Code Rename · 597 (EOS) · E2E, tok/s | **485.34** | 172.84 | 181.80 | 2.81× / 2.67× |
+| Code Rename · 597 (EOS) · decode, tok/s | **548.44** | 209.68 | 218.44 | 2.62× / 2.51× |
+
+**TTFT** ends at the first nonempty delta. **E2E** counts output tokens per second from batch release through the final stream. Story and Code Rename show first TTFT and median rates over three and two runs respectively. All Code Rename runs stopped naturally at 597 tokens. Speedups use the unrounded leading values, Spark ÷ M5 for rates and M5 ÷ Spark for time. A dash marks unavailable data.
+
+| Concurrent · batch E2E (Σ decode) and median TTFT | RTX Spark NVFP4 (DFlash2) | M5 Max BF16 LL12 (MTP) | M5 Max BF16 LL12 (DFlash2) | Speedup (vs MTP / vs DFlash2) |
+| --- | ---: | ---: | ---: | ---: |
+| `llm/C2` Chinese · E2E (Σ), tok/s | **128.73** (130.38) | 71.65 (74.48) | 65.16 (74.48) | 1.80× / 1.98× |
+| `llm/C2` · TTFT, ms | **70.16** | 111.11 | 106.21 | 1.58× / 1.51× |
+| `llm/C4` Chinese · E2E (Σ), tok/s | **167.71** (172.04) | 87.87 (90.70) | 86.59 (89.36) | 1.91× / 1.94× |
+| `llm/C4` · TTFT, ms | **55.02** | 111.73 | 110.41 | 2.03× / 2.01× |
+| `llm/C8` Chinese · E2E (Σ), tok/s | **217.99** (238.73) | 107.27 (112.75) | 107.42 (112.54) | 2.03× / 2.03× |
+| `llm/C8` · TTFT, ms | 249.33 | 207.72 | **126.29** | 0.83× / 0.51× |
+| `llm/C16` Chinese · E2E (Σ), tok/s | **304.85** (341.43) | — | 130.38 (137.16) | — / 2.34× |
+| `llm/C16` · TTFT, ms | **447.21** | — | 758.82 | — / 1.70× |
+| `sf/C2` Mixed · E2E (Σ), tok/s | **105.22** (118.46) | 67.89 (69.92) | 57.19 (66.26) | 1.55× / 1.84× |
+| `sf/C2` · TTFT, ms | **37.05** | 103.83 | 111.45 | 2.80× / 3.01× |
+| `sf/C4` Mixed · E2E (Σ), tok/s | **140.87** (162.93) | 88.68 (90.33) | 88.09 (89.77) | 1.59× / 1.60× |
+| `sf/C4` · TTFT, ms | 134.78 | **122.75** | 129.47 | 0.91× / 0.96× |
+| `sf/C8` Mixed · E2E (Σ), tok/s | **191.02** (223.67) | 101.64 (104.53) | 102.12 (105.10) | 1.88× / 1.87× |
+| `sf/C8` · TTFT, ms | **156.37** | 264.58 | 275.25 | 1.69× / 1.76× |
+| `sf/C16` Mixed · E2E (Σ), tok/s | **252.51** (298.11) | — | 115.77 (123.56) | — / 2.18× |
+| `sf/C16` · TTFT, ms | **526.78** | — | 1,621.33 | — / 3.08× |
+
+Each `llm` stream generates 400 tokens and each `sf` stream 256. C1 through C8 reuse earlier prompts. C16 starts on a fresh server. Σ sums per-stream decode estimates between the first and last visible deltas.
+
+| Long context · TTFT, ms (cold prefill, tok/s) · cached/prompt | RTX Spark NVFP4 (DFlash2) | M5 Max BF16 LL12 (MTP) | M5 Max BF16 LL12 (DFlash2) | Speedup (vs MTP / vs DFlash2) |
+| --- | ---: | ---: | ---: | ---: |
+| 7.5K · cold | **3,177.30** (2,384.10) · 0/7,575 | 7,769.74 (974.94) · 0/7,575 | 7,984.18 (948.75) · 0/7,575 | 2.45× / 2.51× |
+| 29.3K · cold | **10,072.48** (2,916.16) · 0/29,373 | 31,456.43 (933.77) · 0/29,373 | 32,190.36 (912.48) · 0/29,373 | 3.12× / 3.20× |
+| 127.5K · cold | **49,171.71** (2,593.24) · 0/127,514 | — | 159,703.61 (798.44) · 0/127,514 | — / 3.25× |
+| 29.3K · exact repeat | **1.74** · 29,396/29,396 | 4.33 · 29,396/29,396 | 4.31 · 29,396/29,396 | 2.50× / 2.48× |
+| 127.5K · exact repeat | 4.06 · 127,514/127,514 | — | **3.67** · 127,514/127,514 | — / 0.90× |
+| 7.5K · changed question | **62.54** · 7,555/7,579 | 403.86 · 7,488/7,579 | 368.14 · 7,488/7,579 | 6.46× / 5.89× |
+| 29.3K · changed question · `reask` | **56.60** · 29,353/29,377 | 294.31 · 29,312/29,377 | 325.58 · 29,312/29,377 | 5.20× / 5.75× |
+| 29.3K · changed question · `change_1` | **55.97** · 29,372/29,393 | 343.40 · 29,312/29,393 | 355.71 · 29,312/29,393 | 6.14× / 6.36× |
+| 29.3K · changed question · `change_2` | **55.28** · 29,372/29,395 | 340.97 · 29,312/29,395 | 343.05 · 29,312/29,395 | 6.17× / 6.21× |
+| 127.5K · changed question | **64.76** · 127,488/127,514 | — | 325.30 · 127,424/127,514 | — / 5.02× |
+| 29.3K · follow-up | **59.71** · 29,396/29,427 | 166.63 · 29,396/29,427 | 167.71 · 29,396/29,427 | 2.79× / 2.81× |
+
+Cold prefill divides uncached input tokens by TTFT in seconds. Each fraction shows server-reported `cached_tokens / prompt_tokens`.
+
+- The 7.5K cold and changed questions use `7500@0`. The M5 7.5K repeat used Python source from `core` (`llm/8000/warm`), outside the portable comparison.
+- The 29.3K cold and `reask` rows use `29300@30000`. The repeat, `change_1`, `change_2` and follow-up use `29300@400000`.
+
+| Startup and memory | RTX Spark NVFP4 (DFlash2) | M5 Max BF16 LL12 (MTP) | M5 Max BF16 LL12 (DFlash2) | Speedup (vs MTP / vs DFlash2) |
+| --- | ---: | ---: | ---: | ---: |
+| `portable` · launch to `/health` 200, s | 9.06 | **4.42** | 4.45 | 0.49× / 0.49× |
+| `c16` · launch to `/health` 200, s | **1.43** | — | 4.40 | — / 3.08× |
+| `long128` · launch to `/health` 200, s | **1.43** | — | 3.16 | — / 2.20× |
+| Peak RSS, GiB | 56.46 / 53.41 / 56.76 | 64.76 / — / — | 65.83 / 57.37 / 66.34 | — |
+| Peak GPU, GiB | 45.69 / 45.71 / 45.68 | — | — | — |
+| Peak UMA increase, GiB | 45.77 / 45.26 / 45.02 | — | — | — |
+| Metal buffers · 512K KV, GiB | — | 76.61 / — / — | 77.35 / 77.97 / 77.35 | — |
+| Metal buffers · 1M KV, GiB | — | 89.33 | 90.07 | — |
+
+Memory triples follow **portable / c16 / long128** order. The first M5 figures cover the full `core` run. Startup ends at the first loaded HTTP 200. Each suite used a fresh process with OS file caches retained. GPU usage, system-wide UMA increases, RSS and Metal buffer allocations overlap and use different accounting.
 
 ## Core Optimizations over Basalt
 
@@ -101,4 +177,44 @@ For the live tool checks, restart Superfast with the Quickstart command and run 
 ```bash
 python3 -B bench/verify_live_agent_tools.py --claude --codex \
     --report bench/results/live_agent_tools.json
+```
+
+### Cross-device comparison
+
+Run `python3 -B bench/report_m5_horizontal.py` here to validate the archived pairings, summary and tables offline. Add `--write` to regenerate the summary and tables.
+
+For new measurements, use Python 3.10+ from the root of [superfast at `a7a6226`](https://github.com/doge-rgb/superfast/tree/a7a6226) with unused output filenames. Start the Quickstart server for the smoke test. **Run each `run_m5_suite` command separately.** Before each one, stop the previous server, repeat the GPU guard and Quickstart launch, then wait for the model to load.
+
+```bash
+mkdir -p build
+client=(python3 -B bench/paired_m5.py)
+server=(--base-url http://127.0.0.1:8000 --model qwen4-35b-a3b)
+"${client[@]}" run --smoke --tag smoke01 "${server[@]}" --out build/blackwell-smoke.json
+
+run_m5_suite() {
+    "${client[@]}" run --suite "$1" --tag m5-1227-1448 --strategy dflash2-tree \
+        "${server[@]}" --out "build/blackwell-$1.json"
+}
+```
+
+After the first restart, run the portable suite.
+
+```bash
+run_m5_suite portable
+```
+
+Restart again for C16.
+
+```bash
+run_m5_suite c16
+```
+
+Restart once more for the long document, then compare both standalone suites.
+
+```bash
+run_m5_suite long128
+
+ref=bench/results/m5_max_128g
+"${client[@]}" compare "$ref/c16.json" build/blackwell-c16.json --cross-mode > build/compare-c16.json
+"${client[@]}" compare "$ref/tree128.json" build/blackwell-long128.json --cross-mode > build/compare-long128.json
 ```
