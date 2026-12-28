@@ -112,18 +112,26 @@ We reran [portable](bench/results/round8/m5/direct-portable.json), [C=16](bench/
 - Register multiple models and switch on demand with one resident model on N1X. Use `--lazy`, idle sleep or unload, an independent tokenizer, or GPU-free protocol replay with `--mock-engine --script`.
 - See [single-device and built-in provider limits](docs/round6.md) and [standalone MTP measurements](docs/round5-mtp.md). Optional `--kv nvfp4` uses lossy KV compression.
 
-## Quickstart
+## Quickstart (Dual-Backend: Zero-CUDA Direct & CUDA Mode)
 
-The default backend requires ARM64 Linux, GB10B and OpenRM `620.85.02`. Building requires a C++20 compiler, system zlib and the offline CUDA 13 toolchain. [Runtime architecture](docs/direct-blackwell.md) · [Round 3 tables](docs/round3.md)
+A single shared C++20 / `sm_121a` codebase compiles cleanly into both backends behind `include/sf_gpu.hpp`, with side-by-side build and binary directories that never overwrite each other:
+- **`BACKEND=direct` (default, Zero-CUDA Direct-Blackwell)**: outputs to `build/direct` and `bin/superfast`, driving `sm_121a` directly via OpenRM/UVM, GPFIFO, QMD v5.0 and user-mode MMIO doorbells with zero `libcudart` or `libcuda.so.1` dependency (requires ARM64 Linux, GB10B and OpenRM `620.85.02`).
+- **`BACKEND=cuda` (standard CUDA Graph mode)**: outputs to `build/cuda-ref` and `bin/cuda-ref/superfast`, linking `libcudart_static` and `libcuda.so.1`.
 
-Put the model pack in `../models/Qwen4-35B-A3B-Uncensored-Basalt/` or set `SF_MODEL`. Tokenizer tests use the Basalt fixtures under `SF_BASALT_ROOT` (default `../basalt`) and Python’s `regex` package.
+Put the model pack in `../models/Qwen4-35B-A3B-Uncensored-Basalt/` or set `SF_MODEL`. Tokenizer tests use the Basalt fixtures under `SF_BASALT_ROOT` (default `../basalt`) and Python’s `regex` package. [Runtime architecture](docs/direct-blackwell.md) · [Round 3 tables](docs/round3.md)
 
 ```bash
-source scripts/env_cuda.sh && ./scripts/gpu_guard.sh check && make -j8 all && make audit
+# 1a. Build and audit the default Zero-CUDA Direct backend (outputs ./bin/superfast)
+source scripts/env_cuda.sh && make -j8 all && make audit
 
-./scripts/gpu_guard.sh check && SF_TEST_1M=1 make -j8 check
-make check-direct
+# 1b. Build and audit the CUDA backend side-by-side (outputs ./bin/cuda-ref/superfast)
+source scripts/env_cuda.sh && make -j8 BACKEND=cuda all && make BACKEND=cuda audit
 
+# 2. Run the full test and 1M KV verification suite (requires exclusive GPU)
+./scripts/gpu_guard.sh check && SF_TEST_1M=1 make -j8 check && make check-direct
+# Or for the CUDA backend: ./scripts/gpu_guard.sh check && SF_TEST_1M=1 make -j8 BACKEND=cuda check
+
+# 3. Serve (use ./bin/superfast for Zero-CUDA Direct, or ./bin/cuda-ref/superfast for CUDA mode)
 ./scripts/gpu_guard.sh check && ./bin/superfast serve --model "$SF_MODEL" \
     --alias qwen4-35b-a3b --host 127.0.0.1 --port 8000 --kv int8 \
     --max-context 1048576 --kv-pool-tokens 1048576 --max-running 64 \

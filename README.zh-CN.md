@@ -112,18 +112,26 @@ RTX Spark N1X，1M 上下文，64 槽，INT8 KV，Hybrid `--spec 12 --spec-chain
 - 配置文件可注册多个模型，N1X 一次驻留一个。支持 `--lazy`、空闲休眠和卸载、按请求切换模型、独立分词器，以及免 GPU 的 `--mock-engine --script` 协议回放。
 - [参数范围与性能实测](docs/round6.md)列出单卡与内置引擎的限制。[独立 MTP 实测](docs/round5-mtp.md)保留早期数据。可选的 `--kv nvfp4` 会引入量化误差。
 
-## 快速开始
+## 快速开始（同时支持 Zero-CUDA Direct 与 CUDA 双后端）
 
-默认后端需要 ARM64 Linux、GB10B 和 OpenRM `620.85.02`。构建时使用 C++20 编译器、系统 zlib 和 CUDA 13 离线工具链。[运行时架构](docs/direct-blackwell.md) · [Round 3 归档](docs/round3.md)
+同一套引擎与算子源码通过 `include/sf_gpu.hpp` 抽象层同时支持两种编译与运行模式，产物分目录并存、互不覆盖：
+- **`BACKEND=direct`（默认，Zero-CUDA Direct-Blackwell）**：输出至 `build/direct` 与 `bin/superfast`，直接经 OpenRM/UVM、GPFIFO、QMD v5.0 与用户态 MMIO 门铃驱动 `sm_121a`，零 `libcudart` / `libcuda.so.1` 依赖（需 ARM64 Linux、GB10B 与 OpenRM `620.85.02`）。
+- **`BACKEND=cuda`（标准 CUDA Graph 模式）**：输出至 `build/cuda-ref` 与 `bin/cuda-ref/superfast`，走标准 `cuda_runtime` / `libcuda.so.1` 与 CUDA Graph。
 
-将模型包放入 `../models/Qwen4-35B-A3B-Uncensored-Basalt/`，也可设置 `SF_MODEL` 指定文件路径。分词器测试需要 `SF_BASALT_ROOT`（默认 `../basalt`）下的 Basalt 对照文件和 Python 的 `regex` 包。
+将模型包放入 `../models/Qwen4-35B-A3B-Uncensored-Basalt/`，也可设置 `SF_MODEL` 指定文件路径。分词器测试需要 `SF_BASALT_ROOT`（默认 `../basalt`）下的 Basalt 对照文件和 Python 的 `regex` 包。[运行时架构](docs/direct-blackwell.md) · [Round 3 归档](docs/round3.md)
 
 ```bash
-source scripts/env_cuda.sh && ./scripts/gpu_guard.sh check && make -j8 all && make audit
+# 1a. 编译与审计默认 Zero-CUDA Direct 后端（产物位于 ./bin/superfast）
+source scripts/env_cuda.sh && make -j8 all && make audit
 
-./scripts/gpu_guard.sh check && SF_TEST_1M=1 make -j8 check
-make check-direct
+# 1b. 编译与审计标准 CUDA 后端（产物并存于 ./bin/cuda-ref/superfast，不覆盖 Direct）
+source scripts/env_cuda.sh && make -j8 BACKEND=cuda all && make BACKEND=cuda audit
 
+# 2. 运行全套单元与 1M KV 回归测试（需独占 GPU）
+./scripts/gpu_guard.sh check && SF_TEST_1M=1 make -j8 check && make check-direct
+# 如需跑 CUDA 后端回归：./scripts/gpu_guard.sh check && SF_TEST_1M=1 make -j8 BACKEND=cuda check
+
+# 3. 启动服务（Zero-CUDA Direct 用 ./bin/superfast；CUDA 模式改为 ./bin/cuda-ref/superfast）
 ./scripts/gpu_guard.sh check && ./bin/superfast serve --model "$SF_MODEL" \
     --alias qwen4-35b-a3b --host 127.0.0.1 --port 8000 --kv int8 \
     --max-context 1048576 --kv-pool-tokens 1048576 --max-running 64 \
