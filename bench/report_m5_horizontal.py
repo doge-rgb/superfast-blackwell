@@ -7,12 +7,13 @@ import re
 from pathlib import Path
 from statistics import median
 
-from validate_m5_horizontal import validate
+from validate_m5_horizontal import pair, read_run, validate
 
 ROOT = Path(__file__).resolve().parents[1]
 RESULTS = ROOT / "bench/results/m5_horizontal"
-PLATFORMS = ("blackwell", "q8", "tree", "mtp")
-TABLE_PLATFORMS = ("blackwell", "q8", "tree")
+DIRECT = ROOT / "bench/results/round8/m5"
+PLATFORMS = ("direct", "blackwell", "q8", "tree", "mtp")
+TABLE_PLATFORMS = ("direct", "blackwell", "q8", "tree")
 SUITES = ("portable", "c16", "long128")
 LONG = {
     "sf/7500@0/cold": ("7.5K", "cold", "冷读"),
@@ -50,7 +51,7 @@ def context(batch):
     return data
 
 
-def resources(results, baseline, q8_baseline):
+def resources(results, baseline, q8_baseline, direct_dir):
     raw = read(results / "blackwell-resources.json")
     capacity = read(baseline / "capacity.json")
     runs = {}
@@ -60,6 +61,21 @@ def resources(results, baseline, q8_baseline):
         ("q8_long128", "tree128", None),
     )
     for suite, refs in zip(SUITES, suite_refs, strict=True):
+        d_meta = read(direct_dir / f"{suite}.resources.json")
+        d_health = d_meta["health"]
+        if (d_meta["backend"] != "direct" or d_meta["tag"] != raw["tag"] or not d_health["loaded"]
+                or d_health["max_context"] != 1048576 or d_health["kv_capacity_tokens"] != 1077248
+                or d_health["max_running"] != 64 or d_meta["health_s"] <= 0
+                or any("libcuda" in lib or "libnvidia" in lib for lib in d_meta["libs"])):
+            raise ValueError(f"Unexpected Zero-CUDA Direct configuration for {suite}")
+        d_samples = read(direct_dir / f"{suite}.samples.json")
+        dr = {"health_s": d_meta["health_s"]}
+        for i, key in enumerate(("rss_gib", "gpu_gib", "uma_delta_gib"), 1):
+            peak = max(row[i] for row in d_samples["samples"])
+            if d_samples["columns"][i] != key or peak <= 0 or d_meta["peaks"][key] != peak:
+                raise ValueError(f"Invalid Zero-CUDA {suite} peak for {key}")
+            dr["peak_" + key] = peak
+
         run = raw[suite]
         if (not run["loaded"] or run["max_context"] != 1048576 or run["kv_capacity_tokens"] != 1077248
                 or run["max_running"] != 64 or run["health_s"] <= 0):
@@ -73,8 +89,8 @@ def resources(results, baseline, q8_baseline):
             if samples["columns"][i] != key or peak <= 0 or run["peak_" + key] != peak:
                 raise ValueError(f"Invalid {suite} peak for {key}")
             bw["peak_" + key] = peak
-        runs[suite] = {"blackwell": bw}
-        for mode, ref in zip(PLATFORMS[1:], refs, strict=True):
+        runs[suite] = {"direct": dr, "blackwell": bw}
+        for mode, ref in zip(PLATFORMS[2:], refs, strict=True):
             if not ref:
                 continue
             ref_dir = q8_baseline if mode == "q8" else baseline
@@ -96,19 +112,32 @@ def resources(results, baseline, q8_baseline):
 def speedups(row):
     """Only compare like metrics. Memory counters use different accounting."""
     for key in ("ttft_ms", "health_s", "e2e_tps", "decode_tps", "prefill_tps"):
+        if key not in row.get("direct", {}):
+            continue
         for mode in PLATFORMS[1:]:
             if key in row.get(mode, {}):
-                bw, mac = row["blackwell"][key], row[mode][key]
+                bw, other = row["direct"][key], row[mode][key]
                 row.setdefault("speedup", {}).setdefault(mode, {})[key] = (
-                    bw / mac if key.endswith("_tps") else mac / bw)
+                    bw / other if key.endswith("_tps") else other / bw)
 
 
-def summarize(results):
+def summarize(results, direct_dir=DIRECT):
     baseline = results / "m5_max_128g"
     q8_baseline = results / "m5_max_128g_q8"
     checks = validate(results, baseline, q8_baseline)
+    direct_checks = {}
+    for suite, tree in (("portable", "tree"), ("c16", "c16"), ("long128", "tree128")):
+        d_batches = read_run(direct_dir / f"direct-{suite}.json", suite, "dflash2-tree")
+        direct_checks[suite] = {
+            "vs_cuda_8d73939": pair(d_batches, read_run(results / f"blackwell-{suite}.json", suite, "dflash2-tree")),
+            "vs_q8": pair(d_batches, read_run(q8_baseline / f"q8_{suite}.json", suite, "dflash2-tree")),
+            "vs_bf16": pair(d_batches, read_run(baseline / f"{tree}.json",
+                                                "core" if tree == "tree" else suite, "dflash2-tree")),
+        }
+    checks["direct"] = direct_checks
     single, concurrent, long = {}, {}, {}
     mode_runs = (
+        ("direct", direct_dir, ["direct-" + s for s in SUITES]),
         ("blackwell", results, ["blackwell-" + s for s in SUITES]),
         ("q8", q8_baseline, ["q8_" + s for s in SUITES]),
         ("tree", baseline, ["tree", "c16", "tree128"]),
@@ -137,11 +166,11 @@ def summarize(results):
                 if not key.endswith("/cold") and 2 * data["cached_tokens"] < data["prompt_tokens"]:
                     raise ValueError(f"Missing warm prefix for {key}")
                 long.setdefault(key, {})[mode] = data
-    memory = resources(results, baseline, q8_baseline)
+    memory = resources(results, baseline, q8_baseline, direct_dir)
     for table in (single, concurrent, long, memory):
         for row in table.values():
             speedups(row)
-    return dict(blackwell_commit="52ab9ee+", m5_q8_archive_commit="e0869b1",
+    return dict(direct_commit="2dd15f5", blackwell_cuda_commit="8d73939", m5_q8_archive_commit="e0869b1",
                 m5_bf16_archive_commit="a7a6226", tag="m5-1227-1448",
                 validation=checks, single_stream=single, concurrent=concurrent,
                 long_context=long, resources=memory)
@@ -178,9 +207,11 @@ def metric(label, row, key, *, decode=False, cache=False):
 
 def tables(summary, zh=False):
     def header(title):
-        speed = "加速比（相对 M5 8-bit / BF16）" if zh else "Speedup (vs M5 8-bit / vs BF16)"
-        return [line(title, "RTX Spark NVFP4 (DFlash2)", "M5 Max MLX-8bit (DFlash2)",
-                     "M5 Max BF16 LL12 (DFlash2)", speed), line("---", *["---:"] * 4)]
+        speed = ("Zero-CUDA 加速比（相对 CUDA / M5 8-bit / BF16）" if zh
+                 else "Zero-CUDA Speedup (vs CUDA / vs M5 8-bit / vs BF16)")
+        return [line(title, "RTX Spark Zero-CUDA", "RTX Spark CUDA (8d73939)",
+                     "M5 Max MLX-8bit (DFlash2)", "M5 Max BF16 LL12 (DFlash2)", speed),
+                line("---", *["---:"] * 5)]
 
     time = "首字延迟，毫秒" if zh else "TTFT, ms"
     rate = "端到端（解码），tok/s" if zh else "E2E (decode), tok/s"
@@ -246,7 +277,7 @@ def tables(summary, zh=False):
 def render(path, summary):
     """Replace only the four tables with the cross-device column headings."""
     blocks = iter(tables(summary, path.name == "README.zh-CN.md"))
-    pattern = r"^\| [^\n|]+ \| RTX Spark NVFP4 \(DFlash2\) \|.*(?:\n\|.*)+"
+    pattern = r"^\| [^\n|]+ \| RTX Spark (?:Zero-CUDA|NVFP4 \(DFlash2\)) \|.*(?:\n\|.*)+"
     updated, count = re.subn(pattern, lambda _: next(blocks), path.read_text(), flags=re.M)
     if count != 4:
         raise ValueError(f"Expected four cross-device tables in {path.name}")

@@ -3,15 +3,17 @@
 import argparse
 from pathlib import Path
 import re
-from statistics import geometric_mean, mean
+from statistics import geometric_mean, mean, median
 
 from bench_1m_vs_basalt import CLIENTS, COLD
 from report_1m import compare
+from report_m5_horizontal import LONG
 from round3_m5 import SUITES
 from round3_paired import NAMES, validate
-from round3_server import ROOT, check, read, write
+from round3_report import table, verify_resources
+from round3_server import M5, ROOT, check, read, write
 from round4_report import METRICS, load
-from round7_report import changed, cross_device, measurements, paired
+from round7_report import M5_REFS, changed, cross_device as r7_cross_device, measurements, paired
 from round7_run import R6, check_public
 from round8_audit import FORBIDDEN, NAMES as BINARIES, runtime_maps
 from round8_run import CHAIN, HERE, LEGS, R7, SPEC
@@ -109,6 +111,85 @@ def verification(root, sha):
           and compat['openapi_paths'] == old['openapi_paths'] and len(compat['openapi_paths']) == 28,
           'different server flags, OpenAPI paths or binary')
     return artifacts
+
+
+def cross_device(root, sha):
+    result, _ = r7_cross_device(root, sha)
+    startup, peaks_rss = {}, {}
+    for suite, (tree, _, _) in SUITES.items():
+        r_dir = read(root/'m5'/f'{suite}.resources.json')
+        verify_resources(root/'m5', suite, r_dir, 'direct')
+        r_cu = read(M5/'blackwell-resources.json')[suite]
+        r_q8 = read(M5/'m5_max_128g_q8'/f'q8_{suite}.resources.json')
+        r_bf = read(M5/'m5_max_128g'/f'{tree}.resources.json')
+        startup[suite] = [r_dir['health_s'], r_cu['health_s'], r_q8['health_s'], r_bf['health_s']]
+        peaks_rss[suite] = [
+            r_dir['peaks']['rss_gib'],
+            r_cu['peak_rss_gib'],
+            max(s['rss'] for s in r_q8['samples']) / 2**30,
+            max(s['rss'] for s in r_bf['samples']) / 2**30,
+        ]
+        runs = [read(p)['batches'] for p in (
+            root/'m5'/f'direct-{suite}.json',
+            M5/f'blackwell-{suite}.json',
+            M5/'m5_max_128g_q8'/f'q8_{suite}.json',
+            M5/'m5_max_128g'/f'{tree}.json',
+        )]
+        for key in runs[0]:
+            if key.endswith('/cold'):
+                result['batches'][key]['prefill_tps'] = [
+                    run[key]['requests'][0]['prompt_tokens'] / run[key]['requests'][0]['ttft_s']
+                    for run in runs
+                ]
+    result['startup_s'] = startup
+    result['peak_rss_gib'] = peaks_rss
+
+    def render(zh):
+        rows = [
+            ('启动至就绪 (portable), s' if zh else 'Startup to ready (portable), s', startup['portable'], False),
+            ('峰值进程 RSS (portable), GiB' if zh else 'Peak process RSS (portable), GiB', peaks_rss['portable'], False),
+        ]
+        def generation(title, keys, ttft=True):
+            for metric, suffix in [('e2e', ' E2E, tok/s'), ('ttft_ms', ' TTFT, ms')]:
+                if metric == 'ttft_ms' and not ttft:
+                    continue
+                values = [median(result['batches'][k][metric][i] for k in keys) for i in range(4)]
+                rows.append((title + suffix, values, metric == 'e2e'))
+
+        for k in ('llm/C1', 'sf/C1'):
+            generation(k, [k])
+        rows.append(('Story · 首次 TTFT, ms' if zh else 'Story · first TTFT, ms',
+                     result['batches']['sf/story/1']['ttft_ms'], False))
+        generation('Story ×3', [f'sf/story/{i}' for i in (1, 2, 3)])
+        generation('Code Rename · 首次' if zh else 'Code Rename · first', ['sf/code/1'])
+        generation('Code Rename · 缓存重复' if zh else 'Code Rename · cached repeat', ['sf/code/2'])
+        for f in ('llm', 'sf'):
+            for c in (2, 4, 8, 16):
+                k = f'{f}/C{c}'
+                generation(k, [k], True)
+        for key, (size, en, cn) in LONG.items():
+            if key in ('sf/cache/change_1', 'sf/cache/change_2'):
+                continue
+            label = f'{size} {cn if zh else en}'
+            if key == 'sf/29300@30000/reask':
+                label = f'{size} ' + ('换问' if zh else 'changed question')
+            rows.append((label + ' TTFT, ms', result['batches'][key]['ttft_ms'], False))
+            if key.endswith('/cold'):
+                rows.append((size + (' 冷读预填充, tok/s' if zh else ' cold prefill, tok/s'),
+                             result['batches'][key]['prefill_tps'], True))
+        headers = [
+            '场景' if zh else 'Workload',
+            'N1X Zero-CUDA',
+            'N1X CUDA 8d73939',
+            'M5 MLX-8bit',
+            'M5 BF16 LL12',
+            'Zero-CUDA 加速比（CUDA / 8-bit / BF16）' if zh else 'Zero-CUDA Speedup (CUDA / 8-bit / BF16)',
+        ]
+        block = table(headers, rows)
+        matches = [sum(r[name]['exact_output_matches'] for r in result['matched'].values()) for name in M5_REFS]
+        label = '与 Zero-CUDA 输出一致' if zh else 'Outputs matching Zero-CUDA'
+        return block + f'| {label} | — | ' + ' | '.join(f'{n}/80' for n in matches) + ' | — |\n'
+    return result, render
 
 
 def readmes(first, second, save):

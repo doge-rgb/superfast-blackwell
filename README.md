@@ -41,18 +41,21 @@ RTX Spark N1X, 1M context, 64 slots, INT8 KV, Hybrid `--spec 12 --spec-chain 63`
 
 <!-- /round8-paired -->
 
-## N1X and Apple M5 Max
+## Cross-Device Comparison vs Apple M5 Max (128 GiB)
 
-We reran [portable](bench/results/round8/m5/direct-portable.json), [C=16](bench/results/round8/m5/direct-c16.json) and [long128](bench/results/round8/m5/direct-long128.json) under `m5-1227-1448`, covering 80 matched requests. Story uses the median of three runs, with prefix hits on the last two. CUDA and both M5 Max runs are historical. Requests match across platforms, but generated text can differ.
+We reran [portable](bench/results/round8/m5/direct-portable.json), [C=16](bench/results/round8/m5/direct-c16.json) and [long128](bench/results/round8/m5/direct-long128.json) on **Zero-CUDA Direct** using the exact `paired_m5.py` client and `m5-1227-1448` prompt suite from `superfast` (`feat/m5-max-128g-bf16-ll12`, 28 batches / 80 matched requests), alongside the archived CUDA build (`8d73939`) and Apple M5 Max (40-core GPU · 128 GiB) `MLX-8bit` and `Full BF16 LL12` baselines. [Detailed four-table report](bench/results/m5_horizontal/BENCHMARK_VS_M5_MAX_128G.md)
 
 <!-- round8-m5 -->
 
-| Workload | N1X Direct | N1X CUDA 8d73939 | M5 MLX-8bit | M5 BF16 LL12 | Speedup vs CUDA / 8-bit / BF16 |
+| Workload | N1X Zero-CUDA | N1X CUDA 8d73939 | M5 MLX-8bit | M5 BF16 LL12 | Zero-CUDA Speedup (CUDA / 8-bit / BF16) |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| Startup to ready (portable), s | 1.97 | **1.63** | 1.65 | 4.45 | 0.83× / 0.83× / 2.26× |
+| Peak process RSS (portable), GiB | 57.53 | **57.04** | 59.71 | 65.83 | 0.992× / 1.038× / 1.144× |
 | llm/C1 E2E, tok/s | 145.10 | **160.23** | 133.70 | 54.00 | 0.906× / 1.085× / 2.69× |
 | llm/C1 TTFT, ms | 65.51 | **56.84** | 68.58 | 186.93 | 0.868× / 1.047× / 2.85× |
 | sf/C1 E2E, tok/s | 109.22 | 113.82 | **131.42** | 53.72 | 0.960× / 0.83× / 2.03× |
 | sf/C1 TTFT, ms | 73.17 | **66.25** | 101.00 | 262.43 | 0.905× / 1.38× / 3.59× |
+| Story · first TTFT, ms | 65.31 | **57.62** | 69.85 | 95.63 | 0.882× / 1.070× / 1.46× |
 | Story ×3 E2E, tok/s | 92.94 | 101.06 | **125.79** | 47.82 | 0.920× / 0.74× / 1.94× |
 | Story ×3 TTFT, ms | 3.18 | 2.70 | **2.07** | 4.65 | 0.850× / 0.65× / 1.46× |
 | Code Rename · first E2E, tok/s | **622.05** | 582.41 | 248.63 | 153.34 | 1.068× / 2.50× / 4.06× |
@@ -60,20 +63,34 @@ We reran [portable](bench/results/round8/m5/direct-portable.json), [C=16](bench/
 | Code Rename · cached repeat E2E, tok/s | **831.24** | 756.04 | 314.14 | 210.25 | 1.099× / 2.65× / 3.95× |
 | Code Rename · cached repeat TTFT, ms | 3.79 | 2.50 | **2.28** | 4.26 | 0.66× / 0.60× / 1.125× |
 | llm/C2 E2E, tok/s | 181.02 | **208.70** | 175.35 | 65.16 | 0.867× / 1.032× / 2.78× |
+| llm/C2 TTFT, ms | **35.01** | 73.08 | 42.26 | 106.21 | 2.09× / 1.21× / 3.03× |
 | llm/C4 E2E, tok/s | 261.67 | **292.62** | 220.68 | 86.59 | 0.894× / 1.19× / 3.02× |
+| llm/C4 TTFT, ms | 43.96 | 71.13 | **42.68** | 110.41 | 1.62× / 0.971× / 2.51× |
 | llm/C8 E2E, tok/s | 253.31 | **287.93** | 260.67 | 107.42 | 0.880× / 0.972× / 2.36× |
+| llm/C8 TTFT, ms | 97.61 | 79.55 | **75.62** | 126.29 | 0.81× / 0.77× / 1.29× |
 | llm/C16 E2E, tok/s | 344.28 | **431.66** | 342.85 | 130.38 | 0.80× / 1.004× / 2.64× |
+| llm/C16 TTFT, ms | **197.49** | 315.88 | 568.83 | 758.82 | 1.60× / 2.88× / 3.84× |
 | sf/C2 E2E, tok/s | 136.40 | **157.60** | 144.93 | 57.19 | 0.865× / 0.941× / 2.38× |
+| sf/C2 TTFT, ms | 35.76 | **31.41** | 45.82 | 111.45 | 0.878× / 1.28× / 3.12× |
 | sf/C4 E2E, tok/s | 194.95 | **218.12** | 210.19 | 88.09 | 0.894× / 0.927× / 2.21× |
+| sf/C4 TTFT, ms | 54.76 | 80.51 | **50.91** | 129.47 | 1.47× / 0.930× / 2.36× |
 | sf/C8 E2E, tok/s | 232.96 | **287.87** | 233.05 | 102.12 | 0.81× / ≈1× / 2.28× |
+| sf/C8 TTFT, ms | 107.25 | **88.72** | 114.11 | 275.25 | 0.83× / 1.064× / 2.57× |
 | sf/C16 E2E, tok/s | 310.27 | **394.39** | 303.04 | 115.77 | 0.79× / 1.024× / 2.68× |
+| sf/C16 TTFT, ms | 414.41 | **386.52** | 668.92 | 1,621.33 | 0.933× / 1.61× / 3.91× |
 | 7.5K cold TTFT, ms | 2,122.33 | **1,880.05** | 5,412.49 | 7,984.18 | 0.886× / 2.55× / 3.76× |
+| 7.5K cold prefill, tok/s | 3,569.19 | **4,029.14** | 1,399.54 | 948.75 | 0.886× / 2.55× / 3.76× |
 | 29.3K cold TTFT, ms | 7,895.24 | **7,188.70** | 20,980.17 | 32,190.36 | 0.911× / 2.66× / 4.08× |
+| 29.3K cold prefill, tok/s | 3,720.34 | **4,086.00** | 1,400.04 | 912.48 | 0.911× / 2.66× / 4.08× |
 | 127.5K cold TTFT, ms | 37,558.98 | **35,002.43** | 126,614.49 | 159,703.61 | 0.932× / 3.37× / 4.25× |
+| 127.5K cold prefill, tok/s | 3,395.03 | **3,643.00** | 1,007.10 | 798.44 | 0.932× / 3.37× / 4.25× |
+| 29.3K exact repeat TTFT, ms | 3.13 | 3.10 | **2.10** | 4.31 | 0.988× / 0.67× / 1.37× |
+| 127.5K exact repeat TTFT, ms | 5.89 | **1.56** | 2.87 | 3.67 | 0.26× / 0.49× / 0.62× |
 | 7.5K changed question TTFT, ms | 52.51 | **46.45** | 372.02 | 368.14 | 0.885× / 7.08× / 7.01× |
 | 29.3K changed question TTFT, ms | 50.39 | **48.47** | 164.14 | 325.58 | 0.962× / 3.26× / 6.46× |
 | 127.5K changed question TTFT, ms | 65.28 | **56.75** | 202.00 | 325.30 | 0.869× / 3.09× / 4.98× |
-| Outputs matching Direct | — | 32/80 | 2/80 | 2/80 | — |
+| 29.3K follow-up TTFT, ms | 62.24 | **55.49** | 70.41 | 167.71 | 0.892× / 1.131× / 2.69× |
+| Outputs matching Zero-CUDA | — | 32/80 | 2/80 | 2/80 | — |
 
 <!-- /round8-m5 -->
 
