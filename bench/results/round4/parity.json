@@ -1,0 +1,9 @@
+{
+  "bench": {
+    "direct": 339.09,
+    "cuda": 330.41,
+    "differences": [],
+    "tokens": 807,
+    "requests": 21
+  }
+}

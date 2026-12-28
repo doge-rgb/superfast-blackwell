@@ -1,13 +1,11 @@
 // kernels/gemm/sf_moe.cu — Fused 100% GPU-Resident Blackwell sm_121a NVFP4 MoE + Gated Q6_K Shared Expert
-// Three dispatch regimes use a deterministic reduction within each shape.
-//   1. Unmasked M=1 and optional scalar-order decode stream FP32 activations.
-//   2. Masked M=1 and batches M=2..11 stream weights with cp.async.bulk
-//      and use HMMA.16816 with eight-token tiles and register-held activations.
-//   3. From M=12, use native mxf4nvf4.block_scale.m16n8k64,
-//      two-term residual NVFP4 activations and asynchronous weight copies.
+// Scalar-order and unmasked M=1 use FP32 activations. Decode streams
+// NVFP4 weights with a fixed eight-way split K and two activation terms.
+// Wider prefill uses the sequential-K and grouped NVFP4 kernels.
 
 #include "sf_pdl.cuh"
 #include "sf_gemm_common.cuh"
+#include "sf_q6_prefill.cuh"
 #include <cstdlib>
 
 namespace sf::kernels {
@@ -52,6 +50,8 @@ void moe_compute_shexp_gate(const uint16_t* __restrict__ shexp_gate_inp_bf16,
 __global__ void quantize_q6_swiglu_kernel(const float* __restrict__ gate,
                                           const float* __restrict__ up,
                                           SfQ8_1* __restrict__ dst) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int lane = threadIdx.x & 31;
     const float value = fast_silu(gate[i]) * up[i];
@@ -79,8 +79,27 @@ void bf16_router_kernel(const uint16_t* __restrict__ w,
                          const float* __restrict__ x,
                          float* __restrict__ y,
                          const uint16_t* __restrict__ gate,
-                         float* __restrict__ scales, int M) {
+                         float* __restrict__ scales, int M,
+                         SfQ8_1* __restrict__ scratch) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int tid = threadIdx.x;
+    if constexpr (Threads == 512) {
+        // Staged narrow decode can share the first M packing CTAs with
+        // the scalar gates. Each uses one entire warp, as in the separate
+        // CTA. Two other warps pack independent k32 activation blocks.
+        constexpr int packed_grid = kNumExperts / 16 + kHiddenSize / 64;
+        const bool merged = gridDim.x == packed_grid;
+        const int pack = int(blockIdx.x) - kNumExperts / 16 - int(!merged);
+        if (pack >= 0) {
+            if (tid < 64)
+                pack_q6_slab(x, reinterpret_cast<Q6ActSlab<8>*>(scratch),
+                             kHiddenSize, M, 2 * pack + tid / 32, 0, tid & 31);
+            else if (merged && tid < 96 && pack < M)
+                moe_compute_shexp_gate(gate, x, scales, pack, tid & 31);
+            return;
+        }
+    }
     const int lane = tid & 31;
     const int m0 = blockIdx.y * 8;
     if (blockIdx.x == kNumExperts / 16) {
@@ -260,22 +279,10 @@ void bf16_wide_router_kernel(const uint16_t* __restrict__ w, const float* __rest
     }
 }
 
-template<bool ComputeGate>
-__global__ __launch_bounds__(128)
-void moe_softmax_top8_and_shexp_gate_kernel(const float* __restrict__ logits_256,
-                                            const uint16_t* __restrict__ shexp_gate_inp_bf16,
-                                            const float* __restrict__ mixed_x,
-                                            int32_t* __restrict__ out_topk_ids,
-                                            float* __restrict__ out_topk_w,
-                                            float* __restrict__ out_shexp_scale,
-                                            int M) {
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int m    = static_cast<int>(blockIdx.x) * 4 + warp;
-    if (m >= M) return;
-
-    if constexpr (ComputeGate) moe_compute_shexp_gate(shexp_gate_inp_bf16, mixed_x, out_shexp_scale, m, lane);
-
+__device__ __forceinline__ int32_t moe_top8_row(const float* __restrict__ logits_256,
+                                                 int32_t* __restrict__ out_topk_ids,
+                                                 float* __restrict__ out_topk_w, int m) {
+    const int lane = threadIdx.x & 31;
     const float* row_l = logits_256 + static_cast<size_t>(m) * kNumExperts;
     float p[8];
     float local_max = -1e38f;
@@ -336,6 +343,29 @@ void moe_softmax_top8_and_shexp_gate_kernel(const float* __restrict__ logits_256
         out_topk_ids[m * kNumExpertsUsed + lane] = picked_e;
         out_topk_w[m * kNumExpertsUsed + lane]   = picked_w / denom;
     }
+    return picked_e;
+}
+
+template<bool ComputeGate>
+__global__ __launch_bounds__(128)
+void moe_softmax_top8_and_shexp_gate_kernel(const float* __restrict__ logits_256,
+                                            const uint16_t* __restrict__ shexp_gate_inp_bf16,
+                                            const float* __restrict__ mixed_x,
+                                            int32_t* __restrict__ out_topk_ids,
+                                            float* __restrict__ out_topk_w,
+                                            float* __restrict__ out_shexp_scale,
+                                            int M) {
+    if constexpr (!ComputeGate) {
+        pdl_wait();
+        pdl_launch_dependents();
+    }
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int m    = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (m >= M) return;
+
+    if constexpr (ComputeGate) moe_compute_shexp_gate(shexp_gate_inp_bf16, mixed_x, out_shexp_scale, m, lane);
+    moe_top8_row(logits_256, out_topk_ids, out_topk_w, m);
 }
 
 // ===========================================================================
@@ -561,27 +591,11 @@ void moe_prep_split8_f16_kernel(const float* __restrict__ x, uint32_t* __restric
         prep_split8_f16<kExpertFfSize>(x, out, scale, r);
 }
 
-// During decode, block 0 builds the route table in parallel with one
-// input-packing block per token. Both sets of writes are consumed only
-// by the next kernel, so no grid-wide synchronization is required.
-__global__ __launch_bounds__(256)
-void moe_build_csr_tiles_kernel(const int32_t* __restrict__ topk_ids,
-                                int32_t* __restrict__ out_offsets,
-                                int32_t* __restrict__ sorted_pairs,
-                                int32_t* __restrict__ tile_expert,
-                                int32_t* __restrict__ tile_off,
-                                int32_t* __restrict__ tile_cnt,
-                                int32_t* __restrict__ out_num_tiles,
-                                int M, int tile_m, const uint8_t* active,
-                                const float* x, uint32_t* out_f16, float* scale) {
-    pdl_wait();
-    pdl_launch_dependents();
-    if (blockIdx.x != 0) {
-        static_assert(kHiddenSize == 256 * 8);
-        const int r = blockIdx.x - 1;
-        if (!active || active[r]) prep_split8_f16<kHiddenSize>(x, out_f16, scale, r);
-        return;
-    }
+__device__ __forceinline__ void moe_build_routes(
+        const int32_t* __restrict__ topk_ids, int32_t* __restrict__ out_offsets,
+        int32_t* __restrict__ sorted_pairs, int32_t* __restrict__ tile_expert,
+        int32_t* __restrict__ tile_off, int32_t* __restrict__ tile_cnt,
+        int32_t* __restrict__ out_num_tiles, int M, int tile_m, const uint8_t* active) {
     __shared__ int32_t smem_cnt[256];
     __shared__ uint32_t warp_sums[8];
 
@@ -644,6 +658,28 @@ void moe_build_csr_tiles_kernel(const int32_t* __restrict__ topk_ids,
         tile_off[t_base + t]    = e_off + sub_off;
         tile_cnt[t_base + t]    = min(tile_m, e_total - sub_off);
     }
+}
+
+__global__ __launch_bounds__(256)
+void moe_build_csr_tiles_kernel(const int32_t* __restrict__ topk_ids,
+                                int32_t* __restrict__ out_offsets,
+                                int32_t* __restrict__ sorted_pairs,
+                                int32_t* __restrict__ tile_expert,
+                                int32_t* __restrict__ tile_off,
+                                int32_t* __restrict__ tile_cnt,
+                                int32_t* __restrict__ out_num_tiles,
+                                int M, int tile_m, const uint8_t* active,
+                                const float* x, uint32_t* out_f16, float* scale) {
+    pdl_wait();
+    pdl_launch_dependents();
+    if (blockIdx.x != 0) {
+        static_assert(kHiddenSize == 256 * 8);
+        const int r = blockIdx.x - 1;
+        if (!active || active[r]) prep_split8_f16<kHiddenSize>(x, out_f16, scale, r);
+        return;
+    }
+    moe_build_routes(topk_ids, out_offsets, sorted_pairs, tile_expert, tile_off,
+                     tile_cnt, out_num_tiles, M, tile_m, active);
 }
 
 // ===========================================================================
@@ -1016,58 +1052,55 @@ __device__ __forceinline__ float residual_nvfp4(float (&x)[16], const uint32_t (
 
 // Two-Term Residual NVFP4 Token Quantizer (1 warp = 32 lanes per row; NBL=4 for K=2048, NBL=1 for K=512)
 // Achieves ~8-bit effective activation fidelity on 452 TFLOPS mxf4nvf4 Tensor Cores while reading weights ONCE!
-template <int NBL, int Cols, bool LaneOrder = false>
-__global__ __launch_bounds__(128)
-void moe_fp4_quantize_2term_kernel(const float* __restrict__ x,
-                                   uint8_t* __restrict__ out_a4_codes,
-                                   uint8_t* __restrict__ out_a4_scales,
-                                   float* __restrict__ out_gs,
-                                   int n_rows, const uint8_t* active = nullptr,
-                                   const int32_t* live_pairs = nullptr) {
-    if constexpr (LaneOrder) {
-        pdl_wait();
-        pdl_launch_dependents();
-    }
-    constexpr int kNb = Cols / 16; // 128 (Cols=2048) or 32 (Cols=512)
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int r    = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
-    if (r >= n_rows) return;
-    if constexpr (LaneOrder) {
-        // Gate/up gathers original rows. Down reads only the compact CSR prefix.
-        if (active && !active[r]) return;
-        if (live_pairs && r >= *live_pairs) return;
-    }
-
-    const float* xr = x + static_cast<size_t>(r) * Cols;
+template <int NBL, int Cols, bool LaneOrder, bool OneTerm, int RowThreads = 32>
+__device__ __forceinline__ void moe_fp4_quantize_row(
+        const float* __restrict__ x, uint8_t* __restrict__ out_a4_codes,
+        uint8_t* __restrict__ out_a4_scales, float* __restrict__ out_gs, int r, bool live = true) {
+    constexpr int kNb = Cols / 16;
+    static_assert(NBL * RowThreads == kNb);
+    const int lane = threadIdx.x % RowThreads;
+    const float* xr = x + static_cast<size_t>(live ? r : 0) * Cols;
     float bm[NBL];
     float amax = 0.0f;
 
     #pragma unroll
     for (int i = 0; i < NBL; ++i) {
-        const int b = lane + 32 * i;
+        const int b = lane + RowThreads * i;
         const float4* p4 = reinterpret_cast<const float4*>(xr + 16 * b);
         float m = 0.0f;
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            const float4 v = p4[q];
+            const float4 v = live ? p4[q] : float4{};
             m = fmaxf(m, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
         }
         bm[i] = m;
         amax  = fmaxf(amax, m);
     }
     amax = warp_reduce_max(amax);
+    if constexpr (RowThreads == 128) {
+        // Four warps per row. An inactive half-CTA participates in the
+        // barrier but neither reads its padded row nor publishes any codes.
+        __shared__ float maxima[8];
+        if ((lane & 31) == 0) maxima[threadIdx.x / 32] = amax;
+        __syncthreads();
+        if (!live) return;
+        const float* mx = maxima + (threadIdx.x / 128) * 4;
+        amax = fmaxf(fmaxf(mx[0], mx[1]), fmaxf(mx[2], mx[3]));
+    }
 
     const float g = amax * (1.0f / (6.0f * 448.0f));
     if (lane == 0) out_gs[r] = g;
     const float raw_inv_g = (g > 0.0f) ? (1.0f / g) : 0.0f;
     const float inv_g     = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
 
-    uint8_t* row_codes  = out_a4_codes  + static_cast<size_t>(r) * Cols;        // 2 * (Cols / 2) = Cols bytes
-    uint8_t* row_scales = out_a4_scales + static_cast<size_t>(r) * (2 * kNb);   // 2 * (Cols / 16) bytes
+    static_assert(!OneTerm || LaneOrder);
+    constexpr int terms = OneTerm ? 1 : 2;
+    uint8_t* row_codes = out_a4_codes + static_cast<size_t>(r) * (terms * Cols / 2);
+    uint8_t* row_scales = out_a4_scales + static_cast<size_t>(r) * (terms * kNb);
 
     #pragma unroll
     for (int i = 0; i < NBL; ++i) {
-        const int b = lane + 32 * i;
+        const int b = lane + RowThreads * i;
         float xv[16];
         const float4* p4 = reinterpret_cast<const float4*>(xr + 16 * b);
         #pragma unroll
@@ -1084,6 +1117,17 @@ void moe_fp4_quantize_2term_kernel(const float* __restrict__ x,
         const float inv1  = isfinite(rinv1) ? rinv1 : 0.0f;
         uint32_t w1[2];
         pack_e2m1_sub16(xv, inv1, w1);
+        if constexpr (OneTerm) {
+            // Keep the first term's exact lane order. The compact plane
+            // uses one uint2 of codes and one scale word per MMA lane.
+            const bool high = (b & 2) != 0;
+            const uint32_t p = __shfl_xor_sync(0xffffffffu, high ? w1[0] : w1[1], 2);
+            const int slot = (b & ~3) + 2 * (b & 1) + high;
+            reinterpret_cast<uint2*>(row_codes)[slot] =
+                high ? make_uint2(p, w1[1]) : make_uint2(w1[0], p);
+            row_scales[b] = static_cast<uint8_t>(sb1);
+            continue;
+        }
 
         const float m2    = residual_nvfp4(xv, w1, sd1_g);
         const __nv_fp8_storage_t sb2 = __nv_cvt_float_to_fp8(m2 * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
@@ -1117,6 +1161,59 @@ void moe_fp4_quantize_2term_kernel(const float* __restrict__ x,
     }
 }
 
+template <int NBL, int Cols, bool LaneOrder = false, bool OneTerm = false>
+__global__ __launch_bounds__(128)
+void moe_fp4_quantize_kernel(const float* __restrict__ x,
+                                   uint8_t* __restrict__ out_a4_codes,
+                                   uint8_t* __restrict__ out_a4_scales,
+                                   float* __restrict__ out_gs,
+                                   int n_rows, const uint8_t* active = nullptr,
+                                   const int32_t* live_pairs = nullptr) {
+    if constexpr (LaneOrder) {
+        pdl_wait();
+        pdl_launch_dependents();
+    }
+    const int r    = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
+    if (r >= n_rows) return;
+    if constexpr (LaneOrder) {
+        // Gate/up gathers original rows. Down reads only the compact CSR prefix.
+        if (active && !active[r]) return;
+        if (live_pairs && r >= *live_pairs) return;
+    }
+    moe_fp4_quantize_row<NBL, Cols, LaneOrder, OneTerm>(x, out_a4_codes, out_a4_scales, out_gs, r);
+}
+
+// CTA 0 selects experts and builds the CSR from shared IDs. The remaining
+// CTAs pack the same layer input independently, two rows per CTA. Both
+// outputs become visible to the persistent gate/up grid after the DAG join.
+template<bool OneTerm>
+__global__ __launch_bounds__(256)
+void moe_decode_routes_kernel(const float* __restrict__ logits, const float* __restrict__ x,
+                              int32_t* __restrict__ ids, float* __restrict__ weights,
+                              int32_t* __restrict__ offsets, int32_t* __restrict__ pairs,
+                              int32_t* __restrict__ tile_expert, int32_t* __restrict__ tile_off,
+                              int32_t* __restrict__ tile_cnt, int32_t* __restrict__ num_tiles,
+                              uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                              float* __restrict__ gs, int M, const uint8_t* active) {
+    pdl_wait();
+    pdl_launch_dependents();
+    if (blockIdx.x != 0) {
+        const int r = (blockIdx.x - 1) * 2 + threadIdx.x / 128;
+        moe_fp4_quantize_row<1, kHiddenSize, true, OneTerm, 128>(
+            x, codes, scales, gs, r, r < M && active[r]);
+        return;
+    }
+
+    __shared__ int32_t picks[16 * kNumExpertsUsed];
+    const int lane = threadIdx.x & 31;
+    for (int m = threadIdx.x / 32; m < M; m += 8) {
+        const int e = moe_top8_row(logits, ids, weights, m);
+        if (lane < kNumExpertsUsed) picks[m * kNumExpertsUsed + lane] = e;
+    }
+    // The first barrier in moe_build_routes also publishes picks.
+    moe_build_routes(picks, offsets, pairs, tile_expert, tile_off, tile_cnt, num_tiles, M, 16, active);
+}
+
 // Split K over eight warps. A is 8 gate + 8 up rows (or 16 down rows),
 // B is one or two groups of eight tokens in the quantizer's lane order.
 // Each warp writes one 16 x 8 FP32 tile. XOR the column-pair bits into
@@ -1130,7 +1227,7 @@ __device__ __forceinline__ float moe_sum_split8(const float partial[8][128], int
            ((partial[1][i] + partial[5][i]) + (partial[3][i] + partial[7][i]));
 }
 
-template<bool GateUp, bool Bf16Down = false>
+template<bool GateUp, bool Bf16Down = false, bool Pipeline = false, bool OneTerm = false, bool Duo = false>
 __global__ __launch_bounds__(256)
 void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
                          uint64_t expert_stride,
@@ -1147,17 +1244,22 @@ void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
     pdl_launch_dependents();
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     constexpr int K = GateUp ? kHiddenSize : kExpertFfSize;
+    // Pair adjacent gate/up subtiles, reuse both terms of each
+    // activation fragment and preserve the split-K accumulation order.
+    constexpr int kTiles = Duo ? 2 : 1;
+    static_assert(!Duo || (GateUp && !Pipeline));
     constexpr int kRows = GateUp ? 8 : 16;
-    constexpr int kSubTiles = (GateUp ? kExpertFfSize : kHiddenSize) / kRows;
+    constexpr int kSubTiles = (GateUp ? kExpertFfSize : kHiddenSize) / (kRows * kTiles);
     constexpr int kBlocks = K / 64;
     constexpr int kRowBytes = kBlocks * sizeof(BlockNvfp4);
     // Skew the 1152-byte rows by four banks. Down fits in one bulk copy.
     constexpr int kPitch = kRowBytes + (GateUp ? 16 : 0);
     static_assert(kBlocks == (GateUp ? 32 : 8) && kRowBytes % 16 == 0);
-    __shared__ __align__(128) uint8_t stage[16 * kPitch];
+    constexpr int kStages = Pipeline ? 2 : 1;
+    __shared__ __align__(128) uint8_t stages[kStages][kTiles * 16 * kPitch];
     __shared__ float partial[GateUp ? 1 : 2][8][128];
     __shared__ __align__(8) uint64_t bar;
-    static_assert(sizeof(stage) + sizeof(partial) + sizeof(bar) < 24 * 1024);
+    static_assert(sizeof(stages) + sizeof(partial) + sizeof(bar) < 48 * 1024);
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int group = lane >> 2, c = lane & 3;
@@ -1169,21 +1271,19 @@ void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
     }
     __syncthreads();
 
-    uint32_t phase = 0;
-    for (int item = blockIdx.x; item < work; item += gridDim.x, phase ^= 1u) {
-        const int ti = item / kSubTiles;
-        const int r0 = (item % kSubTiles) * kRows;
-        const auto* base = experts_base + static_cast<uint64_t>(tile_expert[ti]) * expert_stride;
-        const int start = tile_off[ti], count = tile_cnt[ti];
-        // Warp 7 can start the next transfer while lower warps finish stores.
-        // Count only payload bytes, never the shared-memory skew.
+    auto transfer = [&](int item, int slot) {
         if (warp == 7) {
-            if (lane == 0) mb_expect_tx(&bar, 16 * kRowBytes);
+            const int ti = item / kSubTiles;
+            const int r0 = (item % kSubTiles) * kRows * kTiles;
+            const auto* base = experts_base + static_cast<uint64_t>(tile_expert[ti]) * expert_stride;
+            auto* stage = stages[slot];
+            // Account only for payload bytes, excluding the row skew.
+            if (lane == 0) mb_expect_tx(&bar, kTiles * 16 * kRowBytes);
             if constexpr (GateUp) {
                 __syncwarp();
-                if (lane < 16) {
-                    const auto* src = base + (lane >= 8 ? kExpertMatrixBytes : 0)
-                                           + (r0 + (lane & 7)) * kRowBytes;
+                if (lane < 16 * kTiles) {
+                    const auto* src = base + ((lane & 8) ? kExpertMatrixBytes : 0)
+                                           + (r0 + (lane / 16) * 8 + (lane & 7)) * kRowBytes;
                     bulk_load_smem<true>(stage + lane * kPitch, src, kRowBytes, &bar);
                 }
             } else if (lane == 0) {
@@ -1191,7 +1291,17 @@ void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
                 bulk_load_smem<true>(stage, src, 16 * kRowBytes, &bar);
             }
         }
+    };
 
+    if constexpr (Pipeline) transfer(blockIdx.x, 0);
+    uint32_t phase = 0;
+    for (int item = blockIdx.x; item < work; item += gridDim.x, phase ^= 1u) {
+        auto* stage = stages[Pipeline ? phase : 0];
+        if constexpr (!Pipeline) transfer(item, 0);
+        const int ti = item / kSubTiles;
+        const int r0 = (item % kSubTiles) * kRows * kTiles;
+        const auto* base = experts_base + static_cast<uint64_t>(tile_expert[ti]) * expert_stride;
+        const int start = tile_off[ti], count = tile_cnt[ti];
         const float4 tail = *reinterpret_cast<const float4*>(base + 3 * kExpertMatrixBytes);
         const int col = tid / kRows, row = tid % kRows;
         int dst = 0;
@@ -1210,7 +1320,7 @@ void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
             tok[h] = t < count ? (GateUp ? sorted_pairs[pos] / kNumExpertsUsed : pos) : -1;
         }
 
-        float acc[2][4] = {};
+        float acc[kTiles][2][4] = {};
         #pragma unroll
         for (int j = 0; j < kBlocks / 8; ++j) {
             const int kb = warp + 8 * j;
@@ -1219,8 +1329,15 @@ void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 if (tok[h] >= 0) {
-                    b[h] = reinterpret_cast<const uint4*>(codes + tok[h] * K)[kb * 4 + c];
-                    sb[h] = reinterpret_cast<const uint2*>(scales + tok[h] * (K / 8))[kb];
+                    if constexpr (OneTerm) {
+                        const uint2 q = reinterpret_cast<const uint2*>(codes + tok[h] * (K / 2))[kb * 4 + c];
+                        b[h].x = q.x;
+                        b[h].y = q.y;
+                        sb[h].x = reinterpret_cast<const uint32_t*>(scales + tok[h] * (K / 16))[kb];
+                    } else {
+                        b[h] = reinterpret_cast<const uint4*>(codes + tok[h] * K)[kb * 4 + c];
+                        sb[h] = reinterpret_cast<const uint2*>(scales + tok[h] * (K / 8))[kb];
+                    }
                 }
             }
             if (j == 0) {
@@ -1228,12 +1345,22 @@ void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
                 // thread waits once per item, even for a one-column tail.
                 __syncthreads();
                 mb_wait_parity(&bar, phase);
+                if constexpr (Pipeline) {
+                    // Retire every waiter before advancing the single
+                    // mbarrier to the next phase. Warp 7 fills the other
+                    // buffer while the CTA consumes this tile.
+                    __syncthreads();
+                    const int next = item + gridDim.x;
+                    if (next < work) transfer(next, phase ^ 1u);
+                }
             }
 
+            #pragma unroll
+            for (int tile=0;tile<kTiles;++tile) {
             // The A fragment interleaves rows g and g+8 for each K half.
             // Even and odd lanes supply the corresponding four-byte scales.
-            const auto& lo = reinterpret_cast<const BlockNvfp4*>(stage + group * kPitch)[kb];
-            const auto& hi = reinterpret_cast<const BlockNvfp4*>(stage + (group + 8) * kPitch)[kb];
+            const auto& lo = reinterpret_cast<const BlockNvfp4*>(stage + (16*tile+group) * kPitch)[kb];
+            const auto& hi = reinterpret_cast<const BlockNvfp4*>(stage + (16*tile+group + 8) * kPitch)[kb];
             const auto* q0 = reinterpret_cast<const uint32_t*>(lo.qs);
             const auto* q1 = reinterpret_cast<const uint32_t*>(hi.qs);
             const uint32_t a[4] = {q0[c], q1[c], q0[c + 4], q1[c + 4]};
@@ -1242,16 +1369,18 @@ void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 if (h == 1 && count <= 8) break;
-                mma_nvfp4_m16n8k64_ue4m3(acc[h], a, b[h].x, b[h].y, sa, sb[h].x);
-                mma_nvfp4_m16n8k64_ue4m3(acc[h], a, b[h].z, b[h].w, sa, sb[h].y);
+                mma_nvfp4_m16n8k64_ue4m3(acc[tile][h], a, b[h].x, b[h].y, sa, sb[h].x);
+                if constexpr (!OneTerm)
+                    mma_nvfp4_m16n8k64_ue4m3(acc[tile][h], a, b[h].z, b[h].w, sa, sb[h].y);
             }
         }
 
-        auto publish = [&](int h) {
+        }
+        auto publish = [&](int h,int tile) {
             float* p = partial[GateUp ? 0 : h][warp];
             #pragma unroll
             for (int i = 0; i < 4; ++i)
-                p[moe_partial_index(2 * c + (i & 1), group + 8 * (i >> 1))] = acc[h][i];
+                p[moe_partial_index(2 * c + (i & 1), group + 8 * (i >> 1))] = acc[tile][h][i];
         };
         // Publishing the partials also retires all weight readers before
         // warp 7 can issue the next transfer. Only gate/up needs to reuse
@@ -1259,21 +1388,25 @@ void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
         const int i = moe_partial_index(col & 7, row);
         if constexpr (GateUp) {
             #pragma unroll
+            for(int tile=0;tile<kTiles;++tile) {
+            if(tile) __syncthreads();
+            #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 if (h == 1 && count <= 8) break;
                 if (h == 1) __syncthreads();
-                publish(h);
+                publish(h,tile);
                 __syncthreads();
                 if (col < count && col / 8 == h) {
                     const float gate = moe_sum_split8(partial[0], i);
                     const float up = moe_sum_split8(partial[0], i ^ 8);
-                    out_dst[dst * kExpertFfSize + r0 + row] =
+                    out_dst[dst * kExpertFfSize + r0 + tile*8 + row] =
                         fast_silu(gate * (sx * tail.x)) * (up * (sx * tail.y));
                 }
             }
+        }
         } else {
-            publish(0);
-            if (count > 8) publish(1);
+            publish(0,0);
+            if (count > 8) publish(1,0);
             __syncthreads();
             if (col < count) {
                 const float down = moe_sum_split8(partial[col / 8], i);
@@ -1647,6 +1780,7 @@ void moe_deterministic_combine_kernel(const float* __restrict__ routed_down,
                                       float* __restrict__ inout_block_out,
                                       int M, const uint8_t* active) {
     pdl_wait();
+    pdl_launch_dependents();
     const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
     const int total_vec4 = M * (kHiddenSize >> 2);
     if (idx >= total_vec4) return;
@@ -1727,28 +1861,80 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
         // Both branches read mixed. The BF16 router writes logits, picks and
         // the gate scale. The Q6_K expert writes q8_act, shexp_gu and out_chunk.
         // Only split the decode graph where the input and output are separate.
-        const bool parallel = capture && narrow_router && active && moe.experts_base &&
+        const bool split_safe = narrow_router && active && moe.experts_base &&
             x_chunk != out_chunk && moe.shexp_gate.data && moe.shexp_up.data && moe.shexp_down.data &&
             moe.shexp_gate.dtype == TensorDType::Q6_K && moe.shexp_up.dtype == TensorDType::Q6_K &&
             moe.shexp_down.dtype == TensorDType::Q6_K;
+        const bool parallel = capture && split_safe;
+        // Q6_K owns q8_act, so its branch cannot clobber the routed
+        // expert's codes and scales in f16_act and f16_row_scale.
+        static const bool allow_fusion = !std::getenv("SF_DISABLE_MOE_FUSION");
+        const bool fused = allow_fusion && split_safe && cur_m <= 16;
+        // Experimental, masked decode only. Keep prefill, scalar-order
+        // and all default runs on their original activation precision.
+        static const int one_term = [] {
+            const char* value = std::getenv("SF_MOE_1TERM");
+            return value ? std::atoi(value) : 0;
+        }();
+        const bool one_gu = active && (one_term == 1 || one_term == 2);
+        const bool one_dn = active && (one_term == 1 || one_term == 3);
+        static const bool stage_inputs = !std::getenv("SF_DISABLE_ROUTER_PACK");
+        const bool can_stage = fused && stage_inputs && cur_m <= 8 && cache &&
+            moe.shexp_gate.cols == kHiddenSize && moe.shexp_up.cols == kHiddenSize &&
+            moe.shexp_gate.rows == kSharedExpertFfSize && moe.shexp_up.rows == kSharedExpertFfSize &&
+            !cache->find_projection(moe.shexp_gate);
+        const auto* packed_gate = can_stage ? cache->find_q6k(moe.shexp_gate.data) : nullptr;
+        const auto* packed_up = can_stage ? cache->find_q6k(moe.shexp_up.data) : nullptr;
+        const bool stage = packed_gate && packed_up;
+        // Direct's tape builder checks single-producer, single-consumer
+        // adjacency after capture. Keep ordinary edges across CUDA forks.
+#ifdef SF_DIRECT
+        const char* pdl_opt = parallel ? std::getenv("SF_MOE_PDL") : nullptr;
+        const bool narrow_pdl = pdl_opt && std::atoi(pdl_opt) != 0;
+#endif
+        auto launch_narrow = [&](dim3 grid, dim3 block, auto kernel, auto... args) {
+#ifdef SF_DIRECT
+            if (narrow_pdl) return launch_pdl(grid, block, stream, kernel, args...);
+#endif
+            PdlScope ordinary(false);
+            launch_pdl(grid, block, stream, kernel, args...);
+        };
         cudaGraphNode_t parent = nullptr, router_tail = nullptr;
-        if (parallel) {
+        if (parallel && !stage) {
             const cudaError_t err = capture_tail(stream, parent);
             if (err != cudaSuccess) return err;
         }
         if (narrow_router) {
-            const dim3 grid(kNumExperts / 16 + 1, (cur_m + 7) / 8);
+            const char* opt = std::getenv("SF_ROUTER_48");
+            const bool merge = stage && opt && std::atoi(opt) != 0;
+            const dim3 grid(kNumExperts / 16 + !merge + (stage ? kHiddenSize / 64 : 0), (cur_m + 7) / 8);
             const auto* w = static_cast<const uint16_t*>(moe.router.data);
             if (cur_m <= 8) {
-                bf16_router_kernel<512><<<grid, 512, 0, stream>>>(
-                    w, x_chunk, ws.moe_logits, gate_w, ws.moe_shexp_scale, cur_m);
+                launch_narrow(grid, 512, bf16_router_kernel<512>,
+                    w, x_chunk, ws.moe_logits, gate_w, ws.moe_shexp_scale, cur_m, ws.q8_act);
             } else {
-                bf16_router_kernel<256><<<grid, 256, 0, stream>>>(
-                    w, x_chunk, ws.moe_logits, gate_w, ws.moe_shexp_scale, cur_m);
+                launch_narrow(grid, 256, bf16_router_kernel<256>,
+                    w, x_chunk, ws.moe_logits, gate_w, ws.moe_shexp_scale, cur_m, ws.q8_act);
             }
-            moe_softmax_top8_and_shexp_gate_kernel<false><<<(cur_m + 3) / 4, 128, 0, stream>>>(
-                ws.moe_logits, gate_w, x_chunk, ws.moe_topk_ids,
-                ws.moe_topk_w, ws.moe_shexp_scale, cur_m);
+            if (parallel && stage) {
+                // Both branches now depend on the router, which owns q8_act.
+                const auto err = capture_tail(stream, parent);
+                if (err != cudaSuccess) return err;
+                if (!parent) return cudaErrorIllegalState;
+            }
+            if (fused) {
+                auto* codes = reinterpret_cast<uint8_t*>(ws.f16_act);
+                const auto routes = one_gu ? moe_decode_routes_kernel<true> : moe_decode_routes_kernel<false>;
+                launch_narrow(1 + (cur_m + 1) / 2, 256, routes,
+                    ws.moe_logits, x_chunk, ws.moe_topk_ids, ws.moe_topk_w, ws.moe_offsets,
+                    ws.moe_sorted_pairs, ws.moe_tile_expert, ws.moe_tile_off, ws.moe_tile_cnt,
+                    ws.moe_num_tiles, codes, codes + static_cast<size_t>(cur_m) * kHiddenSize,
+                    ws.f16_row_scale, cur_m, active);
+            } else {
+                launch_narrow((cur_m + 3) / 4, 128, moe_softmax_top8_and_shexp_gate_kernel<false>,
+                    ws.moe_logits, gate_w, x_chunk, ws.moe_topk_ids,
+                    ws.moe_topk_w, ws.moe_shexp_scale, cur_m);
+            }
         } else {
             if (bf16_router && cur_m > 64) {
                 const dim3 grid(kNumExperts / 64, (cur_m + 31) / 32);
@@ -1768,7 +1954,7 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
         // AND unmasked M = 2..256 so every decode width M = 1..64 shares identical 8-warp mxf4nvf4 math!
         const int tile_m = cur_m <= 256 ? 16 : 64;
         auto build_routes = [&] {
-            moe_build_csr_tiles_kernel<<<1, 256, 0, stream>>>(
+            launch_narrow(1, 256, moe_build_csr_tiles_kernel,
                 ws.moe_topk_ids, ws.moe_offsets, ws.moe_sorted_pairs, ws.moe_tile_expert,
                 ws.moe_tile_off, ws.moe_tile_cnt, ws.moe_num_tiles, cur_m, tile_m, active,
                 nullptr, nullptr, nullptr);
@@ -1776,7 +1962,7 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
         if (parallel) {
             // Q6_K uses q8_act. Build the CSR (and pack narrow activations)
             // on the router branch while the independent shared expert runs.
-            build_routes();
+            if (!fused) build_routes();
             cudaError_t err = capture_tail(stream, router_tail);
             if (err != cudaSuccess) return err;
             if (!router_tail) return cudaErrorIllegalState;
@@ -1789,8 +1975,13 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
         if (moe.shexp_gate.data && moe.shexp_up.data && moe.shexp_down.data) {
             float* d_sh_gate = ws.moe_shexp_gu;
             float* d_sh_up   = ws.moe_shexp_gu + static_cast<size_t>(cur_m) * kSharedExpertFfSize;
-            launch_linear_pair(moe.shexp_gate, d_sh_gate, moe.shexp_up, d_sh_up,
-                               x_chunk, cur_m, cache, workspace, stream);
+            if (stage) {
+                launch_shared_pair_from_slabs(*packed_gate, *packed_up, d_sh_gate, d_sh_up,
+                                              ws.q8_act, cur_m, stream);
+            } else {
+                launch_linear_pair(moe.shexp_gate, d_sh_gate, moe.shexp_up, d_sh_up,
+                                   x_chunk, cur_m, cache, workspace, stream);
+            }
             const auto& down = moe.shexp_down;
             const auto* swiz = cur_m <= 32 && cache && down.dtype == TensorDType::Q6_K &&
                                down.cols == kSharedExpertFfSize && down.rows == kHiddenSize
@@ -1798,7 +1989,7 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
             if (swiz) {
                 constexpr int threads = 128;
                 static_assert(kSharedExpertFfSize % threads == 0);
-                quantize_q6_swiglu_kernel<<<cur_m * kSharedExpertFfSize / threads, threads, 0, stream>>>(
+                launch_narrow(cur_m * kSharedExpertFfSize / threads, threads, quantize_q6_swiglu_kernel,
                     d_sh_gate, d_sh_up, ws.q8_act);
                 launch_q6_k_with_prequant(down, swiz, ws.q8_act, kSharedExpertFfSize / 32,
                                           out_chunk, kHiddenSize, cur_m, stream);
@@ -1840,7 +2031,7 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
                 ws.moe_shexp_scale, ws.moe_routed_interm, out_chunk, active);
         } else if (cur_m <= 256) {
             PdlScope pdl(capture);
-            if (!parallel) build_routes();
+            if (!parallel && !fused) build_routes();
             const int n_pairs = cur_m * kNumExpertsUsed;
             auto* codes = reinterpret_cast<uint8_t*>(ws.f16_act);
             auto* scales_gu = codes + static_cast<size_t>(cur_m) * kHiddenSize;
@@ -1849,17 +2040,38 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
             if (active || cur_m <= 24) {
                 // Decode / speculative tree M=1..64 (active != nullptr) and narrow M=2..24:
                 // 8-warp persistent cp.async.bulk mxf4nvf4 split-K (0-ULP identical across all M=1..64!).
-                moe_fp4_quantize_2term_kernel<4, kHiddenSize, true><<<(cur_m + 3) / 4, 128, 0, stream>>>(
-                    x_chunk, codes, scales_gu, ws.f16_row_scale, cur_m, active);
-                launch_pdl(4 * kBlackwellSms, 256, stream, moe_fp4_bulk_kernel<true>,
+                if (!fused) {
+                    const auto quant = one_gu ? moe_fp4_quantize_kernel<4, kHiddenSize, true, true>
+                                              : moe_fp4_quantize_kernel<4, kHiddenSize, true>;
+                    launch_narrow((cur_m + 3) / 4, 128, quant,
+                        x_chunk, codes, scales_gu, ws.f16_row_scale, cur_m, active, nullptr);
+                }
+                // A/B the extra staging memory against CTA residency. 1
+                // enables both projections, 2 gate/up only, 3 down only.
+                static const int pipeline = [] {
+                    const char* value = std::getenv("SF_MOE_PIPELINE");
+                    return value ? std::atoi(value) : 0;
+                }();
+                const bool pipe_gu = pipeline == 1 || pipeline == 2;
+                const bool pipe_dn = pipeline == 1 || pipeline == 3;
+                static const bool duo = std::getenv("SF_MOE_DUO") != nullptr;
+                const auto gu = duo && !one_gu && !pipe_gu ? moe_fp4_bulk_kernel<true,false,false,false,true> : one_gu
+                    ? (pipe_gu ? moe_fp4_bulk_kernel<true, false, true, true> : moe_fp4_bulk_kernel<true, false, false, true>)
+                    : (pipe_gu ? moe_fp4_bulk_kernel<true, false, true> : moe_fp4_bulk_kernel<true>);
+                const auto dn = one_dn
+                    ? (pipe_dn ? moe_fp4_bulk_kernel<false, false, true, true> : moe_fp4_bulk_kernel<false, false, false, true>)
+                    : (pipe_dn ? moe_fp4_bulk_kernel<false, false, true> : moe_fp4_bulk_kernel<false>);
+                launch_pdl((pipe_gu ? 2 : 4) * kBlackwellSms, 256, stream, gu,
                     moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
                     ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
                     codes, scales_gu, ws.f16_row_scale, ws.moe_routed_interm);
 
                 const int32_t* live_pairs = active ? ws.moe_offsets + kNumExperts : nullptr;
-                launch_pdl((n_pairs + 3) / 4, 128, stream, moe_fp4_quantize_2term_kernel<1, kExpertFfSize, true>,
+                const auto quant_dn = one_dn ? moe_fp4_quantize_kernel<1, kExpertFfSize, true, true>
+                                             : moe_fp4_quantize_kernel<1, kExpertFfSize, true>;
+                launch_pdl((n_pairs + 3) / 4, 128, stream, quant_dn,
                     ws.moe_routed_interm, codes, scales_dn, ws.f16_row_scale, n_pairs, nullptr, live_pairs);
-                launch_pdl(5 * kBlackwellSms, 256, stream, moe_fp4_bulk_kernel<false, false>,
+                launch_pdl((pipe_dn ? 4 : 5) * kBlackwellSms, 256, stream, dn,
                     moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
                     ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
                     codes, scales_dn, ws.f16_row_scale, ws.moe_routed_down);
@@ -1868,14 +2080,14 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
                 // (20 / 16 warps/SM AND 0-ULP bitwise identical to M >= 257 wide prefill!).
                 const int max_active = (n_pairs < kNumExperts) ? n_pairs : kNumExperts;
                 const int max_blks   = max_active + (n_pairs / tile_m);
-                moe_fp4_quantize_2term_kernel<4, kHiddenSize, true><<<(cur_m + 3) / 4, 128, 0, stream>>>(
+                moe_fp4_quantize_kernel<4, kHiddenSize, true><<<(cur_m + 3) / 4, 128, 0, stream>>>(
                     x_chunk, codes, scales_gu, ws.f16_row_scale, cur_m);
                 launch_pdl(dim3(kExpertFfSize / (4 * 8), max_blks), 128, stream, moe_fp4_stream_kernel<true>,
                     moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
                     ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
                     codes, scales_gu, ws.f16_row_scale, ws.moe_routed_interm);
 
-                launch_pdl((n_pairs + 3) / 4, 128, stream, moe_fp4_quantize_2term_kernel<1, kExpertFfSize, true>,
+                launch_pdl((n_pairs + 3) / 4, 128, stream, moe_fp4_quantize_kernel<1, kExpertFfSize, true>,
                     ws.moe_routed_interm, codes, scales_dn, ws.f16_row_scale, n_pairs,
                     static_cast<const uint8_t*>(nullptr), static_cast<const int32_t*>(nullptr));
                 launch_pdl(dim3(kHiddenSize / (8 * 16), max_blks), 256, stream, moe_fp4_stream_kernel<false>,
@@ -1900,7 +2112,7 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
 
             constexpr int rows_block = 128;
             dim3 gu_grid(kExpertFfSize / (rows_block / 2), max_blks);
-            moe_fp4_quantize_2term_kernel<4, kHiddenSize><<<(cur_m + 3) / 4, 128, 0, stream>>>(
+            moe_fp4_quantize_kernel<4, kHiddenSize><<<(cur_m + 3) / 4, 128, 0, stream>>>(
                 x_chunk, a4_codes_gu, a4_scales_gu, ws.f16_row_scale, cur_m);
             moe_fp4_grouped_mxf4_kernel<true><<<gu_grid, 128, 0, stream>>>(
                 moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
@@ -1914,7 +2126,7 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
             const bool bf16_down = !active && cur_m >= 512 && (!reference_rows || reference_rows >= 512) &&
                                    cache && cache->bf16_moe_scratch;
             dim3 dn_grid(kHiddenSize / rows_block, max_blks);
-            moe_fp4_quantize_2term_kernel<1, kExpertFfSize><<<(n_pairs + 3) / 4, 128, 0, stream>>>(
+            moe_fp4_quantize_kernel<1, kExpertFfSize><<<(n_pairs + 3) / 4, 128, 0, stream>>>(
                 ws.moe_routed_interm, a4_codes_dn, a4_scales_dn, ws.f16_row_scale, n_pairs);
             auto down = bf16_down ? moe_fp4_grouped_mxf4_kernel<false, true>
                                   : moe_fp4_grouped_mxf4_kernel<false, false>;

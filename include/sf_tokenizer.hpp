@@ -71,6 +71,10 @@ public:
     Tokenizer(Tokenizer&&) noexcept;
     Tokenizer& operator=(Tokenizer&&) noexcept;
 
+    // Standalone byte-level BPE vocabulary from a .basalt or GGUF file
+    // or tokenizer directory. An empty path selects mock UTF-8 byte mode.
+    bool load_external(const std::string& path, std::string& err);
+
     // Load directly from a `.basalt` file using `pread` on ONLY the 64 KiB header
     // and the 4 `tokenizer/*` byte ranges (never touches or maps weight sections).
     bool load_from_pack(const std::string& basalt_pack_path, std::string& err);

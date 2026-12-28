@@ -12,10 +12,14 @@
 #include "sf_model.hpp"
 #include "sf_kernels.cuh"
 
+#ifdef SF_DIRECT
+#include "sf_gpu.hpp"
+#else
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <atomic>
 #include <cmath>
@@ -147,7 +151,61 @@ struct AttnPoolDeviceView {
     int             max_work_rows       = 0;
     int             score_batch_rows    = 0;
     int             max_blocks_per_slot = 0;
+    int32_t*        image_grids         = nullptr; // [slot,16,4] start, count, nx, ny
 };
+static_assert(sizeof(AttnPoolDeviceView) == 392 && alignof(AttnPoolDeviceView) == 8);
+static_assert(offsetof(AttnPoolDeviceView, max_slots) == 0);
+static_assert(offsetof(AttnPoolDeviceView, max_context) == 4);
+static_assert(offsetof(AttnPoolDeviceView, max_pages_per_slot) == 8);
+static_assert(offsetof(AttnPoolDeviceView, num_phys_pages) == 12);
+static_assert(offsetof(AttnPoolDeviceView, max_tree_nodes) == 16);
+static_assert(offsetof(AttnPoolDeviceView, kv_precision) == 20);
+static_assert(offsetof(AttnPoolDeviceView, d_slot_seq_len) == 24);
+static_assert(offsetof(AttnPoolDeviceView, d_page_table) == 32);
+static_assert(offsetof(AttnPoolDeviceView, d_kv_k_codes) == 40);
+static_assert(offsetof(AttnPoolDeviceView, d_kv_v_codes) == 48);
+static_assert(offsetof(AttnPoolDeviceView, d_kv_k_scales) == 56);
+static_assert(offsetof(AttnPoolDeviceView, d_kv_v_scales) == 64);
+static_assert(offsetof(AttnPoolDeviceView, d_kv_k_bf16) == 72);
+static_assert(offsetof(AttnPoolDeviceView, d_kv_v_bf16) == 80);
+static_assert(offsetof(AttnPoolDeviceView, d_page_idx_pooled) == 88);
+static_assert(offsetof(AttnPoolDeviceView, d_idx_tail) == 96);
+static_assert(offsetof(AttnPoolDeviceView, d_idx_dead) == 104);
+static_assert(offsetof(AttnPoolDeviceView, d_qsa_idx_k_norm_ptrs) == 112);
+static_assert(offsetof(AttnPoolDeviceView, d_gdn_state) == 120);
+static_assert(offsetof(AttnPoolDeviceView, d_gdn_conv) == 128);
+static_assert(offsetof(AttnPoolDeviceView, d_df_k_ring) == 136);
+static_assert(offsetof(AttnPoolDeviceView, d_df_v_ring) == 144);
+static_assert(offsetof(AttnPoolDeviceView, d_inv_freq64) == 152);
+static_assert(offsetof(AttnPoolDeviceView, d_inv_freq128) == 160);
+static_assert(offsetof(AttnPoolDeviceView, d_spec_gdn_qkv) == 168);
+static_assert(offsetof(AttnPoolDeviceView, d_spec_gdn_kn) == 176);
+static_assert(offsetof(AttnPoolDeviceView, d_spec_gdn_v) == 184);
+static_assert(offsetof(AttnPoolDeviceView, d_spec_gdn_gate) == 192);
+static_assert(offsetof(AttnPoolDeviceView, d_spec_gdn_beta) == 200);
+static_assert(offsetof(AttnPoolDeviceView, d_spec_qsa_k_codes) == 208);
+static_assert(offsetof(AttnPoolDeviceView, d_spec_qsa_v_codes) == 216);
+static_assert(offsetof(AttnPoolDeviceView, d_spec_qsa_k_scales) == 224);
+static_assert(offsetof(AttnPoolDeviceView, d_spec_qsa_v_scales) == 232);
+static_assert(offsetof(AttnPoolDeviceView, d_spec_qsa_k_bf16) == 240);
+static_assert(offsetof(AttnPoolDeviceView, d_spec_qsa_v_bf16) == 248);
+static_assert(offsetof(AttnPoolDeviceView, d_spec_qsa_idx_raw) == 256);
+static_assert(offsetof(AttnPoolDeviceView, d_scratch_q) == 264);
+static_assert(offsetof(AttnPoolDeviceView, d_scratch_q_idx) == 272);
+static_assert(offsetof(AttnPoolDeviceView, d_scratch_k_idx) == 280);
+static_assert(offsetof(AttnPoolDeviceView, d_scratch_branch_p) == 288);
+static_assert(offsetof(AttnPoolDeviceView, d_scratch_scores) == 296);
+static_assert(offsetof(AttnPoolDeviceView, d_scratch_sel_ids) == 304);
+static_assert(offsetof(AttnPoolDeviceView, d_scratch_sel_cnt) == 312);
+static_assert(offsetof(AttnPoolDeviceView, d_scratch_split_o) == 320);
+static_assert(offsetof(AttnPoolDeviceView, d_scratch_split_m) == 328);
+static_assert(offsetof(AttnPoolDeviceView, d_scratch_split_l) == 336);
+static_assert(offsetof(AttnPoolDeviceView, d_scratch_gdn_ab) == 344);
+static_assert(offsetof(AttnPoolDeviceView, d_scratch_gdn_chunk) == 352);
+static_assert(offsetof(AttnPoolDeviceView, gdn_chunk_bytes) == 360);
+static_assert(offsetof(AttnPoolDeviceView, max_work_rows) == 368);
+static_assert(offsetof(AttnPoolDeviceView, score_batch_rows) == 372);
+static_assert(offsetof(AttnPoolDeviceView, max_blocks_per_slot) == 376);
 
 struct PageSpinLock {
     std::atomic_flag flag = ATOMIC_FLAG_INIT;
@@ -189,6 +247,7 @@ bool attn_ensure_writable_pages(AttnStatePool* pool, int slot, int tok_begin, in
 // Blackwell sm_121a Device Primitives & Math Helpers
 // ============================================================================
 
+#ifndef SF_DIRECT
 __device__ __forceinline__ float warp_sum_f32(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -374,6 +433,21 @@ __device__ __forceinline__ bool resolve_tree_row(
 // Paged KV Addressing & Quantize/Dequantize Helpers
 // ============================================================================
 
+// Text positions after a merged grid advance by max(nx,ny) cells.
+__device__ inline int image_pos(const AttnPoolDeviceView& pv, int slot, int pos, int pair) {
+    if (!pv.image_grids) return pos;
+    const int32_t* grid = pv.image_grids + slot * kMaxImages * 4;
+    int delta = 0;
+    #pragma unroll 1
+    for (int i=0; i<kMaxImages; ++i,grid+=4) {
+        const int off=pos-grid[0], n=grid[1];
+        if (!n || off<0) break;
+        if (off<n) return grid[0]+delta+(pair%3==0 ? 0 : pair%3==1 ? off/grid[2] : off%grid[2]);
+        delta += max(grid[2],grid[3])-n;
+    }
+    return pos+delta;
+}
+
 // Physical row index for (phys_page, qsa_layer, kv_head, cell_in_page):
 //   ((((phys_page * kNumQsaLayers) + qsa_layer) * kQsaKvHeads + kv_head) * kKvPageSize + cell_in_page)
 __device__ __forceinline__ size_t paged_kv_row_idx(int phys_page, int qsa_layer, int kv_head, int cell_in_page) {
@@ -399,6 +473,20 @@ __device__ __forceinline__ size_t spec_kv_row_idx(int max_tree_nodes, int qsa_la
             static_cast<size_t>(kv_head));
 }
 
+// Physical strides. Scale storage is addressed in 16-bit words even
+// when each word contains two neighboring E4M3 scales.
+__device__ __forceinline__ int kv_codes(KvPrecision p) {
+    return p == KvPrecision::NVFP4 ? kQsaHeadDim/2 : kQsaHeadDim;
+}
+__device__ __forceinline__ int kv_scales(KvPrecision p) {
+    return p == KvPrecision::NVFP4 ? kQsaHeadDim/32 : kKvScaleGroups;
+}
+__device__ __forceinline__ float2 kv_e2m1_pair(uint16_t b) {
+    uint32_t x;
+    asm("{ .reg .b8 t; cvt.u8.u16 t,%1; cvt.rn.f16x2.e2m1x2 %0,t; }" : "=r"(x) : "h"(b));
+    return make_float2(fp16_bits_to_f32(x & 65535), fp16_bits_to_f32(x >> 16));
+}
+
 // Quantize one 256-dim KV head row across 256 threads (thread d owns dim d in [0..255], 2 warps per 64-dim group)
 __device__ __forceinline__ void quantize_kv_head256(
     KvPrecision prec,
@@ -415,6 +503,23 @@ __device__ __forceinline__ void quantize_kv_head256(
     }
     const float x = clamp_finite_f32(val_d);
     float a = fabsf(x);
+    if (prec == KvPrecision::NVFP4) {
+        #pragma unroll
+        for (int i = 8; i; i >>= 1)
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, i, 16));
+        const uint8_t s = f32_to_fp8_e4m3(fminf(a / 6.f, 448.f));
+        const float scale = fp8_e4m3_to_f32(s);
+        const float v = scale > 0.f ? x / scale : 0.f;
+        const float next = __shfl_xor_sync(0xffffffffu, v, 1);
+        if (!(d & 1)) {
+            uint16_t pair;
+            asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t,%2,%1; cvt.u16.u8 %0,t; }"
+                : "=h"(pair) : "f"(v), "f"(next));
+            dst_codes[d / 2] = static_cast<uint8_t>(pair);
+        }
+        if (!(d & 15)) reinterpret_cast<uint8_t*>(dst_scales)[d / 16] = s;
+        return;
+    }
     a = warp_max_f32(a);
     if ((d & 31) == 0) smem_wmax8[d >> 5] = a;
     __syncthreads();
@@ -459,6 +564,12 @@ __device__ __forceinline__ float4 load_kv_float4(
             bf16_bits_to_f32(static_cast<uint16_t>(u.y >> 16))
         );
     }
+    if (prec == KvPrecision::NVFP4) {
+        const float scale = fp8_e4m3_to_f32(reinterpret_cast<const uint8_t*>(scales_base)[row_idx * 16 + d0 / 16]);
+        const uint16_t pair = reinterpret_cast<const uint16_t*>(codes_base)[row_idx * 64 + d0 / 4];
+        const float2 a = kv_e2m1_pair(pair), b = kv_e2m1_pair(pair >> 8);
+        return make_float4(scale*a.x, scale*a.y, scale*b.x, scale*b.y);
+    }
     const uint16_t sbits = scales_base[row_idx * kKvScaleGroups + (d0 >> 6)];
     const float sc0 = fp16_bits_to_f32(sbits);
     const float sc  = isfinite(sc0) ? sc0 : 0.0f;
@@ -490,6 +601,11 @@ __device__ __forceinline__ float load_kv_scalar(
     if (prec == KvPrecision::BF16) {
         return bf16_bits_to_f32(bf16_base[row_idx * kQsaHeadDim + d]);
     }
+    if (prec == KvPrecision::NVFP4) {
+        const float2 ab = kv_e2m1_pair(codes_base[row_idx * 128 + d / 2]);
+        const float scale = fp8_e4m3_to_f32(reinterpret_cast<const uint8_t*>(scales_base)[row_idx * 16 + d / 16]);
+        return (d & 1 ? ab.y : ab.x) * scale;
+    }
     const uint16_t sbits = scales_base[row_idx * kKvScaleGroups + (d >> 6)];
     const float sc0 = fp16_bits_to_f32(sbits);
     const float sc  = isfinite(sc0) ? sc0 : 0.0f;
@@ -500,5 +616,7 @@ __device__ __forceinline__ float load_kv_scalar(
         return fp8_e4m3_to_f32(raw) * sc;
     }
 }
+
+#endif // !SF_DIRECT
 
 } // namespace sf::kernels

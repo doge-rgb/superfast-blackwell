@@ -14,16 +14,12 @@ struct alignas(16) Q6ActSlab {
 };
 
 template<int Tokens>
-__global__ void quantize_q6_prefill_kernel(const float* __restrict__ x,
-                                            Q6ActSlab<Tokens>* __restrict__ dst,
-                                            int cols, int M) {
-    const int tid = threadIdx.x;
-    const int m = blockIdx.y * Tokens + tid / 4;
-    const int p = blockIdx.x & 7;
+__device__ __forceinline__ void pack_q6_slab(const float* x, Q6ActSlab<Tokens>* dst,
+                                             int cols, int M, int kb, int tile, int tid) {
+    const int m = tile * Tokens + tid / 4;
+    const int p = kb & 7;
     const int t = tid & 3;
-    pdl_wait();
-    pdl_launch_dependents();
-    const float* row = x + min(m, M - 1) * cols + blockIdx.x * 32 + t * 4;
+    const float* row = x + min(m, M - 1) * cols + kb * 32 + t * 4;
     const auto a = *reinterpret_cast<const float4*>(row);
     const auto b = *reinterpret_cast<const float4*>(row + 16);
     auto mag = [](float4 v) { return fmaxf(fmaxf(fabsf(v.x),fabsf(v.y)),fmaxf(fabsf(v.z),fabsf(v.w))); };
@@ -35,9 +31,18 @@ __global__ void quantize_q6_prefill_kernel(const float* __restrict__ x,
         auto q = [&](float value) {return unsigned(max(-127,min(127,__float2int_rn(value * inv)))) & 255u;};
         return q(v.x) | (q(v.y) << 8) | (q(v.z) << 16) | (q(v.w) << 24);
     };
-    auto& slab = dst[blockIdx.y * (cols / 256) + (blockIdx.x >> 3)];
+    auto& slab = dst[tile * (cols / 256) + (kb >> 3)];
     slab.q[p][tid / 32][tid & 31] = make_uint2(pack4(a), pack4(b));
     if (t == 0) slab.d[p][tid / 4] = mx * (1.0f / 127.0f);
+}
+
+template<int Tokens>
+__global__ void quantize_q6_prefill_kernel(const float* __restrict__ x,
+                                            Q6ActSlab<Tokens>* __restrict__ dst,
+                                            int cols, int M) {
+    pdl_wait();
+    pdl_launch_dependents();
+    pack_q6_slab(x, dst, cols, M, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 
 } // namespace sf::kernels::gemm_internal

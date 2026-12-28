@@ -1,0 +1,106 @@
+{
+  "checks": {
+    "endpoints": {
+      "passed": true,
+      "seconds": 0.005324212999767042
+    },
+    "messages": {
+      "passed": true,
+      "seconds": 0.5723726539999916
+    },
+    "messages_stream": {
+      "passed": true,
+      "seconds": 0.2693548250008462
+    },
+    "thinking": {
+      "passed": true,
+      "seconds": 0.636065516000599
+    },
+    "parallel": {
+      "passed": true,
+      "seconds": 1.5768064420008159
+    },
+    "edit": {
+      "passed": true,
+      "seconds": 0.3417655260000174
+    },
+    "typed": {
+      "passed": true,
+      "seconds": 0.9967690350003977
+    },
+    "chat": {
+      "passed": true,
+      "seconds": 0.4370729950005625
+    },
+    "chat_stream": {
+      "passed": true,
+      "seconds": 0.25399834500058205
+    },
+    "responses": {
+      "passed": true,
+      "seconds": 0.2814872969993303
+    },
+    "apply_patch": {
+      "passed": true,
+      "seconds": 0.5630124979998072
+    },
+    "messages_read": {
+      "passed": true,
+      "seconds": 0.6589312459982466
+    },
+    "responses_read": {
+      "passed": true,
+      "seconds": 0.6002251420013636
+    }
+  },
+  "metadata": {
+    "backend": "direct",
+    "binary_sha256": "8c2b623ab0f5d0ed392a441d3b23cf3f8405eb9bc7140e6cb911d6ef52b7e74e",
+    "server_args": [
+      "--alias",
+      "qwen4-35b-a3b",
+      "--kv",
+      "int8",
+      "--max-context",
+      "1048576",
+      "--kv-pool-tokens",
+      "1048576",
+      "--max-running",
+      "64",
+      "--drafter",
+      "hybrid",
+      "--spec",
+      "12",
+      "--spec-chain",
+      "31",
+      "--no-two-block-df",
+      "--vram-reserve-mib",
+      "24576",
+      "--fit-max-tokens"
+    ],
+    "started_utc": "2026-12-28T08:37:08Z",
+    "switches": {},
+    "health_s": 2.097867472000871,
+    "health": {
+      "status": "ok",
+      "service": "superfast",
+      "loaded": true,
+      "model": "qwen4-35b-a3b",
+      "architecture": "qwen4exp",
+      "vocab_size": 248320,
+      "max_context": 1048576,
+      "kv_capacity_tokens": 1077248,
+      "kv_pages_total": 16832,
+      "max_running": 64,
+      "in_flight": 0
+    },
+    "libs": [
+      "/usr/lib/ld-linux-aarch64.so.1",
+      "/usr/lib/libc.so.6",
+      "/usr/lib/libgcc_s.so.1",
+      "/usr/lib/libm.so.6",
+      "/usr/lib/libstdc++.so.6.0.35"
+    ]
+  },
+  "scope": "11 archived HTTP cases and 2 loopback file-read equivalents, no external agent CLIs"
+}

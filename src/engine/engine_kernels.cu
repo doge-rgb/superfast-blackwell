@@ -4,7 +4,9 @@
 // ============================================================================
 
 #include "sf_pdl.cuh"
+#include "sf_df_commit.cuh"
 #include "engine_kernels.cuh"
+#include "sf_mtp.cuh"
 
 #include <algorithm>
 #include <cstdio>
@@ -218,13 +220,13 @@ bool alloc_engine_gpu_buffers(
 
         mapped_alloc(reinterpret_cast<void**>(&buf.h_df2_top_ids),
                      reinterpret_cast<void**>(&buf.d_df2_top_ids),
-                     mt * kDfTopK * sizeof(int32_t), "df2_top_ids") &&
+                     mt * kDfMaxTopK * sizeof(int32_t), "df2_top_ids") &&
         mapped_alloc(reinterpret_cast<void**>(&buf.h_df2_top_lps),
                      reinterpret_cast<void**>(&buf.d_df2_top_lps),
-                     mt * kDfTopK * sizeof(float),   "df2_top_lps") &&
+                     mt * kDfMaxTopK * sizeof(float),   "df2_top_lps") &&
         mapped_alloc(reinterpret_cast<void**>(&buf.h_df2_pairs),
                      reinterpret_cast<void**>(&buf.d_df2_pairs),
-                     mt * kDfTopK * kDfTopK * sizeof(float), "df2_pairs") &&
+                     mt * kDfMaxTopK * kDfMaxTopK * sizeof(float), "df2_pairs") &&
         mapped_alloc(reinterpret_cast<void**>(&buf.h_df2_draft_ids),
                      reinterpret_cast<void**>(&buf.d_df2_draft_ids),
                      mt * sizeof(int32_t), "df2_draft_ids") &&
@@ -240,6 +242,7 @@ bool alloc_engine_gpu_buffers(
     // Initialize `d_iota = [0, 1, ..., max_rows - 1]` once!
     fill_int32_array_kernel<<<(buf.max_rows + 255) / 256, 256>>>(buf.d_iota, buf.max_rows, 0, true);
     std::fill_n(buf.h_draft->tokens, kMaxTreeNodes, kDfMaskTokenId);
+    std::memset(buf.h_draft->context, 0xff, sizeof(buf.h_draft->context));
     cudaDeviceSynchronize();
 
     if (out_bytes) *out_bytes = total_b;
@@ -364,7 +367,7 @@ cudaError_t emit_target_decode_forward(
     tree_meta.d_tree_mask  = buf.d_meta->tree_mask;
     tree_meta.d_active_row = buf.d_meta->active_row;
     tree_meta.speculative  = true; // Stages GDN/QSA updates into `d_spec_*` so 100% static CUDA Graph captures!
-    tree_meta.commit_gdn_root = true;
+    tree_meta.commit_gdn_root = fuse_gdn_root(M, independent_roots);
     tree_meta.independent_roots = independent_roots;
 
     // 1. Token Embedding Gather -> 4-Stream Hyper-Connection Broadcast `d_R [M, 8192]`
@@ -480,7 +483,8 @@ cudaError_t emit_target_decode_forward(
     } else {
         kernels::launch_lm_head_argmax(
             weights.lm_head, buf.d_head_mixed, buf.d_out_tokens,
-            M, gemm_cache, gemm_ws, stream);
+            M, gemm_cache, gemm_ws, stream, buf.d_meta->active_row,
+            buf.d_meta->parent_idx, buf.d_meta->token_ids);
     }
     return pdl.status();
 }
@@ -500,7 +504,7 @@ void emit_target_prefill_chunk(
     bool eval_last_token_head,
     bool full_logits,
     int tap_tail_rows,
-    cudaStream_t stream
+    cudaStream_t stream, const std::vector<vision::Span>& image_rows
 ) {
     const bool use_int8 = packed_dense(chunk_len);
     if (chunk_len <= 0) return;
@@ -516,6 +520,18 @@ void emit_target_prefill_chunk(
 
     kernels::launch_embedding_gather(
         weights.token_embd, buf.d_prefill_toks, chunk_len, /*d_out_emb=*/nullptr, buf.d_R, stream);
+
+    // Replace only the image-pad rows. The 4 HC streams start with
+    // identical embeddings, just as they do in the text gather.
+    for (const auto& im : image_rows) {
+        const int start = std::max(pos0,im.start);
+        const int stop = std::min(pos0+chunk_len,im.start+int(im.rows.size()/kHiddenSize));
+        if(start>=stop) continue;
+        for(int hc=0;hc<kHcCount;++hc)
+            cudaMemcpy2DAsync(buf.d_R+(start-pos0)*kHcDim+hc*kHiddenSize,kHcDim*sizeof(float),
+                              im.rows.data()+(start-im.start)*kHiddenSize,kHiddenSize*sizeof(float),
+                              kHiddenSize*sizeof(float),stop-start,cudaMemcpyHostToDevice,stream);
+    }
 
     auto* hc_scratch = kernels::use_bf16_hc_prefill(weights, gemm_cache)
         ? reinterpret_cast<uint16_t*>(buf.d_ple_norm_out) : nullptr;
@@ -598,7 +614,7 @@ void emit_target_prefill_chunk(
         } else {
             // Only KV and indexer state survive the last layer of an
             // intermediate chunk. DFlash2 taps are already gathered above.
-            if (l == kNumLayers - 1 && !eval_last_token_head) {
+            if (l == kNumLayers - 1 && !eval_last_token_head && !buf.mtp_residuals) {
                 kernels::launch_linear_pair(
                     lw.qsa.attn_k, buf.d_qsa_k, lw.qsa.attn_v, buf.d_qsa_v,
                     buf.d_mixed, chunk_len, gemm_cache, gemm_ws, stream, use_int8);
@@ -646,6 +662,14 @@ void emit_target_prefill_chunk(
             slot, pos0 + tail_off, tail_n, buf.d_df2_taps, stream);
     }
 
+    // MTP pairs each complete HC residual with the *next* input token. The
+    // last row still follows the original fused write + output_hc below.
+    const int first = buf.mtp_first_row;
+    if (buf.mtp_residuals && pending_ffn_write && chunk_len > first + int(eval_last_token_head)) {
+        kernels::launch_hc_write(buf.d_R + first * kHcDim, buf.d_block_out + first * kHiddenSize,
+                                 buf.d_inj_ffn + first * kHcCount,
+                                 chunk_len - first - int(eval_last_token_head), stream);
+    }
     // Evaluate `output_hc` + LM head on ONLY the final token `chunk_len - 1` (`M = 1`)!
     if (eval_last_token_head) {
         const size_t last = static_cast<size_t>(chunk_len - 1);
@@ -892,6 +916,25 @@ void emit_target_batched_prefill(
 // ============================================================================
 // DFlash2 Context Tap Commit (`fc -> hidden_norm -> 5x (k_proj, v_proj -> ring)`)
 // ============================================================================
+#ifdef SF_DIRECT
+// Capture-safe: only weight descriptors and the shape are captured. Batched
+// decoding reads slot and position from the currently bound metadata.
+static bool try_df_kv_commit5(const DFlash2Weights& df, const kernels::GemmWeightCache* cache,
+                              void* workspace, kernels::AttnStatePool* pool, EngineGpuBuffers& buf,
+                              int slot, int pos0, int rows, bool indexed, cudaStream_t stream) {
+    static_assert(kDfWindow >= 16 * kDfLayers);
+    static const bool disabled = std::getenv("SF_DISABLE_DF_KV_FUSION") != nullptr;
+    if (disabled || rows > 16 || !pool ||
+        !kernels::launch_df_kv_projection5(df, buf.d_df2_ctx_norm, buf.d_df2_k, buf.d_df2_v,
+                                          rows, cache, workspace, stream)) return false;
+    kernels::launch_df_kv_commit5(df, pool, slot, pos0, rows, buf.d_df2_k, buf.d_df2_v, stream,
+                                  indexed ? buf.d_accepted_idx : nullptr,
+                                  indexed ? buf.d_meta->slots : nullptr,
+                                  indexed ? buf.d_meta->positions : nullptr);
+    return true;
+}
+#endif
+
 void emit_dflash2_batched_commit_taps(
     const ModelWeights& weights,
     const kernels::GemmWeightCache* gemm_cache,
@@ -906,7 +949,8 @@ void emit_dflash2_batched_commit_taps(
     bool all_decode_rows
 ) {
     const DFlash2Weights& df = weights.dflash2;
-    if (!df.loaded || !slices || num_slices <= 0 || total_rows <= 0 || !d_tap_src) return;
+    if (!df.loaded || total_rows <= 0 || !d_tap_src) return;
+    if (!all_decode_rows && (!slices || num_slices <= 0)) return;
 
     kernels::launch_linear(
         df.fc, d_tap_src, buf.d_df2_ctx, total_rows, gemm_cache, gemm_ws, stream);
@@ -914,6 +958,10 @@ void emit_dflash2_batched_commit_taps(
         buf.d_df2_ctx, df.hidden_norm_bf16, buf.d_df2_ctx_norm,
         total_rows, kHiddenSize, kRmsEps, stream);
 
+#ifdef SF_DIRECT
+    if (all_decode_rows && try_df_kv_commit5(df, gemm_cache, gemm_ws, attn_pool, buf,
+                                             0, 0, total_rows, true, stream)) return;
+#endif
     for (int l = 0; l < kDfLayers; ++l) {
         const DFlash2LayerWeights& dl = df.layers[l];
         kernels::launch_linear_pair(
@@ -962,6 +1010,10 @@ void emit_dflash2_commit_taps(
         buf.d_df2_ctx, df.hidden_norm_bf16, buf.d_df2_ctx_norm,
         n_rows, kHiddenSize, kRmsEps, stream);
 
+#ifdef SF_DIRECT
+    if (try_df_kv_commit5(df, gemm_cache, gemm_ws, attn_pool, buf,
+                          slot, pos0, n_rows, false, stream)) return;
+#endif
     for (int l = 0; l < kDfLayers; ++l) {
         const DFlash2LayerWeights& dl = df.layers[l];
         kernels::launch_linear_pair(
@@ -991,7 +1043,7 @@ cudaError_t emit_dflash2_draft_forward(
     kernels::PdlScope pdl(capture);
 
     if (shape.count < 1 || shape.count > kMaxDraftSlots || shape.width < 2 ||
-        shape.width > kDfBlockSize || shape.compact < 0 || shape.compact > shape.count ||
+        shape.width > kDfMaxBlockSize || shape.compact < 0 || shape.compact > shape.count ||
         shape.count * shape.width > kMaxTreeNodes) return cudaErrorInvalidValue;
     const int B = shape.count * shape.width;
     const int D1 = shape.width - 1;
@@ -1044,10 +1096,9 @@ cudaError_t emit_dflash2_draft_forward(
             dl.gate_proj, buf.d_df2_gate,
             dl.up_proj,   buf.d_df2_up,
             buf.d_df2_conv_out, B, gemm_cache, gemm_ws, stream);
-        kernels::launch_swiglu_f32(
-            buf.d_df2_gate, buf.d_df2_up, buf.d_df2_swiglu, B * kDfFfSize, stream);
-        kernels::launch_linear(
-            dl.down_proj, buf.d_df2_swiglu, buf.d_df2_proj_out, B, gemm_cache, gemm_ws, stream);
+        kernels::launch_draft_down(
+            dl.down_proj, buf.d_df2_gate, buf.d_df2_up, buf.d_df2_swiglu,
+            buf.d_df2_proj_out, B, gemm_cache, gemm_ws, stream);
         kernels::launch_df_dyn_conv2(
             buf.d_df2_proj_out, buf.d_df2_dyn, dl.mlp_conv_base,
             buf.d_df2_x, B, shape.width, /*is_post_add=*/true, stream);
@@ -1059,14 +1110,25 @@ cudaError_t emit_dflash2_draft_forward(
             buf.d_df2_x + (i * shape.width + 1) * kHiddenSize, df.norm_bf16,
             buf.d_df2_final_norm + i * D1 * kHiddenSize, D1, kHiddenSize, kRmsEps, stream);
     }
+    // Use the spare row of the last eight-row tile for the native MTP head.
+    float* mtp_row = nullptr;
+    if (shape.mtp_quarters) {
+        mtp_row = buf.d_df2_final_norm + D1 * kHiddenSize;
+        if (shape.count != 1 || !buf.mtp ||
+            !buf.mtp->emit_root(buf.d_draft->slots, buf.d_draft->positions,
+                                buf.d_draft->tokens, mtp_row)) return cudaErrorInvalidValue;
+    }
+    const int K = shape.top_k;
     for (int group = 0; group < 2; ++group) {
         const int start = group ? shape.compact * D1 : 0;
         const int rows = (group ? shape.count - shape.compact : shape.compact) * D1;
         if (rows == 0) continue;
         kernels::launch_lm_head_topk_logprobs(
             weights.lm_head, buf.d_df2_final_norm + start * kHiddenSize,
-            buf.d_df2_top_ids + start * kDfTopK, buf.d_df2_top_lps + start * kDfTopK,
-            rows, kDfTopK, gemm_cache, gemm_ws, stream, group == 0);
+            buf.d_df2_top_ids + start * K, buf.d_df2_top_lps + start * K,
+            rows, K, gemm_cache, gemm_ws, stream, group == 0,
+            weights.draft_vocab.enabled() ? &buf.d_draft->context[group ? shape.compact : 0][0] : nullptr, D1,
+            shape.keep, mtp_row, shape.mtp_quarters);
     }
     kernels::launch_linear(
         df.sel_hidden_proj, buf.d_df2_final_norm, buf.d_df2_sel_h,
@@ -1074,8 +1136,8 @@ cudaError_t emit_dflash2_draft_forward(
 
     kernels::launch_df_candidate_select(
         buf.d_draft->tokens, buf.d_df2_top_ids, buf.d_df2_top_lps, buf.d_df2_sel_h,
-        df.pred_codebook, df.succ_codebook, D1, kDfTopK, kDfRank,
-        buf.d_df2_draft_ids, buf.d_df2_conf, buf.d_df2_pairs, stream, shape.count);
+        df.pred_codebook, df.succ_codebook, D1, K, kDfRank,
+        buf.d_df2_draft_ids, buf.d_df2_conf, buf.d_df2_pairs, stream, shape.count, shape.mtp_quarters);
     return pdl.status();
 }
 

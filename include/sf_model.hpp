@@ -29,6 +29,15 @@ struct LinearWeight {
     int32_t         cols      = 0;        // in_features  (K)
     int32_t         srow      = 0;        // HC8 scale stride per row
 };
+static_assert(sizeof(LinearWeight) == 48 && alignof(LinearWeight) == 8);
+static_assert(offsetof(LinearWeight, data) == 0);
+static_assert(offsetof(LinearWeight, hc8_scale) == 8);
+static_assert(offsetof(LinearWeight, d_scale) == 16);
+static_assert(offsetof(LinearWeight, h_scale) == 24);
+static_assert(offsetof(LinearWeight, dtype) == 28);
+static_assert(offsetof(LinearWeight, rows) == 32);
+static_assert(offsetof(LinearWeight, cols) == 36);
+static_assert(offsetof(LinearWeight, srow) == 40);
 
 // Hyper-Connection Sublayer Weights (wraps Attn/GDN and MoE, plus output_hc with has_inject=false)
 struct HcWeights {
@@ -149,6 +158,29 @@ struct DFlash2Weights {
     DFlash2LayerWeights layers[kDfLayers];
 };
 
+// Proposal-only vocabulary. The target always projects every Q8_0 row.
+inline constexpr int kDraftContextRows = 1024;
+struct DraftVocab {
+    std::vector<int32_t> base;
+    int frequent_rows = 0;
+    std::vector<uint64_t> membership, extended;
+    bool in_second_tier(int32_t id) const noexcept {
+        if (extended.empty() || static_cast<uint32_t>(id) >= kVocabSize) return false;
+        return ((extended[id >> 6] & ~membership[id >> 6]) >> (id & 63)) & 1u;
+    }
+    bool enabled() const noexcept { return !base.empty(); }
+};
+
+struct DraftContext {
+    void reset() noexcept { scored.clear(); }
+    void fill(const DraftVocab& vocab, const std::vector<int32_t>& committed,
+              int32_t anchor, int32_t* output);
+private:
+    std::vector<uint64_t> scored;
+    int32_t ring[kDraftContextRows]{};
+    size_t cursor = 0, seen = 0;
+};
+
 // ---------------------------------------------------------------------------
 // Complete Zero-Copy Device Model View
 // ---------------------------------------------------------------------------
@@ -160,6 +192,8 @@ struct ModelWeights {
     TargetLayerWeights  layers[kNumLayers];
     PleLayerWeights     ple;                  // convenience copy of layers[1].ple
     DFlash2Weights      dflash2;
+    DraftVocab          draft_vocab;
+    std::vector<LinearWeight> mtp_q8; // Optional native MTP projections to swizzle alongside the head
 
     // Device buffer holding scalar FP32 scales for DFlash2 NVFP4_PLANES tensors (allocated once at bind time)
     float*              d_nvfp4_scales = nullptr;

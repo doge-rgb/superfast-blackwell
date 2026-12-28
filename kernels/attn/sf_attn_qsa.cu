@@ -227,7 +227,7 @@ __global__ void __launch_bounds__(256) qsa_prepare_qk_kv_idx_kernel(
             const int pair = (d < kHalf) ? d : (d - kHalf);
             float cs = 1.0f, sn = 0.0f;
             if (pos_m != 0) {
-                rope_sincos_exact(pos_m, pv.d_inv_freq64[pair], cs, sn);
+                rope_sincos_exact(image_pos(pv,slot_m,pos_m,pair), pv.d_inv_freq64[pair], cs, sn);
             }
             const float a = sm_vec[pair];
             const float b = sm_vec[pair + kHalf];
@@ -263,7 +263,7 @@ __global__ void __launch_bounds__(256) qsa_prepare_qk_kv_idx_kernel(
             const int pair = (d < kHalf) ? d : (d - kHalf);
             float cs = 1.0f, sn = 0.0f;
             if (pos_m != 0) {
-                rope_sincos_exact(pos_m, pv.d_inv_freq64[pair], cs, sn);
+                rope_sincos_exact(image_pos(pv,slot_m,pos_m,pair), pv.d_inv_freq64[pair], cs, sn);
             }
             const float a = sm_vec[pair];
             const float b = sm_vec[pair + kHalf];
@@ -279,16 +279,16 @@ __global__ void __launch_bounds__(256) qsa_prepare_qk_kv_idx_kernel(
                 k_rot,
                 d,
                 sm_red,
-                pv.d_spec_qsa_k_codes ? (pv.d_spec_qsa_k_codes + srow * kQsaHeadDim) : nullptr,
-                pv.d_spec_qsa_k_scales ? (pv.d_spec_qsa_k_scales + srow * kKvScaleGroups) : nullptr,
+                pv.d_spec_qsa_k_codes ? (pv.d_spec_qsa_k_codes + srow * kv_codes(pv.kv_precision)) : nullptr,
+                pv.d_spec_qsa_k_scales ? (pv.d_spec_qsa_k_scales + srow * kv_scales(pv.kv_precision)) : nullptr,
                 pv.d_spec_qsa_k_bf16 ? (pv.d_spec_qsa_k_bf16 + srow * kQsaHeadDim) : nullptr);
             quantize_kv_head256(
                 pv.kv_precision,
                 vx,
                 d,
                 sm_red,
-                pv.d_spec_qsa_v_codes ? (pv.d_spec_qsa_v_codes + srow * kQsaHeadDim) : nullptr,
-                pv.d_spec_qsa_v_scales ? (pv.d_spec_qsa_v_scales + srow * kKvScaleGroups) : nullptr,
+                pv.d_spec_qsa_v_codes ? (pv.d_spec_qsa_v_codes + srow * kv_codes(pv.kv_precision)) : nullptr,
+                pv.d_spec_qsa_v_scales ? (pv.d_spec_qsa_v_scales + srow * kv_scales(pv.kv_precision)) : nullptr,
                 pv.d_spec_qsa_v_bf16 ? (pv.d_spec_qsa_v_bf16 + srow * kQsaHeadDim) : nullptr);
         } else {
             const int lpage = pos_m / kKvPageSize;
@@ -302,16 +302,16 @@ __global__ void __launch_bounds__(256) qsa_prepare_qk_kv_idx_kernel(
                 k_rot,
                 d,
                 sm_red,
-                pv.d_kv_k_codes ? (pv.d_kv_k_codes + prow * kQsaHeadDim) : nullptr,
-                pv.d_kv_k_scales ? (pv.d_kv_k_scales + prow * kKvScaleGroups) : nullptr,
+                pv.d_kv_k_codes ? (pv.d_kv_k_codes + prow * kv_codes(pv.kv_precision)) : nullptr,
+                pv.d_kv_k_scales ? (pv.d_kv_k_scales + prow * kv_scales(pv.kv_precision)) : nullptr,
                 pv.d_kv_k_bf16 ? (pv.d_kv_k_bf16 + prow * kQsaHeadDim) : nullptr);
             quantize_kv_head256(
                 pv.kv_precision,
                 vx,
                 d,
                 sm_red,
-                pv.d_kv_v_codes ? (pv.d_kv_v_codes + prow * kQsaHeadDim) : nullptr,
-                pv.d_kv_v_scales ? (pv.d_kv_v_scales + prow * kKvScaleGroups) : nullptr,
+                pv.d_kv_v_codes ? (pv.d_kv_v_codes + prow * kv_codes(pv.kv_precision)) : nullptr,
+                pv.d_kv_v_scales ? (pv.d_kv_v_scales + prow * kv_scales(pv.kv_precision)) : nullptr,
                 pv.d_kv_v_bf16 ? (pv.d_kv_v_bf16 + prow * kQsaHeadDim) : nullptr);
         }
         return;
@@ -350,7 +350,7 @@ __global__ void __launch_bounds__(256) qsa_prepare_qk_kv_idx_kernel(
                 const int pair = (dl < kHalf) ? dl : (dl - kHalf);
                 float cs = 1.0f, sn = 0.0f;
                 if (pos_m != 0) {
-                    rope_sincos_exact(pos_m, pv.d_inv_freq64[pair], cs, sn);
+                    rope_sincos_exact(image_pos(pv,slot_m,pos_m,pair), pv.d_inv_freq64[pair], cs, sn);
                 }
                 const float a = sm_vec[half_blk * 128 + pair];
                 const float b = sm_vec[half_blk * 128 + pair + kHalf];
@@ -420,7 +420,7 @@ __global__ void __launch_bounds__(256) qsa_prepare_qk_kv_idx_kernel(
                         const int pair = (d < kHalf) ? d : (d - kHalf);
                         float cs = 1.0f, sn = 0.0f;
                         if (rope_pos != 0) {
-                            rope_sincos_exact(rope_pos, pv.d_inv_freq64[pair], cs, sn);
+                            rope_sincos_exact(image_pos(pv,slot_m,rope_pos,pair), pv.d_inv_freq64[pair], cs, sn);
                         }
                         const float a = sm_vec[pair];
                         const float z = sm_vec[pair + kHalf];
@@ -483,7 +483,7 @@ __global__ void __launch_bounds__(256) qsa_prepare_qk_kv_idx_kernel(
                             const int pair = (d < kHalf) ? d : (d - kHalf);
                             float cs = 1.0f, sn = 0.0f;
                             if (rope_pos != 0) {
-                                rope_sincos_exact(rope_pos, pv.d_inv_freq64[pair], cs, sn);
+                                rope_sincos_exact(image_pos(pv,slot_r,rope_pos,pair), pv.d_inv_freq64[pair], cs, sn);
                             }
                             const float a = sm_vec[pair];
                             const float z = sm_vec[pair + kHalf];
@@ -1204,7 +1204,7 @@ __global__ void __launch_bounds__(256) qsa_prefill_prepare_qk_kv_kernel(
             constexpr int kHalf = kQsaRopeDim / 2;
             const int pair = (d < kHalf) ? d : (d - kHalf);
             float cs = 1.0f, sn = 0.0f;
-            if (pos != 0) rope_sincos_exact(pos, pv.d_inv_freq64[pair], cs, sn);
+            if (pos != 0) rope_sincos_exact(image_pos(pv,slot,pos,pair), pv.d_inv_freq64[pair], cs, sn);
             const float a = sm_vec[pair];
             const float b = sm_vec[pair + kHalf];
             q_rot = (d < kHalf) ? (a * cs - b * sn) : (a * sn + b * cs);
@@ -1235,7 +1235,7 @@ __global__ void __launch_bounds__(256) qsa_prefill_prepare_qk_kv_kernel(
             constexpr int kHalf = kQsaRopeDim / 2;
             const int pair = (d < kHalf) ? d : (d - kHalf);
             float cs = 1.0f, sn = 0.0f;
-            if (pos != 0) rope_sincos_exact(pos, pv.d_inv_freq64[pair], cs, sn);
+            if (pos != 0) rope_sincos_exact(image_pos(pv,slot,pos,pair), pv.d_inv_freq64[pair], cs, sn);
             const float a = sm_vec[pair];
             const float b = sm_vec[pair + kHalf];
             k_rot = (d < kHalf) ? (a * cs - b * sn) : (a * sn + b * cs);
@@ -1253,16 +1253,16 @@ __global__ void __launch_bounds__(256) qsa_prefill_prepare_qk_kv_kernel(
             k_rot,
             d,
             sm_red,
-            pv.d_kv_k_codes ? (pv.d_kv_k_codes + prow * kQsaHeadDim) : nullptr,
-            pv.d_kv_k_scales ? (pv.d_kv_k_scales + prow * kKvScaleGroups) : nullptr,
+            pv.d_kv_k_codes ? (pv.d_kv_k_codes + prow * kv_codes(pv.kv_precision)) : nullptr,
+            pv.d_kv_k_scales ? (pv.d_kv_k_scales + prow * kv_scales(pv.kv_precision)) : nullptr,
             pv.d_kv_k_bf16 ? (pv.d_kv_k_bf16 + prow * kQsaHeadDim) : nullptr);
         quantize_kv_head256(
             pv.kv_precision,
             vx,
             d,
             sm_red,
-            pv.d_kv_v_codes ? (pv.d_kv_v_codes + prow * kQsaHeadDim) : nullptr,
-            pv.d_kv_v_scales ? (pv.d_kv_v_scales + prow * kKvScaleGroups) : nullptr,
+            pv.d_kv_v_codes ? (pv.d_kv_v_codes + prow * kv_codes(pv.kv_precision)) : nullptr,
+            pv.d_kv_v_scales ? (pv.d_kv_v_scales + prow * kv_scales(pv.kv_precision)) : nullptr,
             pv.d_kv_v_bf16 ? (pv.d_kv_v_bf16 + prow * kQsaHeadDim) : nullptr);
         return;
     }
@@ -1292,7 +1292,7 @@ __global__ void __launch_bounds__(256) qsa_prefill_prepare_qk_kv_kernel(
                 constexpr int kHalf = kQsaRopeDim / 2;
                 const int pair = (dl < kHalf) ? dl : (dl - kHalf);
                 float cs = 1.0f, sn = 0.0f;
-                if (pos != 0) rope_sincos_exact(pos, pv.d_inv_freq64[pair], cs, sn);
+                if (pos != 0) rope_sincos_exact(image_pos(pv,slot,pos,pair), pv.d_inv_freq64[pair], cs, sn);
                 const float a = sm_vec[half_blk * 128 + pair];
                 const float b = sm_vec[half_blk * 128 + pair + kHalf];
                 y = (dl < kHalf) ? (a * cs - b * sn) : (a * sn + b * cs);
@@ -1369,7 +1369,7 @@ __global__ void __launch_bounds__(128) qsa_prefill_indexer_blocks_kernel(
         constexpr int kHalf = kQsaRopeDim / 2;
         const int pair = (d < kHalf) ? d : (d - kHalf);
         float cs = 1.0f, sn = 0.0f;
-        if (rope_pos != 0) rope_sincos_exact(rope_pos, pv.d_inv_freq64[pair], cs, sn);
+        if (rope_pos != 0) rope_sincos_exact(image_pos(pv,slot,rope_pos,pair), pv.d_inv_freq64[pair], cs, sn);
         const float a = sm_vec[pair];
         const float z = sm_vec[pair + kHalf];
         y = (d < kHalf) ? (a * cs - z * sn) : (a * sn + z * cs);
@@ -2244,6 +2244,10 @@ void launch_qsa_attention(
     // 5. 32-Way Split-KV GQA Flash-Decoding + Fused Sigmoid Output Gate Merge
     const dim3 grid(kQsaDecodeSplits, kQsaKvHeads, m_run.M);
     switch (pv.kv_precision) {
+        case KvPrecision::NVFP4:
+            launch_pdl(grid, 256, stream, qsa_split_kv_gqa_kernel<KvPrecision::NVFP4>,
+                pv, qsa_layer_idx, m_run);
+            break;
         case KvPrecision::INT8:
             launch_pdl(grid, 256, stream, qsa_split_kv_gqa_kernel<KvPrecision::INT8>,
                 pv, qsa_layer_idx, m_run);
@@ -2378,6 +2382,7 @@ void launch_qsa_prefill(
                     pv, qsa_layer_idx, slot, 0, c_pos0, t_rem_start, T_valid, qfull_chunk, out_chunk);
             };
             switch (pv.kv_precision) {
+                case KvPrecision::NVFP4: run(std::integral_constant<KvPrecision, KvPrecision::NVFP4>{}); break;
                 case KvPrecision::INT8: run(std::integral_constant<KvPrecision, KvPrecision::INT8>{}); break;
                 case KvPrecision::FP8:  run(std::integral_constant<KvPrecision, KvPrecision::FP8>{}); break;
                 case KvPrecision::BF16: run(std::integral_constant<KvPrecision, KvPrecision::BF16>{}); break;

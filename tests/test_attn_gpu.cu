@@ -5,7 +5,7 @@
 //   - 30-Layer GDN (Gated DeltaNet): M=1, Multi-Branch Speculative Tree M=16
 //     (in padded M=24 static graph bucket) + O(1) Partial-Accept Rollback,
 //     Two-slot ragged prefill and chunked Tensor Core prefill
-//   - 10-Layer QSA + Block-4 ReLU Indexer (INT8 / FP8 / BF16 paged KV):
+//   - 10-Layer QSA + Block-4 ReLU Indexer (INT8 / FP8 / BF16 / NVFP4 paged KV):
 //     M=1, Long-Context (>2051) Prefill + Multi-Branch Speculative Tree
 //     Crossing Block-4 Boundaries + O(1) Rollback, COW Prefix Cache Fork,
 //     and transactional KV page exhaustion
@@ -15,13 +15,19 @@
 // ============================================================================
 
 #include "../kernels/attn/sf_attn_internal.cuh"
+#include "../kernels/gemm/sf_gemm_common.cuh"
+#include "sf_df_commit.cuh"
 #include "../kernels/gemm/sf_q6_prefill.cuh"
 #include "../src/engine/engine_kernels.cuh"
 
+#ifdef SF_DIRECT
+#include "direct_numeric.hpp"
+#else
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -82,10 +88,14 @@ DiffStats compare_buffers(const float* got, const float* ref, size_t n) {
 }
 
 uint16_t host_f32_to_bf16(float x) {
+#ifdef SF_DIRECT
+    return direct_numeric::bf16_bits(x);
+#else
     __nv_bfloat16 b = __float2bfloat16_rn(x);
     uint16_t u = 0;
     std::memcpy(&u, &b, sizeof(u));
     return u;
+#endif
 }
 
 float host_bf16_to_f32(uint16_t u) {
@@ -96,8 +106,12 @@ float host_bf16_to_f32(uint16_t u) {
 }
 
 float host_round_fp16(float x) {
+#ifdef SF_DIRECT
+    return static_cast<float>(static_cast<_Float16>(x));
+#else
     __half h = __float2half_rn(x);
     return __half2float(h);
+#endif
 }
 
 uint32_t host_order_key(float s) {
@@ -109,6 +123,30 @@ uint32_t host_order_key(float s) {
 }
 
 void host_sim_kv_quant_256(KvPrecision prec, float* vec) {
+    if (prec == KvPrecision::NVFP4) {
+        // CPU reference independent of cvt.rn.satfinite.e2m1x2. In a tie,
+        // choose the even encoding, including across exponent boundaries.
+        constexpr float levels[]{0, 0.5f, 1, 1.5f, 2, 3, 4, 6};
+        for (int g=0; g<kQsaHeadDim; g+=16) {
+            float amax=0;
+            for (int i=0; i<16; ++i) amax=std::max(amax,std::fabs(vec[g+i]));
+#ifdef SF_DIRECT
+            const float scale=direct_numeric::round_e4m3(amax/6.f);
+#else
+            const float scale=static_cast<float>(__nv_fp8_e4m3(amax/6.f));
+#endif
+            for (int i=0; i<16; ++i) {
+                const float mag=scale>0 ? std::fabs(vec[g+i])/scale : 0.f;
+                int nearest=0;
+                for (int k=1;k<8;++k) {
+                    const float mid=0.5f*(levels[k-1]+levels[k]);
+                    if (mag>mid || (mag==mid && !(k&1))) nearest=k;
+                }
+                vec[g+i]=std::copysign(levels[nearest]*scale,vec[g+i]);
+            }
+        }
+        return;
+    }
     if (prec == KvPrecision::BF16) {
         for (int d = 0; d < kQsaHeadDim; ++d) {
             vec[d] = host_bf16_to_f32(host_f32_to_bf16(vec[d]));
@@ -134,10 +172,14 @@ void host_sim_kv_quant_256(KvPrecision prec, float* vec) {
             const float sf = host_round_fp16(amax / 448.0f);
             for (int i = 0; i < kKvQuantGroup; ++i) {
                 const float scaled = (sf > 0.0f && std::isfinite(sf)) ? (vec[g * kKvQuantGroup + i] / sf) : 0.0f;
+#ifdef SF_DIRECT
+                vec[g * kKvQuantGroup + i] = direct_numeric::round_e4m3(scaled) * sf;
+#else
                 const __nv_fp8_storage_t code = __nv_cvt_float_to_fp8(scaled, __NV_SATFINITE, __NV_E4M3);
                 __nv_fp8_e4m3 f8;
                 std::memcpy(&f8, &code, sizeof(code));
                 vec[g * kKvQuantGroup + i] = static_cast<float>(f8) * sf;
+#endif
             }
         }
     }
@@ -1179,6 +1221,158 @@ void run_suite_gdn(AttnStatePool* pool, cudaStream_t stream) {
     }
 }
 
+// Compare a captured batch against the original per-slot commits. Replaying
+// with different slot IDs and counts exercises all indirect arguments.
+void run_commit_batch_test(AttnStatePool* pool, cudaStream_t stream) {
+    auto& pv = pool->view;
+    constexpr int slots = 3;
+    constexpr int paths = 16;
+    constexpr int hist = kPleHistoryRows;
+    std::mt19937 rng(61229);
+    std::vector<float> old(slots * kHcDim * hist), norm(paths * kHcDim);
+    fill_random_f32(rng, old, -1, 1);
+    fill_random_f32(rng, norm, -1, 1);
+    auto* d_hist = dev_alloc_copy(old);
+    auto* d_norm = dev_alloc_copy(norm);
+    std::vector<int32_t> accepted(paths);
+    std::iota(accepted.begin(), accepted.end(), 0);
+    std::shuffle(accepted.begin(), accepted.end(), rng);
+    auto* d_accepted = dev_alloc_copy(accepted);
+    auto* d_slices = dev_alloc_copy(std::vector<CommitSlice>(slots));
+
+    // QSA compares the complete K/V and indexer pages, including untouched
+    // cells. Use unique values by row so even a one-row offset error is visible.
+    auto seed = [&](auto* addr, size_t n) {
+        std::vector<uint8_t> bytes(n * sizeof(*addr));
+        for (auto& x : bytes) x = static_cast<uint8_t>(rng());
+        CUDA_CHECK(cudaMemcpy(addr, bytes.data(), bytes.size(), cudaMemcpyHostToDevice));
+    };
+    const size_t nr = kNumQsaLayers * pv.max_tree_nodes * kQsaKvHeads;
+    const bool packed4 = pv.kv_precision == KvPrecision::NVFP4;
+    const size_t codes_per_row = packed4 ? kQsaHeadDim/2 : kQsaHeadDim;
+    const size_t words_per_row = packed4 ? kQsaHeadDim/32 : kKvScaleGroups;
+    if (pv.kv_precision == KvPrecision::BF16) {
+        seed(pv.d_spec_qsa_k_bf16, nr * kQsaHeadDim);
+        seed(pv.d_spec_qsa_v_bf16, nr * kQsaHeadDim);
+    } else {
+        seed(pv.d_spec_qsa_k_codes, nr * codes_per_row);
+        seed(pv.d_spec_qsa_v_codes, nr * codes_per_row);
+        seed(pv.d_spec_qsa_k_scales, nr * words_per_row);
+        seed(pv.d_spec_qsa_v_scales, nr * words_per_row);
+    }
+    auto seed_float = [&](float* addr, size_t n) {
+        std::vector<float> v(n);
+        fill_random_f32(rng, v, -0.05f, 0.05f);
+        CUDA_CHECK(cudaMemcpy(addr, v.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+    };
+    seed_float(pv.d_spec_qsa_idx_raw, kNumQsaLayers * pv.max_tree_nodes * kQsaIdxKeyDim);
+    // Exercise state and conv updates for layer zero, including root skipping.
+    seed_float(pv.d_spec_gdn_qkv, pv.max_tree_nodes * kGdnConvChannels);
+    seed_float(pv.d_spec_gdn_kn, pv.max_tree_nodes * kGdnQkDim);
+    seed_float(pv.d_spec_gdn_v, pv.max_tree_nodes * kGdnValueDim);
+    seed_float(pv.d_spec_gdn_gate, pv.max_tree_nodes * kGdnVHeads);
+    seed_float(pv.d_spec_gdn_beta, pv.max_tree_nodes * kGdnVHeads);
+
+    struct Region { void* ptr; size_t bytes; };
+    std::vector<Region> regions;
+    auto track = [&](auto* addr, size_t n) { regions.push_back({addr, n * sizeof(*addr)}); };
+    track(pv.d_slot_seq_len, slots);
+    track(pv.d_idx_tail, slots * kNumQsaLayers * 3 * kQsaIdxKeyDim);
+    track(pv.d_idx_dead, slots * kNumQsaLayers * kQsaIdxKeyDim);
+    for (int s = 0; s < slots; ++s) {
+        if (!attn_ensure_writable_pages(pool, s, 0, 4 * kKvPageSize, stream)) std::exit(1);
+        constexpr int state = kGdnVHeads * kGdnStateSize * kGdnStateSize;
+        track(pv.d_gdn_state + s * kNumGdnLayers * state, state);
+        track(pv.d_gdn_conv + s * kNumGdnLayers * 3 * kGdnConvChannels, 3 * kGdnConvChannels);
+        for (int p = 0; p < 2; ++p) {
+            const int id = pool->h_page_table[s * pv.max_pages_per_slot + p];
+            constexpr int cells = kNumQsaLayers * kQsaKvHeads * kKvPageSize;
+            const size_t size = cells * codes_per_row;
+            const size_t scales = cells * words_per_row;
+            constexpr int index = kNumQsaLayers * kQsaIdxBlocksPerPage * kQsaIdxKeyDim;
+            track(pv.d_page_idx_pooled + id * index, index);
+            if (pv.kv_precision == KvPrecision::BF16) {
+                track(pv.d_kv_k_bf16 + id * size, size);
+                track(pv.d_kv_v_bf16 + id * size, size);
+            } else {
+                track(pv.d_kv_k_codes + id * size, size);
+                track(pv.d_kv_v_codes + id * size, size);
+                track(pv.d_kv_k_scales + id * scales, scales);
+                track(pv.d_kv_v_scales + id * scales, scales);
+            }
+        }
+    }
+    auto snapshot = [&] {
+        size_t bytes = 0;
+        for (auto r : regions) bytes += r.bytes;
+        std::vector<uint8_t> out(bytes);
+        size_t off = 0;
+        for (auto r : regions) {
+            CUDA_CHECK(cudaMemcpyAsync(out.data() + off, r.ptr, r.bytes, cudaMemcpyDeviceToHost, stream));
+            off += r.bytes;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return out;
+    };
+    auto init = [&] {
+        for (auto r : regions) CUDA_CHECK(cudaMemsetAsync(r.ptr, 0x3b, r.bytes, stream));
+    };
+    for (int mode = 0; mode < 4; ++mode) {
+        const bool roots = mode == 1;
+        const bool replay = mode >= 2;
+        const bool single = roots || mode == 3;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        cudaGraph_t graph = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        launch_commit_batch(pool, d_hist, d_norm, d_accepted, d_slices, slots, roots, !single, stream, replay);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        cudaGraphExec_t exec = nullptr;
+        CUDA_CHECK(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        for (int pass = 0; pass < 2; ++pass) {
+            const CommitSlice slices[] = {
+                {pass ? 0 : 2, 63, 0, single ? 1 : 11},
+                {1, 17, 0, 0},
+                {pass ? 2 : 0, 0, single ? 1 : 11, single ? 1 : 5}
+            };
+            init();
+            auto expected_ple = old;
+            for (const auto& s : slices) {
+                if (!s.n_rows) continue;
+                launch_attn_commit_accepted(pool, s.slot, s.pos0, d_accepted + s.row_off, nullptr,
+                                            s.n_rows, stream, !replay, roots);
+                for (int c = 0; c < kHcDim; ++c) {
+                    auto* row = expected_ple.data() + (s.slot * kHcDim + c) * hist;
+                    for (int j = 0; j < s.n_rows; ++j) {
+                        std::memmove(row, row + 1, (hist - 1) * sizeof(float));
+                        row[hist - 1] = norm[accepted[s.row_off + j] * kHcDim + c];
+                    }
+                }
+            }
+            auto expected = snapshot();
+            init();
+            CUDA_CHECK(cudaMemcpyAsync(d_hist, old.data(), old.size() * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_slices, slices, sizeof(slices), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaGraphLaunch(exec, stream));
+            auto actual = snapshot();
+            std::vector<float> got(old.size());
+            CUDA_CHECK(cudaMemcpy(got.data(), d_hist, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            if (actual != expected || std::memcmp(got.data(), expected_ple.data(), got.size() * sizeof(float))) {
+                std::fprintf(stderr, "FAIL: %s commit batch mismatch, roots=%d, pass=%d\n",
+                             actual != expected ? "attention" : "PLE", roots, pass);
+                std::exit(1);
+            }
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(exec));
+    }
+    CUDA_CHECK(cudaFree(d_hist));
+    CUDA_CHECK(cudaFree(d_norm));
+    CUDA_CHECK(cudaFree(d_accepted));
+    CUDA_CHECK(cudaFree(d_slices));
+    std::printf("[PASS] Batched QSA/GDN and PLE commit bitwise with fused or deferred root, padding and graph replay\n");
+}
+
 // ============================================================================
 // Suite 3: QSA + Block-4 ReLU Indexer across BF16 & INT8 Paged KV:
 //          Short M=1, Long-Context (>2051) Prefill + Multi-Branch Speculative
@@ -1500,6 +1694,8 @@ void run_suite_qsa_for_precision(KvPrecision prec, const char* prec_name, float 
         cudaEventDestroy(ev0); cudaEventDestroy(ev1);
     }
 
+    run_commit_batch_test(pool, stream);
+
     cudaFree(d_tx); cudaFree(d_tqf); cudaFree(d_tk); cudaFree(d_tv);
     cudaFree(d_par); cudaFree(d_mask); cudaFree(d_tpos); cudaFree(d_tact); cudaFree(d_acc);
     cudaFree(d_nx); cudaFree(d_nqf); cudaFree(d_nk); cudaFree(d_nv); cudaFree(d_npos);
@@ -1706,6 +1902,149 @@ void run_suite_dflash2_and_cuda_graph(AttnStatePool* pool, cudaStream_t stream) 
     }
 }
 
+// Capture the production three-kernel KV path and compare with five independent
+// pack + pair + scatter launches. Keep the GEMM workspace separate from the
+// shared attention suites so this compact test remains within 1 GiB.
+void run_df_commit5(const std::vector<float4>& inv_freq, cudaStream_t stream) {
+    constexpr int width = kDfKvHeads * kDfHeadDim;
+    constexpr int max_rows = 16;
+    constexpr size_t matrix = width * kHiddenSize * 9 / 16;
+    constexpr size_t ring_bytes = 2 * kDfLayers * kDfRingCap * width * sizeof(uint16_t);
+    constexpr int out_count = kDfLayers * max_rows * width;
+    std::mt19937 rng(112358);
+    std::vector<uint8_t> weights(2 * kDfLayers * matrix);
+    for (size_t i = 0; i < weights.size(); ++i) {
+        const bool scale = i % matrix >= width * kHiddenSize / 2;
+        weights[i] = static_cast<uint8_t>(rng() & (scale ? 63 : 255));
+    }
+    std::vector<float> input(max_rows * kHiddenSize);
+    fill_random_f32(rng, input, -1.0f, 1.0f);
+    std::vector<uint16_t> norms(kDfLayers * kDfHeadDim);
+    fill_random_bf16(rng, norms, 0.5f, 1.5f);
+    std::vector<float> factors(2 * kDfLayers);
+    fill_random_f32(rng, factors, 0.01f, 0.20f);
+    auto* w = dev_alloc_copy(weights);
+    auto* x = dev_alloc_copy(input);
+    auto* scale = dev_alloc_copy(factors);
+    auto* norm = dev_alloc_copy(norms);
+    auto* inv = dev_alloc_copy(inv_freq);
+    auto* k = dev_alloc_copy(std::vector<float>(out_count));
+    auto* v = dev_alloc_copy(std::vector<float>(out_count));
+    auto* indices = dev_alloc_copy(std::vector<int32_t>(3 * max_rows));
+    auto* slots = indices + max_rows;
+    auto* pos = slots + max_rows;
+    AttnStatePool pool{};
+    pool.cfg.max_slots = pool.view.max_slots = 2;
+    pool.view.d_inv_freq128 = inv;
+    CUDA_CHECK(cudaMalloc(&pool.view.d_df_k_ring, ring_bytes));
+    CUDA_CHECK(cudaMalloc(&pool.view.d_df_v_ring, ring_bytes));
+    ModelWeights model{};
+    auto& df = model.dflash2;
+    df.loaded = true;
+    for (int l = 0; l < kDfLayers; ++l) {
+        auto& layer = df.layers[l];
+        layer.k_norm_bf16 = norm + l * kDfHeadDim;
+        for (int side = 0; side < 2; ++side) {
+            auto& m = side ? layer.v_proj : layer.k_proj;
+            const int i = 2 * l + side;
+            m = {w + i * matrix, nullptr, (i & 1) ? scale + i : nullptr,
+                 factors[i], TensorDType::NVFP4_PLANES, width, kHiddenSize, 0};
+        }
+    }
+    auto require = [](bool ok, const char* what, int rows) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL: five-layer DFlash2 commit %s M=%d\n", what, rows);
+            std::exit(1);
+        }
+    };
+    GemmWeightCache* cache = nullptr;
+    void* workspace = nullptr;
+    require(gemm_init_workspace(model, max_rows, &cache, &workspace, nullptr, stream), "cache", 0);
+    const auto ws = gemm_internal::make_workspace_view(workspace);
+    require(!launch_df_kv_projection5(df, x, k, v, 17, cache, workspace, stream), "width fallback", 17);
+    require(!launch_df_kv_projection5(df, x, k, v, 1, nullptr, workspace, stream), "cache fallback", 1);
+    for (int rows = 1; rows <= max_rows; ++rows) {
+        cudaGraph_t graph{};
+        cudaGraphExec_t tape{};
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        require(launch_df_kv_projection5(df, x, k, v, rows, cache, workspace, stream), "projection", rows);
+        launch_df_kv_commit5(df, &pool, 0, 0, rows, k, v, stream, indices, slots, pos);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiateWithFlags(&tape, graph, 0));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        for (int pass = 0; pass < 2; ++pass) {
+            // Replay the same tape with a different permutation and two
+            // different rings, including wraparound and near-1M positions.
+            std::vector<int32_t> meta(3 * max_rows);
+            for (int j = 0; j < rows; ++j) {
+                const int node = pass ? rows - j - 1 : j;
+                meta[j] = node;
+                meta[max_rows + node] = pass ? (j & 1) : 0;
+                meta[2 * max_rows + node] = pass ? 1048560 + j : kDfRingCap - 1 + j;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(indices, meta.data(), meta.size() * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream));
+            auto run = [&](bool fused) {
+                const int padded = (rows + 7) & ~7;
+                const int pitch = rows * width;
+                const size_t kv_bytes = kDfLayers * pitch * sizeof(float);
+                const size_t pack_bytes = padded * kHiddenSize * sizeof(uint16_t);
+                const size_t scale_bytes = padded * (kHiddenSize / 64) * sizeof(float);
+                const int pattern = fused ? 0xee : 0x55;
+                CUDA_CHECK(cudaMemsetAsync(ws.f16_act, pattern, pack_bytes, stream));
+                CUDA_CHECK(cudaMemsetAsync(ws.f16_row_scale, pattern, scale_bytes, stream));
+                CUDA_CHECK(cudaMemsetAsync(k, pattern, kv_bytes, stream));
+                CUDA_CHECK(cudaMemsetAsync(v, pattern, kv_bytes, stream));
+                CUDA_CHECK(cudaMemsetAsync(pool.view.d_df_k_ring, 0xa5, ring_bytes, stream));
+                CUDA_CHECK(cudaMemsetAsync(pool.view.d_df_v_ring, 0xa5, ring_bytes, stream));
+                if (fused) {
+                    CUDA_CHECK(cudaGraphLaunch(tape, stream));
+                } else {
+                    for (int l = 0; l < kDfLayers; ++l) {
+                        auto& layer = df.layers[l];
+                        auto* kl = k + l * pitch;
+                        auto* vl = v + l * pitch;
+                        launch_linear_pair(layer.k_proj, kl, layer.v_proj, vl, x,
+                                           rows, cache, workspace, stream);
+                        launch_df_kv_commit(layer, l, &pool, 0, 0, nullptr, rows, kl, vl,
+                                            stream, indices, slots, pos);
+                    }
+                }
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<uint8_t> snapshot(pack_bytes + scale_bytes + 2 * kv_bytes + 2 * ring_bytes);
+                size_t offset = 0;
+                auto read = [&](const void* ptr, size_t n) {
+                    CUDA_CHECK(cudaMemcpy(snapshot.data() + offset, ptr, n, cudaMemcpyDeviceToHost));
+                    offset += n;
+                };
+                read(ws.f16_act, pack_bytes);
+                read(ws.f16_row_scale, scale_bytes);
+                read(k, kv_bytes);
+                read(v, kv_bytes);
+                read(pool.view.d_df_k_ring, ring_bytes);
+                read(pool.view.d_df_v_ring, ring_bytes);
+                return snapshot;
+            };
+            auto ref = run(false);
+            auto got = run(true);
+            require(got == ref, "activation pack, K/V or FP16 ring bits", rows);
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(tape));
+    }
+    gemm_free_workspace(cache, workspace);
+    CUDA_CHECK(cudaFree(w));
+    CUDA_CHECK(cudaFree(x));
+    CUDA_CHECK(cudaFree(scale));
+    CUDA_CHECK(cudaFree(norm));
+    CUDA_CHECK(cudaFree(inv));
+    CUDA_CHECK(cudaFree(k));
+    CUDA_CHECK(cudaFree(v));
+    CUDA_CHECK(cudaFree(indices));
+    CUDA_CHECK(cudaFree(pool.view.d_df_k_ring));
+    CUDA_CHECK(cudaFree(pool.view.d_df_v_ring));
+    std::puts("[PASS] DFlash2 commit 15 vs 3 kernels, M=1..16, pack/scales, FP32 K/V and both FP16 rings bitwise");
+}
+
 // Borrow storage from the shared pool immediately before teardown. Two slots
 // share physical page 0 and only page 2 is free. A split followed by a hole
 // must fail without spending that last page or overwriting the destination.
@@ -1884,13 +2223,17 @@ int main() {
     run_suite_dflash2_and_cuda_graph(pool, stream);
     run_page_exhaustion_test(pool, stream);
 
-    // Destroy shared pool BEFORE creating per-precision QSA pools so peak VRAM stays < 650 MiB!
+    std::vector<float4> inv_freq(kDfHeadDim / 2);
+    CUDA_CHECK(cudaMemcpy(inv_freq.data(), pool->view.d_inv_freq128, inv_freq.size() * sizeof(float4),
+                          cudaMemcpyDeviceToHost));
     attn_pool_destroy(pool);
     pool = nullptr;
 
+    run_df_commit5(inv_freq, stream);
     run_suite_qsa_for_precision(KvPrecision::BF16, "BF16", 1.0e-3f, stream);
     run_suite_qsa_for_precision(KvPrecision::INT8, "INT8", 1.0e-3f, stream);
     run_suite_qsa_for_precision(KvPrecision::FP8,  "FP8",  1.0e-3f, stream);
+    run_suite_qsa_for_precision(KvPrecision::NVFP4, "NVFP4", 1.0e-3f, stream);
 
     if (std::getenv("SF_TEST_1M")) run_elastic_pool_test(stream);
     CUDA_CHECK(cudaStreamDestroy(stream));

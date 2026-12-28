@@ -79,7 +79,8 @@ def request(base, messages, limit, reasoning=False):
                 prompt_tokens=res.prompt_tokens, cached_tokens=res.cached_tokens,
                 completion_tokens=res.completion_tokens, finish_reason=res.finish_reason,
                 ttft_ms=res.ttft_ms, total_ms=res.total_ms, decode_ms=res.decode_ms,
-                prefill_tps=res.prefill_tok_s, e2e_tps=res.e2e_tok_s, decode_tps=res.decode_tok_s)
+                prefill_tps=res.prefill_tok_s, e2e_tps=res.e2e_tok_s, decode_tps=res.decode_tok_s,
+                steps=(res.server_timings or {}).get("decode_steps"))
 
 
 def batch(base, count):
@@ -149,7 +150,7 @@ def server_command(mode, model, port, slots):
         "--max-context", str(CONTEXT), "--max-running", str(slots), "--vram-reserve-mib", "24576",
         "--fit-max-tokens"]
     if sf:
-        cmd += ["--kv-pool-tokens", str(CONTEXT), "--drafter", "hybrid", "--spec", "32",
+        cmd += ["--kv-pool-tokens", str(CONTEXT), "--drafter", "hybrid", "--spec", "12",
                 "--spec-chain", "31", "--no-two-block-df"]
     else:
         cmd += ["--drafter", "dflash2", "--spec", "8", "--ple-io", "ram", "--image-remote-only",

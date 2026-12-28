@@ -1,0 +1,86 @@
+{
+  "configuration": "Direct / sm_121a / SF_TEST_1M=1",
+  "commands": [
+    "make clean && make -j8 all && make audit",
+    "./scripts/gpu_guard.sh check && make check-direct",
+    "./scripts/gpu_guard.sh check && SF_TEST_1M=1 make -j8 check"
+  ],
+  "artifacts": {
+    "superfast": {
+      "sha256": "61f017840218e8a57f383ba4926a58125062b19914d44f16fd4e72b87e11e5eb",
+      "needed": [
+        "libz.so.1",
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "superfast-bench": {
+      "sha256": "77a8a6329dd427967342aa00cc120f90beafa2a80d03c7e470062c54d75c4c67",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    }
+  },
+  "summary": [
+    "Checking bin/superfast",
+    "  266 entries, 1991 arguments, 3352832 bytes verified",
+    "Checking bin/superfast-bench",
+    "  266 entries, 1991 arguments, 3352832 bytes verified",
+    "PASS Direct mapping, pitched copy, guards, DAG replay, two GPFIFO wraps",
+    "[PASS] All 18 BASALTMF sections verified & 2 MiB aligned.",
+    "ALL test_pack CHECKS PASSED 100%!",
+    "[PASS] All 1232 tokenizer, Qwen4 chat encoder, and streaming parser checks passed!",
+    "=== HTTP SERVER INTEGRATION SUMMARY: 9695 / 9695 checks PASSED (0 failures) ===",
+    "=== SUMMARY: 136 PASSED, 0 FAILED ===",
+    "[PASS] Suite 3 (10-Layer QSA + Block-4 Indexer [NVFP4]): DensePf=8.989e-04 | SparsePf(>2051)=8.677e-04 | COW Fork=6.147e-08 | LongTree M=16/24=3.101e-05 | O(1) Rollback=3.594e-05",
+    "[PASS] 16832 physical pages, two full 1M K/V readbacks, COW and reset",
+    "=== ALL test_attn_gpu SUITES PASSED! ===",
+    "ALL ENGINE SPEC UNIT TESTS PASSED!",
+    "MTP rolling window: 27 of 38 proposals accepted",
+    "ALL 128 END-TO-END ENGINE CHECKS PASSED (0 failures)!",
+    "PASS live Answer Now → final response",
+    "vision, count, lifecycle passed",
+    "WebP and video checks passed. Text 39, still 111, clip 183 tokens.",
+    "PASS constrained JSON, GBNF, sampler, bias, strict tools and Messages",
+    "PASS TXT, DOCX and PDF attachments"
+  ],
+  "vision": [
+    {
+      "order": "red",
+      "answer": "'red'",
+      "event": "[superfast] req_2 /v1/chat/completions pp=107 (cached=0) tg=1 ttft=376.3ms dec=2.5 tok/s acc=0.0% dl=1.00 finish=stop"
+    },
+    {
+      "order": "blue",
+      "answer": "'blue'",
+      "event": "[superfast] req_3 /v1/chat/completions pp=107 (cached=0) tg=1 ttft=366.7ms dec=2.6 tok/s acc=0.0% dl=1.00 finish=stop"
+    },
+    {
+      "order": "blue-red",
+      "answer": "'blue, red'",
+      "event": "[superfast] req_4 /v1/chat/completions pp=173 (cached=0) tg=3 ttft=121.2ms dec=80.4 tok/s acc=100.0% dl=3.00 finish=stop"
+    },
+    {
+      "order": "blue-red",
+      "answer": "'blue, red'",
+      "event": "[superfast] req_5 /v1/chat/completions pp=173 (cached=0) tg=3 ttft=119.3ms dec=79.8 tok/s acc=100.0% dl=3.00 finish=stop"
+    },
+    {
+      "order": "red-blue",
+      "answer": "'red, blue'",
+      "event": "[superfast] req_6 /v1/chat/completions pp=173 (cached=0) tg=3 ttft=118.0ms dec=81.1 tok/s acc=40.0% dl=3.00 finish=stop"
+    },
+    {
+      "order": "blue-red after reload",
+      "answer": "'blue, red'",
+      "event": "[superfast] req_7 /v1/chat/completions pp=173 (cached=0) tg=3 ttft=124.2ms dec=80.6 tok/s acc=100.0% dl=3.00 finish=stop"
+    }
+  ]
+}

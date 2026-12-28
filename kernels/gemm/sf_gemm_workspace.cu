@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <unordered_set>
 
 namespace sf::kernels {
@@ -73,13 +74,15 @@ __global__ void repack_q8_0_swizzled_kernel(const uint8_t* __restrict__ raw_byte
 __global__ __launch_bounds__(128)
 void build_draft_nvfp4_head_kernel(const uint8_t* __restrict__ raw_q8_bytes,
                                    uint32_t* __restrict__ fragments,
-                                   uint8_t* __restrict__ scales) {
+                                   uint8_t* __restrict__ scales,
+                                   const int32_t* __restrict__ ids, int base_rows) {
     const int v = blockIdx.x;
+    const int token = ids && v < base_rows ? ids[v] : v;
     const int tid = threadIdx.x;
     const int kb = tid >> 2;
     const int sub = tid & 3;
     const BlockQ8_0* row_q8 = reinterpret_cast<const BlockQ8_0*>(
-        raw_q8_bytes + static_cast<size_t>(v) * 64ULL * sizeof(BlockQ8_0));
+        raw_q8_bytes + static_cast<size_t>(token) * 64ULL * sizeof(BlockQ8_0));
     const BlockQ8_0& bq = row_q8[tid >> 1];
     const int half16    = (tid & 1) << 4;
     const float dw      = fp16_bits_to_f32(bq.d) * kDraftWeightScale;
@@ -457,6 +460,118 @@ __global__ void pack_q6_imma(const BlockQ6_K* raw, uint4* q, float2* scales) {
     if ((lane & 3) == 0 && step == 0) scales[tile * 8 + (lane >> 2)] = make_float2(d[0], d[1]);
 }
 
+// One thread per Q6_K sub-block. Search representable scales near both
+// max/6 and max/4, minimizing reconstruction error against the source
+// Q6_K values, including the signed sub-block multiplier.
+__global__ __launch_bounds__(128)
+void pack_dense_fp4(const BlockQ6_K* __restrict__ raw, uint32_t* __restrict__ fragments,
+                     uint8_t* __restrict__ scales) {
+    static_assert(kHiddenSize == 128 * 16);
+    const int row = blockIdx.x, t = threadIdx.x;
+    const auto& block = raw[row * 8 + (t >> 4)];
+    const int sub = t & 15;
+    const float gain = fp16_bits_to_f32(block.d) * block.scales[sub] * kDenseFp4WeightScale;
+    float values[16], peak = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int code = int(q6k_extract_u6(block, sub * 16 + j)) - 32;
+        values[j] = gain * code;
+        peak = fmaxf(peak, fabsf(values[j]));
+    }
+    const int center = __nv_cvt_float_to_fp8(peak / 6.0f, __NV_SATFINITE, __NV_E4M3);
+    uint32_t lo = 0, hi = 0;
+    uint8_t scale = 0;
+    float best = INFINITY;
+    #pragma unroll 1
+    for (int offset = -2; offset <= 5; ++offset) {
+        const int index = min(126, max(0, center + offset));
+        const float d = ue4m3_to_f32(index);
+        uint32_t packed[2];
+        pack_e2m1_sub16(values, d > 0 ? 1.0f / d : 0.0f, packed);
+        float error = 0;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const unsigned code = (packed[(j & 7) >> 2] >> ((j & 3) * 8 + (j >> 3) * 4)) & 15u;
+            const float delta = values[j] - (code & 8u ? -d : d) * e2m1_mag_f32(code);
+            error += delta * delta;
+        }
+        if (error < best) {
+            best = error;
+            scale = index;
+            lo = packed[0];
+            hi = packed[1];
+        }
+    }
+    const int tile = (row >> 4) * 32 + (t >> 2);
+    const int g = row & 7, high = (row >> 3) & 1;
+    const int lane = g * 4 + 2 * (t & 1);
+    auto* dst = fragments + (tile * 32 + lane) * 4 + high + (t & 2);
+    dst[0] = lo;
+    dst[4] = hi;
+    scales[(tile * 16 + g * 2 + high) * 4 + (t & 3)] = scale;
+}
+
+// Keep the original Q6_K and INT8 caches for prefill and for every
+// projection outside the selected set. Never enter this path in scalar order.
+bool cache_dense_fp4(const ModelWeights& model, GemmWeightCache& cache, cudaStream_t stream) {
+    const char* enabled = std::getenv("SF_DENSE_CACHE");
+    if (!enabled || std::strcmp(enabled, "1") || std::getenv("SF_DISABLE_DENSE_CACHE")) return true;
+    const char* group = std::getenv("SF_DENSE_CACHE_GROUP");
+    const bool gdn = !group || !std::strcmp(group, "gdn");
+    const bool qsa = !group || !std::strcmp(group, "qsa");
+    if (!gdn && !qsa) return false;
+    const char* first = std::getenv("SF_DENSE_CACHE_FIRST_LAYER");
+    char* end = nullptr;
+    const long start = first ? std::strtol(first, &end, 10) : 0;
+    if ((first && (end == first || *end)) || start < 0 || start >= kNumLayers) return false;
+    size_t bytes = 0;
+    for (int i = int(start); i < kNumLayers; ++i) {
+        const auto& l = model.layers[i];
+        if (l.is_qsa ? !qsa : !gdn) continue;
+        const LinearWeight* w[3] = {
+            l.is_qsa ? &l.qsa.attn_q : &l.gdn.attn_qkv,
+            l.is_qsa ? &l.qsa.attn_k : &l.gdn.attn_gate,
+            l.is_qsa ? &l.qsa.attn_v : nullptr,
+        };
+        if (!w[0]->data || cache.dense_fp4_groups.count(w[0]->data)) continue;
+        DenseFp4Group entry{};
+        int rows = 0;
+        for (int j = 0; j < (l.is_qsa ? 3 : 2); ++j) {
+            const auto& src = *w[j];
+            if (!src.data || src.dtype != TensorDType::Q6_K || src.cols != kHiddenSize ||
+                src.rows <= 0 || src.rows > 16384 || src.rows % 64) {
+                rows = 0;
+                break;
+            }
+            entry.source[j] = src.data;
+            entry.rows[j] = src.rows;
+            rows += src.rows;
+        }
+        if (!rows) continue;
+        cache.dense_fp4_groups.emplace(entry.source[0], entry);
+        bytes += size_t(rows) * kHiddenSize / 16 * 9;
+    }
+    if (!bytes) return true;
+    uint8_t* p = nullptr;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) return false;
+    cache.device_allocs.push_back(p);
+    for (auto& item : cache.dense_fp4_groups) {
+        auto& entry = item.second;
+        const size_t n = size_t(entry.rows[0] + entry.rows[1] + entry.rows[2]) * kHiddenSize;
+        entry.fragments = reinterpret_cast<const uint4*>(p);
+        entry.scales = reinterpret_cast<const uint32_t*>(p + n / 2);
+        size_t offset = 0;
+        for (int j = 0; j < 3 && entry.rows[j]; ++j) {
+            pack_dense_fp4<<<entry.rows[j], 128, 0, stream>>>(
+                static_cast<const BlockQ6_K*>(entry.source[j]),
+                reinterpret_cast<uint32_t*>(p + offset / 2), p + n / 2 + offset / 16);
+            offset += size_t(entry.rows[j]) * kHiddenSize;
+        }
+        p += n / 2 + n / 16;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool cache_target_projections(const ModelWeights& model, GemmWeightCache& cache, cudaStream_t stream) {
     std::vector<const LinearWeight*> weights;
     std::unordered_set<const void*> seen;
@@ -537,6 +652,7 @@ void collect_cacheable_weights(const ModelWeights& m, std::vector<const LinearWe
     // Cache LM head (Q8_0 [248320, 2048] -> 540 MB in high-BW cudaMalloc!)
     // Note: token_embd is only row-gathered (16-64 rows * 2KB), so we don't duplicate token_embd unless aliased to lm_head.
     push(m.lm_head);
+    for (const auto& projection : m.mtp_q8) push(projection);
 
     for (int l = 0; l < kNumLayers; ++l) {
         const auto& tl = m.layers[l];
@@ -591,15 +707,23 @@ bool gemm_init_workspace(const ModelWeights& weights, int max_tokens, GemmWeight
     // without reserving the optional screening planes or changing graph replay.
     const char* exact = std::getenv("SF_EXACT_DRAFT_HEAD");
     const bool use_screen = !(exact && exact[0] == '1' && !exact[1]);
+    auto screen_rows = [&](const LinearWeight* lw) {
+        if (!use_screen || lw->rows < 32768 || lw->rows > 262144 ||
+            lw->rows % 128 || lw->cols != kHiddenSize) return 0;
+        if (weights.draft_vocab.enabled() && lw->data == weights.lm_head.data &&
+            lw->rows == kVocabSize) return static_cast<int>(weights.draft_vocab.base.size());
+        return lw->rows;
+    };
     size_t total_cache_bytes = 0;
     for (const LinearWeight* lw : to_pack) {
         if (lw->dtype == TensorDType::Q8_0) {
             const size_t n_tiles = static_cast<size_t>(lw->rows / 16) * static_cast<size_t>(lw->cols / 32);
             total_cache_bytes += align256(n_tiles * 32 * sizeof(uint4));
             total_cache_bytes += align256(n_tiles * 8 * sizeof(uint32_t));
-            if (use_screen && lw->rows >= 32768 && lw->rows <= 262144 && (lw->rows % 128) == 0 && lw->cols == kHiddenSize) {
-                total_cache_bytes += align256(static_cast<size_t>(lw->rows) * 1024);
-                total_cache_bytes += align256(static_cast<size_t>(lw->rows) * 128);
+            if (const int base_rows = screen_rows(lw)) {
+                const size_t padded = (base_rows + 63) & ~63;
+                total_cache_bytes += align256(padded * 1024) + align256(padded * 128);
+                if (base_rows != lw->rows) total_cache_bytes += align256(base_rows * sizeof(int32_t));
             }
         } else if (lw->dtype == TensorDType::Q6_K) {
             const size_t n_pairs = static_cast<size_t>(lw->rows / 16) * static_cast<size_t>(lw->cols / 256) * 8ULL;
@@ -641,13 +765,25 @@ bool gemm_init_workspace(const ModelWeights& weights, int max_tokens, GemmWeight
                     entry.cols   = lw->cols;
                     cache->q80_map[lw->data] = entry;
 
-                    if (use_screen && lw->rows >= 32768 && lw->rows <= 262144 && (lw->rows % 128) == 0 && lw->cols == kHiddenSize) {
-                        auto* frags = static_cast<uint4*>(carve_slab(static_cast<size_t>(lw->rows) * 1024));
-                        auto* scales = static_cast<uint32_t*>(carve_slab(static_cast<size_t>(lw->rows) * 128));
-                        build_draft_nvfp4_head_kernel<<<lw->rows, 128, 0, stream>>>(
+                    if (const int base_rows = screen_rows(lw)) {
+                        const int padded = (base_rows + 63) & ~63;
+                        auto* frags = static_cast<uint4*>(carve_slab(padded * 1024));
+                        auto* scales = static_cast<uint32_t*>(carve_slab(padded * 128));
+                        int32_t* ids = nullptr;
+                        if (base_rows != lw->rows) {
+                            const size_t bytes = base_rows * sizeof(int32_t);
+                            ids = static_cast<int32_t*>(carve_slab(bytes));
+                            if (cudaMemcpyAsync(ids, weights.draft_vocab.base.data(), bytes,
+                                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                                gemm_free_workspace(cache, d_ws);
+                                return false;
+                            }
+                        }
+                        build_draft_nvfp4_head_kernel<<<padded, 128, 0, stream>>>(
                             static_cast<const uint8_t*>(lw->data), reinterpret_cast<uint32_t*>(frags),
-                            reinterpret_cast<uint8_t*>(scales));
-                        cache->draft_head_map[lw->data] = DraftNvfp4Head{frags, scales};
+                            reinterpret_cast<uint8_t*>(scales), ids, base_rows);
+                        cache->draft_head_map[lw->data] = DraftNvfp4Head{frags, scales, ids, base_rows,
+                            ids ? weights.draft_vocab.frequent_rows : 0};
                     }
                 } else if (lw->dtype == TensorDType::Q6_K) {
                     const int rt = lw->rows / 16;
@@ -689,7 +825,8 @@ bool gemm_init_workspace(const ModelWeights& weights, int max_tokens, GemmWeight
         gemm_free_workspace(cache, d_ws);
         return false;
     }
-    if (pack_target_projections && out_cache && !cache_target_projections(weights, *cache, stream)) {
+    if (pack_target_projections && out_cache &&
+        (!cache_target_projections(weights, *cache, stream) || !cache_dense_fp4(weights, *cache, stream))) {
         gemm_free_workspace(cache, d_ws);
         return false;
     }

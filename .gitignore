@@ -16,6 +16,16 @@ __pycache__/
 /core.*
 # Keep published reports explicitly under version control.
 /bench/results/*
+!/bench/results/round3/
+!/bench/results/round4/
+!/bench/results/round5/
+!/bench/results/round8/
+/bench/results/round8/**/*.partial.json
+!/bench/results/round7/
+/bench/results/round7/**/*.partial.json
+!/bench/results/round6/
+/bench/results/round6/**/*.partial.json
+/bench/results/round3/**/*.partial.json
 
 /build_check/
 /bin_check/

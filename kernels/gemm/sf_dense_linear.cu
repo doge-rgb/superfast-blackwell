@@ -2,6 +2,7 @@
 
 #include "sf_gemm_common.cuh"
 #include "sf_pdl.cuh"
+#include "sf_df_commit.cuh"
 #include "sf_q6_prefill.cuh"
 #include <cstdlib>
 #include <type_traits>
@@ -267,6 +268,137 @@ void launch_q8_0_with_prequant(const LinearWeight& W, const SwizzledQ8_0* swiz,
         direct_q8_0_gemm_kernel<<<grid, 128, 0, stream>>>(
             static_cast<const uint8_t*>(W.data), d_q8, q8_row_stride, d_y, y_row_stride, W.rows, W.cols, M);
     }
+}
+
+// Optional NVFP4 path for the shared-input GDN and QSA projections. Keep two
+// independent block scales for the activation and its quantization residual.
+struct DenseFp4Input {
+    uint4 qs[32];
+    uint2 scales[8];
+};
+static_assert(sizeof(DenseFp4Input) == 576);
+static_assert(kMaxTreeNodes / 8 * 32 * sizeof(DenseFp4Input) <=
+              kWorkspaceChunkM * kMaxQ8Cols * sizeof(uint16_t));
+
+__global__ __launch_bounds__(128)
+void dense_fp4_pack_two(const float* __restrict__ x, DenseFp4Input* __restrict__ tiles,
+                        float* __restrict__ gain, int M) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const int m = blockIdx.x, t = threadIdx.x;
+    const int row = m & 7, sub = t & 3;
+    const int lane = row * 4 + 2 * (sub & 1) + (sub >> 1);
+    auto& tile = tiles[(m >> 3) * 32 + (t >> 2)];
+    if (m >= M) {
+        tile.qs[lane] = make_uint4(0, 0, 0, 0);
+        if (sub == 0) tile.scales[row] = make_uint2(0, 0);
+        return;
+    }
+    float v[16], peak = 0;
+    const float4* src = reinterpret_cast<const float4*>(x + m * kHiddenSize + 16 * t);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 p = src[i];
+        v[i*4] = p.x; v[i*4+1] = p.y; v[i*4+2] = p.z; v[i*4+3] = p.w;
+        peak = fmaxf(peak, fmaxf(fmaxf(fabsf(p.x), fabsf(p.y)), fmaxf(fabsf(p.z), fabsf(p.w))));
+    }
+    __shared__ float maxima[4];
+    const float warp_peak = warp_reduce_max(peak);
+    if ((t & 31) == 0) maxima[t >> 5] = warp_peak;
+    __syncthreads();
+    const float g = fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3])) / (6.0f * 448.0f);
+    if (!t) gain[m] = g / kDenseFp4WeightScale;
+    const float inv = g > 0 ? 1.0f / (6.0f * g) : 0.0f;
+    uint32_t a[2], b[2];
+    const uint32_t sa = __nv_cvt_float_to_fp8(peak * inv, __NV_SATFINITE, __NV_E4M3);
+    const float da = ue4m3_to_f32(sa) * g;
+    pack_e2m1_sub16(v, da > 0 ? 1.0f / da : 0.0f, a);
+    const float residual_peak = subtract_e2m1_sub16(v, a, da);
+    const uint32_t sb = __nv_cvt_float_to_fp8(residual_peak * inv, __NV_SATFINITE, __NV_E4M3);
+    const float db = ue4m3_to_f32(sb) * g;
+    pack_e2m1_sub16(v, db > 0 ? 1.0f / db : 0.0f, b);
+
+    const bool hi = sub >= 2;
+    const uint32_t a_peer = __shfl_xor_sync(0xffffffffu, hi ? a[0] : a[1], 2);
+    const uint32_t b_peer = __shfl_xor_sync(0xffffffffu, hi ? b[0] : b[1], 2);
+    tile.qs[lane] = hi ? make_uint4(a_peer, a[1], b_peer, b[1]) : make_uint4(a[0], a_peer, b[0], b_peer);
+    auto collect = [&](uint32_t s) {
+        s <<= 8 * sub;
+        s |= __shfl_xor_sync(0xffffffffu, s, 1, 4);
+        return s | __shfl_xor_sync(0xffffffffu, s, 2, 4);
+    };
+    const uint2 scales = make_uint2(collect(sa), collect(sb));
+    if (sub == 0) tile.scales[row] = scales;
+}
+
+template<int MT>
+__global__ __launch_bounds__(128)
+void dense_fp4_mma_two(const uint4* __restrict__ fragments, const uint32_t* __restrict__ scales,
+                       const DenseFp4Input* __restrict__ x, const float* __restrict__ gain,
+                       float* y0, float* y1, float* y2, int n0, int n1, int n2, int M) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const int rt = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int first = blockIdx.y * MT;
+    float acc[MT][4] = {};
+    #pragma unroll 4
+    for (int kb = 0; kb < 32; ++kb) {
+        const int tile = rt * 32 + kb;
+        const uint4 w = ld_cs_v4(fragments + tile * 32 + lane);
+        const uint32_t a[4] = {w.x, w.y, w.z, w.w};
+        const uint32_t sa = scales[tile * 16 + 2 * g + (t & 1)];
+        #pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const auto& in = x[(first + mt) * 32 + kb];
+            const uint4 b = in.qs[lane];
+            const uint2 sb = in.scales[g];
+            mma_nvfp4_m16n8k64_ue4m3(acc[mt], a, b.x, b.y, sa, sb.x);
+            mma_nvfp4_m16n8k64_ue4m3(acc[mt], a, b.z, b.w, sa, sb.y);
+        }
+    }
+    const int row = rt * 16 + g;
+    const int col = row < n0 ? row : row < n0 + n1 ? row - n0 : row - n0 - n1;
+    const int stride = row < n0 ? n0 : row < n0 + n1 ? n1 : n2;
+    float* dst = row < n0 ? y0 : row < n0 + n1 ? y1 : y2;
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int m = (first + mt) * 8 + t * 2 + i;
+            if (m < M) {
+                dst[m * stride + col] = acc[mt][i] * gain[m];
+                dst[m * stride + col + 8] = acc[mt][i + 2] * gain[m];
+            }
+        }
+    }
+}
+
+static bool launch_dense_fp4(const float* x, int M, const GemmWeightCache* cache, void* workspace,
+                             cudaStream_t stream, const LinearWeight& w0, float* y0,
+                             const LinearWeight& w1, float* y1,
+                             const LinearWeight* w2 = nullptr, float* y2 = nullptr) {
+    if (!cache || cache->dense_fp4_groups.empty() || M > kMaxTreeNodes || !workspace) return false;
+    const auto it = cache->dense_fp4_groups.find(w0.data);
+    if (it == cache->dense_fp4_groups.end()) return false;
+    const auto& group = it->second;
+    auto matches = [&](const LinearWeight& w, int i) {
+        return w.dtype == TensorDType::Q6_K && w.data == group.source[i] &&
+               w.rows == group.rows[i] && w.cols == kHiddenSize;
+    };
+    if (!matches(w0, 0) || !matches(w1, 1) || (w2 ? !matches(*w2, 2) : group.rows[2] != 0))
+        return false;
+    const auto ws = make_workspace_view(workspace);
+    auto* tiles = reinterpret_cast<DenseFp4Input*>(ws.f16_act);
+    const int mt = M <= 8 ? 1 : M <= 16 ? 2 : 4;
+    const int batches = (M + 8 * mt - 1) / (8 * mt);
+    launch_pdl(batches * 8 * mt, 128, stream, dense_fp4_pack_two, x, tiles, ws.f16_row_scale, M);
+    const int rows = group.rows[0] + group.rows[1] + group.rows[2];
+    const auto kernel = mt == 1 ? dense_fp4_mma_two<1> :
+                        mt == 2 ? dense_fp4_mma_two<2> : dense_fp4_mma_two<4>;
+    launch_pdl(dim3(rows / 64, batches), 128, stream, kernel, group.fragments, group.scales,
+               tiles, ws.f16_row_scale, y0, y1, y2, group.rows[0], group.rows[1], group.rows[2], M);
+    return true;
 }
 
 // ===========================================================================
@@ -667,7 +799,79 @@ void swizzled_q6_k_decode_kernel(Q6KMultiTarget tgt,
     }
 }
 
+// One warp owns an entire 16-row tile. Keep both levels of the original
+// reduction in registers and in order. Unroll the eight k32 pairs only,
+// so the same IMMA sequence serves each superblock.
 template<int Superblocks, int TileCount>
+__global__ __launch_bounds__(128, TileCount == 1 ? 5 : 4)
+void q6_stream_kernel(Q6KMultiTarget tgt, const Q6ActSlab<8 * TileCount>* __restrict__ act, int M) {
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int rt = blockIdx.x * 4;
+    const int n01 = tgt.rt0 + tgt.rt1;
+    const int tile = (rt < tgt.rt0 ? rt : rt < n01 ? rt - tgt.rt0 : rt - n01) + (threadIdx.x >> 5);
+    const SwizzledQ6_K w = rt < tgt.rt0 ? tgt.s0 : rt < n01 ? tgt.s1 : tgt.s2;
+    float* y = rt < tgt.rt0 ? tgt.y0 : rt < n01 ? tgt.y1 : tgt.y2;
+    auto load = [&](int kp) {
+        const int i = tile * (8 * Superblocks) + kp;
+        return Q6DecodePair{w.ql_swiz[i * 32 + lane], w.qh_swiz[i * 32 + lane], w.sc_swiz[i * 8 + g]};
+    };
+    // Stage all eight immutable pairs before waiting for the activation
+    // producer. Refill each pair with the next superblock as it retires.
+    // Two token tiles need the extra registers for the second MMA.
+    Q6DecodePair next[8];
+    if constexpr (TileCount == 1) {
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) next[p] = load(p);
+    }
+    pdl_wait();
+    pdl_launch_dependents();
+    float acc[TileCount][4] = {};
+    #pragma unroll 1
+    for (int sb = 0; sb < Superblocks; ++sb) {
+        const uint32_t d = w.d_swiz[(tile * Superblocks + sb) * 8 + g];
+        const float d0 = fp16_bits_to_f32(uint16_t(d));
+        const float d1 = fp16_bits_to_f32(uint16_t(d >> 16));
+        float part[TileCount][4] = {};
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const Q6DecodePair q = TileCount == 1 ? next[p] : load(sb * 8 + p);
+            const int next_k = sb * 8 + p + 8;
+            if (TileCount == 1 && next_k < Superblocks * 8) next[p] = load(next_k);
+            #pragma unroll
+            for (int mt = 0; mt < TileCount; ++mt) {
+                const uint2 b = act[sb].q[p][mt][lane];
+                const float2 dx = *reinterpret_cast<const float2*>(&act[sb].d[p][mt * 8 + 2 * t]);
+                const float4 v = q.dot(b.x, b.y);
+                part[mt][0] += dx.x * v.x;
+                part[mt][1] += dx.y * v.y;
+                part[mt][2] += dx.x * v.z;
+                part[mt][3] += dx.y * v.w;
+            }
+        }
+        #pragma unroll
+        for (int mt = 0; mt < TileCount; ++mt) {
+            acc[mt][0] += d0 * part[mt][0];
+            acc[mt][1] += d0 * part[mt][1];
+            acc[mt][2] += d1 * part[mt][2];
+            acc[mt][3] += d1 * part[mt][3];
+        }
+    }
+    #pragma unroll
+    for (int mt = 0; mt < TileCount; ++mt) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int m = 8 * mt + 2 * t + i;
+            if (m < M) {
+                const int r = m * w.rows + tile * 16 + g;
+                y[r] = acc[mt][i];
+                y[r + 8] = acc[mt][i + 2];
+            }
+        }
+    }
+}
+
+template<int Superblocks, int TileCount, bool Stream = false>
 static void launch_q6k_split(const Q6KMultiTarget& tgt, SfQ8_1* scratch,
                              int M, cudaStream_t stream, const float* src) {
     constexpr int tokens = 8 * TileCount;
@@ -675,7 +879,22 @@ static void launch_q6k_split(const Q6KMultiTarget& tgt, SfQ8_1* scratch,
     const int tiles = tgt.rt0 + tgt.rt1 + tgt.rt2;
     auto* slabs = reinterpret_cast<Q6ActSlab<tokens>*>(scratch);
     launch_pdl(cols / 32, tokens * 4, stream, quantize_q6_prefill_kernel<tokens>, src, slabs, cols, M);
-    launch_pdl(tiles, Superblocks * 32, stream, swizzled_q6_k_decode_kernel<Superblocks, TileCount>, tgt, slabs, M);
+    if constexpr (Stream)
+        launch_pdl(tiles / 4, 128, stream, q6_stream_kernel<Superblocks, TileCount>, tgt, slabs, M);
+    else
+        launch_pdl(tiles, Superblocks * 32, stream, swizzled_q6_k_decode_kernel<Superblocks, TileCount>, tgt, slabs, M);
+}
+
+void launch_shared_pair_from_slabs(const SwizzledQ6_K& gate, const SwizzledQ6_K& up, float* y0,
+                                   float* y1, const SfQ8_1* scratch, int rows, cudaStream_t stream) {
+    Q6KMultiTarget tgt{};
+    tgt.s0 = gate;
+    tgt.s1 = up;
+    tgt.y0 = y0;
+    tgt.y1 = y1;
+    tgt.rt0 = tgt.rt1 = kSharedExpertFfSize / 16;
+    const auto* slabs = reinterpret_cast<const Q6ActSlab<8>*>(scratch);
+    launch_pdl(tgt.rt0 + tgt.rt1, 256, stream, swizzled_q6_k_decode_kernel<8, 1>, tgt, slabs, rows);
 }
 
 // One warp covers 16 weight rows by 64 tokens. Keep both 16-element
@@ -967,6 +1186,19 @@ static void launch_q6k_from_float(const Q6KMultiTarget& tgt, SfQ8_1* d_q8, int q
                                   int cols, int M, cudaStream_t stream, const float* src) {
     const int total_rt = tgt.rt0 + tgt.rt1 + tgt.rt2;
     if (total_rt <= 0 || M <= 0) return;
+    // Keep the target uniform across each four-warp CTA.
+    if (M <= 16 && total_rt > 64 && (tgt.rt0 | tgt.rt1 | tgt.rt2) % 4 == 0) {
+        const char* mode = std::getenv("SF_Q6_STREAM");
+        const int mask = mode ? std::atoi(mode) : 0;
+        if ((mask & 1) && cols == 2048) {
+            if (M <= 8) return launch_q6k_split<8, 1, true>(tgt, d_q8, M, stream, src);
+            return launch_q6k_split<8, 2, true>(tgt, d_q8, M, stream, src);
+        }
+        if ((mask & 2) && cols == 4096 && total_rt == 128) {
+            if (M <= 8) return launch_q6k_split<16, 1, true>(tgt, d_q8, M, stream, src);
+            return launch_q6k_split<16, 2, true>(tgt, d_q8, M, stream, src);
+        }
+    }
     if (M <= 32 && total_rt <= 64 && cols == 2048) {
         if (M <= 8) return launch_q6k_split<8, 1>(tgt, d_q8, M, stream, src);
         if (M <= 16) return launch_q6k_split<8, 2>(tgt, d_q8, M, stream, src);
@@ -1876,7 +2108,8 @@ void nvfp4_planes_mma_kernel(const uint8_t* __restrict__ base_ptr,
 // One block per (64 columns, eight tokens). Lay out [kb][mt][group][lane]
 // so that each projection can reuse the same coalesced MMA B fragments.
 __global__ void planes_pack8_kernel(const float* __restrict__ x, uint32_t* __restrict__ packed,
-                                    float* __restrict__ scales, int cols, int M) {
+                                    float* __restrict__ scales, int cols, int M,
+                                    const float* __restrict__ up) {
     pdl_wait();
     pdl_launch_dependents();
     const int warp = threadIdx.x >> 5;
@@ -1884,7 +2117,12 @@ __global__ void planes_pack8_kernel(const float* __restrict__ x, uint32_t* __res
     const int lane = threadIdx.x & 31;
     const int kb = blockIdx.x;
     const int stage = kb * gridDim.y + blockIdx.y;
-    const float2 v = *reinterpret_cast<const float2*>(x + min(m, M - 1) * cols + kb * 64 + 2 * lane);
+    const int offset = min(m, M - 1) * cols + kb * 64 + 2 * lane;
+    float2 v = *reinterpret_cast<const float2*>(x + offset);
+    if (up) {
+        const float2 u = *reinterpret_cast<const float2*>(up + offset);
+        v = make_float2(fast_silu(v.x) * u.x, fast_silu(v.y) * u.y);
+    }
     const float amax = warp_reduce_max(fmaxf(fabsf(v.x), fabsf(v.y)));
     const float inv = amax > 0.0f ? 2048.0f / amax : 0.0f;
     if (lane == 0) scales[stage * 8 + warp] = amax > 0.0f ? amax * (1.0f / 2048.0f) : 1.0f;
@@ -2007,19 +2245,9 @@ __device__ __forceinline__ uint32_t draft_mul_scale(uint32_t pair, __half2 sc) {
 // token tile folds them in the same order as planes_mma8_kernel.
 // A split reduction over running sums would change FP32 rounding.
 template<int MT>
-__global__ __launch_bounds__(128)
-void draft_planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutput third,
-                              const uint2* __restrict__ packed, const float2* __restrict__ scales,
-                              int cols, int M) {
-    int row = blockIdx.x * 16;
-    if (row >= a.rows) {
-        row -= a.rows;
-        a = second;
-        if (row >= second.rows) {
-            row -= second.rows;
-            a = third;
-        }
-    }
+__device__ __forceinline__ void draft_planes_mma8_tile(
+    PlaneOutput a, int row, const uint2* __restrict__ packed,
+    const float2* __restrict__ scales, int cols, int M) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int g = lane >> 2;
@@ -2082,6 +2310,42 @@ void draft_planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutput thi
         __syncthreads();
     }
     if (warp < MT) planes_store(y, rows, r0, 8 * warp + 2 * c, M, acc, multiplier);
+}
+
+template<int MT>
+__global__ __launch_bounds__(128)
+void draft_planes_mma8_kernel(PlaneOutput a, PlaneOutput second, PlaneOutput third,
+                              const uint2* __restrict__ packed, const float2* __restrict__ scales,
+                              int cols, int M) {
+    int row = blockIdx.x * 16;
+    if (row >= a.rows) {
+        row -= a.rows;
+        a = second;
+        if (row >= second.rows) {
+            row -= second.rows;
+            a = third;
+        }
+    }
+    draft_planes_mma8_tile<MT>(a, row, packed, scales, cols, M);
+}
+
+// One independent y-slice per (layer, K/V). All ten projections consume the
+// same activation pack. Keep the original per-64-column FP32 reduction order.
+struct DfKvPlanes {
+    PlaneOutput output[2 * kDfLayers];
+};
+static_assert(sizeof(PlaneOutput) == 32 && alignof(PlaneOutput) == 8);
+static_assert(offsetof(PlaneOutput, w) == 0 && offsetof(PlaneOutput, scale) == 8);
+static_assert(offsetof(PlaneOutput, y) == 16 && offsetof(PlaneOutput, multiplier) == 24);
+static_assert(offsetof(PlaneOutput, rows) == 28);
+static_assert(sizeof(DfKvPlanes) == 320 && alignof(DfKvPlanes) == 8);
+
+template<int MT>
+__global__ __launch_bounds__(128)
+void df_kv_planes_mma8_kernel(DfKvPlanes batch, const uint2* __restrict__ packed,
+                               const float2* __restrict__ scales, int M) {
+    draft_planes_mma8_tile<MT>(batch.output[blockIdx.y], blockIdx.x * 16,
+                               packed, scales, kHiddenSize, M);
 }
 
 // Row-wise FP32 -> Scaled FP16 Activation Pre-Conversion (1 pass before high-M NVFP4_PLANES prefill GEMM!)
@@ -2270,7 +2534,8 @@ static bool launch_planes_group(const float* x, int M, const GemmWeightCache* ca
                                 void* workspace, cudaStream_t stream,
                                 const LinearWeight& w0, float* y0,
                                 const LinearWeight* w1 = nullptr, float* y1 = nullptr,
-                                const LinearWeight* w2 = nullptr, float* y2 = nullptr) {
+                                const LinearWeight* w2 = nullptr, float* y2 = nullptr,
+                                const float* swiglu_up = nullptr) {
     const int cols = w0.cols;
     if (!workspace || M < 1 || M > 16 || cols <= 0 || cols > kMaxQ8Cols || cols % 64) return false;
     auto valid = [cols](const LinearWeight& w, float* y) {
@@ -2288,7 +2553,7 @@ static bool launch_planes_group(const float* x, int M, const GemmWeightCache* ca
     static_assert(16 * (kMaxQ8Cols / 64) <= kWorkspaceChunkM * kNumExpertsUsed);
     const int mt = (M + 7) / 8;
     launch_pdl(dim3(cols / 64, mt), 256, stream, planes_pack8_kernel,
-        x, reinterpret_cast<uint32_t*>(ws.f16_act), ws.f16_row_scale, cols, M);
+        x, reinterpret_cast<uint32_t*>(ws.f16_act), ws.f16_row_scale, cols, M, swiglu_up);
     const int tiles = (a.rows + b.rows + c.rows) / 16;
     const auto* packed = reinterpret_cast<const uint2*>(ws.f16_act);
     const auto* scales = reinterpret_cast<const float2*>(ws.f16_row_scale);
@@ -2482,6 +2747,45 @@ void launch_gdn_q6_projection(GdnQ6Projection input, float* y, int M, cudaStream
     launch_q6k_prefill(tgt, input.slabs, tgt.s0.cols, M, stream);
 }
 
+void launch_draft_down(const LinearWeight& down, const float* gate, const float* up, float* tmp,
+                       float* out, int rows, const GemmWeightCache* cache, void* workspace, cudaStream_t stream) {
+    // Fuse the elementwise product into the block-scaled pack. This keeps
+    // the same FP32 operation order as the two-kernel reference.
+    static const bool fuse = !std::getenv("SF_DISABLE_DRAFT_SWIGLU");
+    if (fuse && gemm_internal::launch_planes_group(gate, rows, cache, workspace, stream, down, out,
+                                                  nullptr, nullptr, nullptr, nullptr, up)) return;
+    launch_swiglu_f32(gate, up, tmp, rows * down.cols, stream);
+    launch_linear(down, tmp, out, rows, cache, workspace, stream);
+}
+
+bool launch_df_kv_projection5(const DFlash2Weights& df, const float* x,
+                              float* k, float* v, int rows,
+                              const GemmWeightCache* cache, void* workspace, cudaStream_t stream) {
+    using namespace gemm_internal;
+    if (!cache || !workspace || !x || !k || !v || rows < 1 || rows > 16) return false;
+    constexpr int width = kDfKvHeads * kDfHeadDim;
+    DfKvPlanes batch{};
+    for (int l = 0; l < kDfLayers; ++l) {
+        for (int side = 0; side < 2; ++side) {
+            const auto& w = side ? df.layers[l].v_proj : df.layers[l].k_proj;
+            if (w.dtype != TensorDType::NVFP4_PLANES || w.cols != kHiddenSize || w.rows != width)
+                return false;
+            const auto* packed = cache->find_draft_projection(w);
+            if (!packed) return false;
+            float* y = (side ? v : k) + l * rows * width;
+            batch.output[l * 2 + side] = {packed, w.d_scale, y, w.h_scale, width};
+        }
+    }
+    const GemmWorkspaceView ws = make_workspace_view(workspace);
+    const int mt = (rows + 7) / 8;
+    launch_pdl(dim3(kHiddenSize / 64, mt), 256, stream, planes_pack8_kernel,
+               x, reinterpret_cast<uint32_t*>(ws.f16_act), ws.f16_row_scale, kHiddenSize, rows, static_cast<const float*>(nullptr));
+    const auto kernel = mt == 1 ? df_kv_planes_mma8_kernel<1> : df_kv_planes_mma8_kernel<2>;
+    launch_pdl(dim3(width / 16, 2 * kDfLayers), 128, stream, kernel, batch,
+               reinterpret_cast<const uint2*>(ws.f16_act), reinterpret_cast<const float2*>(ws.f16_row_scale), rows);
+    return true;
+}
+
 void launch_linear_pair(const LinearWeight& W0, float* d_y0,
                         const LinearWeight& W1, float* d_y1,
                         const float* d_x, int M,
@@ -2492,6 +2796,7 @@ void launch_linear_pair(const LinearWeight& W0, float* d_y0,
     if (W0.dtype == TensorDType::NVFP4_PLANES &&
         launch_planes_group(d_x, M, cache, workspace, stream, W0, d_y0, &W1, d_y1)) return;
 
+    if (!use_int8 && launch_dense_fp4(d_x, M, cache, workspace, stream, W0, d_y0, W1, d_y1)) return;
     if (use_int8 && launch_dense_i8(d_x, M, cache, workspace, stream, W0, d_y0, &W1, d_y1)) return;
     // Fast fused single-quantize + single-kernel path when both are Q6_K of same K!
     if (W0.dtype == TensorDType::Q6_K && W1.dtype == TensorDType::Q6_K && W0.cols == W1.cols && workspace != nullptr) {
@@ -2535,6 +2840,7 @@ void launch_linear_triple(const LinearWeight& W0, float* d_y0,
     if (W0.dtype == TensorDType::NVFP4_PLANES &&
         launch_planes_group(d_x, M, cache, workspace, stream, W0, d_y0, &W1, d_y1, &W2, d_y2)) return;
 
+    if (!use_int8 && launch_dense_fp4(d_x, M, cache, workspace, stream, W0, d_y0, W1, d_y1, &W2, d_y2)) return;
     if (use_int8 && launch_dense_i8(d_x, M, cache, workspace, stream, W0, d_y0, &W1, d_y1, &W2, d_y2)) return;
     // Fast fused single-quantize + single-kernel path when all 3 are Q6_K of same K (e.g. QSA q + k + v!)
     if (W0.dtype == TensorDType::Q6_K && W1.dtype == TensorDType::Q6_K && W2.dtype == TensorDType::Q6_K &&

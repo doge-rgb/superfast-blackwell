@@ -5,15 +5,18 @@
 // ============================================================================
 
 #include "sf_engine.hpp"
+#include "../vision/tower.hpp"
 
 #include "engine_kernels.cuh"
+#include "sf_mtp.cuh"
 #include "edit_drafter.hpp"
+#include "../frontend/draft_hints.hpp"
 #include "gumbel_sampler.cuh"
 #include "prefix_cache.hpp"
 #include "suffix_automaton.hpp"
 #include "tree_planner.hpp"
 
-#include <cuda_runtime.h>
+#include "sf_gpu.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -29,6 +32,7 @@
 #include <random>
 #include <span>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -46,9 +50,11 @@ inline double elapsed_ms(Clock::time_point a, Clock::time_point b) noexcept {
 }
 
 // Canonical decode/tree buckets supported by `EngineGpuBuffers` (M = 1..64)
-constexpr std::array<int, 11> kEngineCaptureBuckets = {
-    1, 2, 4, 8, 12, 16, 20, 24, 32, 48, 64
-};
+constexpr auto kEngineCaptureBuckets = std::span{kCanonicalGraphBuckets}.first(
+    std::upper_bound(kCanonicalGraphBuckets.begin(), kCanonicalGraphBuckets.end(), kMaxTreeNodes)
+        - kCanonicalGraphBuckets.begin());
+constexpr int kCaptureCount = kEngineCaptureBuckets.size();
+static_assert(kEngineCaptureBuckets.back() == kMaxTreeNodes);
 
 inline int bucket_index(int M) noexcept {
     for (size_t i = 0; i < kEngineCaptureBuckets.size(); ++i) {
@@ -65,6 +71,7 @@ inline int clamp_decode_bucket(int M) noexcept {
 }
 
 inline kernels::KvPrecision parse_kv_precision(const std::string& s) noexcept {
+    if (s == "nvfp4") return kernels::KvPrecision::NVFP4;
     if (s == "fp8" || s == "e4m3" || s == "mxfp8") return kernels::KvPrecision::FP8;
     if (s == "bf16" || s == "fp16" || s == "f16")  return kernels::KvPrecision::BF16;
     return kernels::KvPrecision::INT8;
@@ -72,7 +79,7 @@ inline kernels::KvPrecision parse_kv_precision(const std::string& s) noexcept {
 
 inline bool request_needs_full_logits(const SamplingParams& sp) noexcept {
     if (std::isfinite(sp.temperature) && sp.temperature > 0.0f) return true;
-    if (sp.logprobs >= 0) return true;
+    if (sp.logprobs >= 0 || sp.transform) return true;
     if (sp.penalty_last_n > 0 &&
         ((sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f) ||
          sp.frequency_penalty != 0.0f ||
@@ -132,6 +139,7 @@ struct Engine::Impl {
         SlotPhase                           phase          = SlotPhase::Idle;
         uint64_t                            request_id     = 0;
         GenerateRequest                     req;
+        DraftContext                        draft_context;
         std::function<void(GenerateResult)> on_done;
         GenerateResult                      res;
 
@@ -151,6 +159,7 @@ struct Engine::Impl {
         bool                                suffix_ready = false;
         std::unique_ptr<EditState>           edits;
         NeuralAcceptance                    neural;
+        bool                                try_long = false;
         SpecTreePlan                        step_plan{};
         int                                 batch_row0     = 0;
     };
@@ -162,6 +171,16 @@ struct Engine::Impl {
     // Pack, device weights, workspaces, & KV/GDN pool
     BasaltPack                          pack_;
     ModelWeights                        weights_;
+    NativeMtp                           mtp_;
+    std::shared_ptr<const std::vector<uint8_t>> default_sam_literals_;
+    int tree_policy_ = 0;
+    int steering_ = 0, single_k_ = 16, single_keep_ = 4, long_mode_ = 0;
+
+    DraftShape draft_shape(int count, int width, int compact, bool steer) const {
+        return {count, width, compact, count == 1 ? single_k_ : kDfTopK,
+                count == 1 ? single_keep_ : 4, steer ? steering_ : 0};
+    }
+    int                                 mtp_depth_ = 2;
     kernels::GemmWeightCache*           gemm_cache_     = nullptr;
     void*                               gemm_ws_        = nullptr;
     size_t                              gemm_ws_bytes_  = 0;
@@ -184,11 +203,51 @@ struct Engine::Impl {
     int32_t*                            h_penalty_hist_  = nullptr;
     static constexpr int                kMaxPenHistFlat  = kMaxTreeNodes * 256;
 
-    // Static Captured CUDA Graphs:
-    //   target_graphs_[bucket_idx][bit 0 = full logits, bit 1 = independent roots]
-    //   df2_graphs_[DraftShape::index()]
-    cudaGraphExec_t                     target_graphs_[11][4]{};
-    bool                                target_graph_tried_[11][4]{};
+    // Bank zero stays bound to the prefill workspace. Decode rotates four
+    // independent sets of mapped inputs and lazily caches their graphs.
+#ifdef SF_DIRECT
+    static constexpr int kBanks = 5;
+    struct alignas(128) Control {
+        DecodeStepMetaBlob meta;
+        DraftBatchInput draft;
+        int32_t past[kMaxBatchRunning + 32];
+        int32_t accepted[kMaxTreeNodes];
+        kernels::CommitSlice slices[kMaxBatchRunning];
+        DeviceRowSampleParams params[kMaxTreeNodes];
+        int32_t penalties[kMaxPenHistFlat];
+    };
+    Control *controls_ = nullptr, *device_controls_ = nullptr;
+    uint64_t retired_[4]{};
+    unsigned step_ = 0;
+    std::unordered_map<unsigned, cudaGraphExec_t> commits_;
+    struct Binding {
+        Impl& engine;
+        EngineGpuBuffers saved;
+        Binding(Impl& e, unsigned index) : engine(e), saved(e.gpu_buf_) {
+            e.bank_ = 1 + index;
+            auto& b = e.gpu_buf_;
+            auto& h = e.controls_[index];
+            auto& d = e.device_controls_[index];
+            b.h_meta_pinned = &h.meta;
+            b.d_meta = &d.meta;
+            b.h_draft = &h.draft;
+            b.d_draft = &d.draft;
+            b.h_past_pinned = h.past;
+            b.d_past_lens = d.past;
+            b.h_accepted_pin = h.accepted;
+            b.d_accepted_idx = d.accepted;
+        }
+        ~Binding() {
+            engine.gpu_buf_ = saved;
+            engine.bank_ = 0;
+        }
+    };
+#else
+    static constexpr int kBanks = 1;
+#endif
+    unsigned bank_ = 0;
+    cudaGraphExec_t                     target_graphs_[kBanks * kCaptureCount][4]{};
+    bool                                target_graph_tried_[kBanks * kCaptureCount][4]{};
     std::vector<cudaGraphExec_t>        df2_graphs_;
     std::vector<uint8_t>                df2_graph_tried_;
     std::atomic<int32_t>                captured_target_cnt_{0};
@@ -231,6 +290,7 @@ struct Engine::Impl {
     mutable std::mutex                  telemetry_mu_;
     std::deque<double>                  history_tok_s_;
     std::deque<RequestMonitorEntry>     recent_requests_;
+    std::deque<DecodeTrace>             decode_trace_;
     Clock::time_point                   last_tps_tick_{};
     uint64_t                            last_tick_gen_toks_ = 0;
 
@@ -243,6 +303,7 @@ struct Engine::Impl {
         shutdown();
         const auto t_load0 = Clock::now();
         cfg_ = cfg;
+        cfg_.spec_max_chain = std::clamp(cfg_.spec_max_chain, 1, kMaxSpecTreeNodes - 1);
         cfg_.max_context = std::clamp<int>(cfg_.max_context, 1, 1048576);
         if (cfg_.kv_pool_tokens <= 0) cfg_.kv_pool_tokens = cfg_.max_context;
 
@@ -272,12 +333,51 @@ struct Engine::Impl {
         popts.map_to_gpu       = true;
         popts.prefault_weights = false;
         popts.include_vision   = false;
-        popts.include_mtp      = false;
+        if (cfg_.mtp_window < 0) return fail("mtp_window must be non-negative");
+        if (const char* v = std::getenv("SF_HYBRID_MTP")) cfg_.hybrid_mtp = !std::strcmp(v, "1");
+        const auto setting = [](const char* name, int fallback) {
+            const char* value = std::getenv(name);
+            return value ? std::atoi(value) : fallback;
+        };
+        tree_policy_ = std::clamp(setting("SF_TREE_POLICY", 2), 0, 2);
+        steering_ = cfg_.drafter == DrafterMode::Hybrid && cfg_.spec_tree_budget > 1
+            ? std::clamp(setting("SF_MTP_QUARTERS", cfg_.hybrid_mtp ? 3 : 0), 0, 4) : 0;
+        cfg_.hybrid_mtp = steering_ != 0;
+        single_k_ = setting("SF_DF_K", 32) == 32 ? 32 : 16;
+        single_keep_ = setting("SF_DF_KEEP", 8) == 8 ? 8 : 4;
+        long_mode_ = std::clamp(setting("SF_DF_LONG", 0), 0, 2);
+        popts.include_mtp = cfg_.drafter == DrafterMode::Mtp ||
+            (cfg_.drafter == DrafterMode::Hybrid && cfg_.hybrid_mtp);
+        // Parse the tokenizer once for native callers, overlapping the slab upload.
+        std::future<std::shared_ptr<const std::vector<uint8_t>>> literals;
+        if (cfg_.drafter == DrafterMode::Hybrid || cfg_.drafter == DrafterMode::Suffix) {
+            literals = std::async(std::launch::async, [path = cfg_.model_path] {
+                Tokenizer tok;
+                std::string why;
+                return tok.load_from_pack(path, why) ? build_sam_literals(tok) : nullptr;
+            });
+        }
         if (!pack_.open(cfg_.model_path, perr, popts)) {
             return fail("BasaltPack::open failed: " + perr);
         }
         if (!weights_.bind(pack_, perr)) {
             return fail("ModelWeights::bind failed: " + perr);
+        }
+
+        default_sam_literals_ = literals.valid() ? literals.get() : nullptr;
+        if (cfg_.hybrid_mtp && (!pack_.find_section("mtp/experts") || !pack_.find_section("mtp/dense"))) {
+            cfg_.hybrid_mtp = false;
+            steering_ = 0;
+        }
+        if (cfg_.hybrid_mtp || cfg_.drafter == DrafterMode::Mtp) {
+            const int window = cfg_.hybrid_mtp ? std::min(4096, cfg_.max_context)
+                : cfg_.mtp_window ? std::min(cfg_.mtp_window, cfg_.max_context) : cfg_.max_context;
+            if (!mtp_.init(pack_, weights_, window, stream_, perr))
+                return fail("Native MTP initialization failed: " + perr);
+            if (cfg_.drafter == DrafterMode::Mtp) weights_.dflash2.loaded = false;
+            mtp_depth_ = 2;
+            if (const char* d = std::getenv("SF_MTP_DEPTH"))
+                mtp_depth_ = std::clamp(std::atoi(d), 1, NativeMtp::kMaxDepth);
         }
 
         // 2. Initialize GEMM / MoE workspace & optional Tensor Core repacked weight cache
@@ -286,6 +386,8 @@ struct Engine::Impl {
                                           !cfg_.scalar_order)) {
             return fail("gemm_init_workspace failed");
         }
+
+        if (mtp_.enabled()) mtp_.attach(gemm_cache_, gemm_ws_);
 
         // 3. Size active slots + dedicated prefix-cache checkpoint slots within unified memory headroom
         active_slots_ = std::clamp<int>(cfg_.max_running, 1, kMaxBatchRunning);
@@ -315,7 +417,7 @@ struct Engine::Impl {
             // Budget the page pool, COW headroom and activation scratch before
             // sizing optional snapshots. Preserve the requested concurrency.
             const size_t token_bytes = parse_kv_precision(cfg_.kv_dtype) == kernels::KvPrecision::BF16
-                                     ? 22 * 1024 : 12 * 1024;
+                                     ? 22 * 1024 : (cfg_.kv_dtype == "nvfp4" ? 7 : 12) * 1024;
             const size_t pages_b = (size_t(std::max(cfg_.kv_pool_tokens, 65536)) +
                                     (257 + 2 * (active_slots_ + cache_slots_)) * kKvPageSize) * token_bytes;
             const size_t fixed_b = reserve_b + pages_b + (3ULL << 30);
@@ -337,6 +439,7 @@ struct Engine::Impl {
         acfg.max_context    = std::clamp<int>(cfg_.max_context, 4096, 1048576);
         acfg.kv_pool_tokens = cfg_.kv_pool_tokens;
         acfg.max_tree_nodes = kMaxTreeNodes;
+        acfg.vision = cfg_.vision_dynamic;
         acfg.kv_precision   = parse_kv_precision(cfg_.kv_dtype);
         if (!kernels::attn_pool_create(acfg, &attn_pool_, perr)) {
             return fail("attn_pool_create failed: " + perr);
@@ -351,20 +454,34 @@ struct Engine::Impl {
         if (!alloc_engine_gpu_buffers(prefill_chunk_, total_slots_, gpu_buf_, &eng_ws_bytes_, ebuf, sizeof(ebuf))) {
             return fail(ebuf);
         }
+        gpu_buf_.mtp = mtp_.enabled() ? &mtp_ : nullptr;
+        gpu_buf_.mtp_residuals = mtp_.enabled();
         if (!alloc_sampler_buffers()) {
             return fail("alloc_sampler_buffers failed");
         }
 
 
+#ifdef SF_DIRECT
+        void* alias = nullptr;
+        if (total_slots_ > kMaxBatchRunning + 32 ||
+            cudaHostAlloc(&controls_, sizeof(Control)*4, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&alias, controls_, 0) != cudaSuccess)
+            return fail("mapped decode input allocation failed");
+        device_controls_ = static_cast<Control*>(alias);
+        for (unsigned i=0; i<4; ++i) std::construct_at(controls_ + i);
+        step_ = 0;
+        std::fill_n(retired_, 4, 0);
+#endif
         // 5. Initialize Prefix Cache & Active Slot Table
-        prefix_cache_.init(active_slots_, cache_slots_);
+        prefix_cache_.init(active_slots_, cache_slots_, gpu_buf_.mtp);
         slots_.resize(static_cast<size_t>(active_slots_));
         for (int i = 0; i < active_slots_; ++i) {
             slots_[static_cast<size_t>(i)].slot_id = i;
         }
-        df2_graphs_.assign(DraftShape::capacity, nullptr);
-        df2_graph_tried_.assign(DraftShape::capacity, 0u);
+        df2_graphs_.assign(kBanks*DraftShape::capacity, nullptr);
+        df2_graph_tried_.assign(kBanks*DraftShape::capacity, 0u);
 
+        bucket_costs_ = {};
         // 6. Warmup & Pre-Capture Full-Model CUDA Graphs (40-layer Target + 5-layer DFlash2)
         if (cfg_.enable_cuda_graphs && cfg_.warmup_graphs) {
             warmup_cuda_graphs();
@@ -403,7 +520,7 @@ struct Engine::Impl {
 
         if (stream_) (void)cudaStreamSynchronize(stream_);
 
-        for (int b = 0; b < 11; ++b) {
+        for (int b = 0; b < kBanks * kCaptureCount; ++b) {
             for (int f = 0; f < 4; ++f) {
                 if (target_graphs_[b][f] != nullptr) {
                     cudaGraphExecDestroy(target_graphs_[b][f]);
@@ -423,6 +540,13 @@ struct Engine::Impl {
         captured_target_cnt_.store(0);
         captured_df2_cnt_.store(0);
 
+#ifdef SF_DIRECT
+        for (auto& [key, graph] : commits_) cudaGraphExecDestroy(graph);
+        commits_.clear();
+        if (controls_) cudaFreeHost(controls_);
+        controls_ = device_controls_ = nullptr;
+#endif
+        mtp_.shutdown();
         free_sampler_buffers();
         free_engine_gpu_buffers(gpu_buf_);
 
@@ -498,8 +622,9 @@ struct Engine::Impl {
 
     cudaGraphExec_t get_or_capture_target_graph(int M, bool full_logits, bool roots = false) {
         if (!cfg_.enable_cuda_graphs) return nullptr;
-        const int bidx = bucket_index(M);
-        if (bidx < 0) return nullptr;
+        const int bucket = bucket_index(M);
+        if (bucket < 0) return nullptr;
+        const int bidx = kCaptureCount * bank_ + bucket;
         const int fidx = (full_logits ? 1 : 0) | (roots ? 2 : 0);
         if (target_graphs_[bidx][fidx] != nullptr) return target_graphs_[bidx][fidx];
         if (target_graph_tried_[bidx][fidx]) return nullptr;
@@ -536,7 +661,7 @@ struct Engine::Impl {
     }
 
     cudaGraphExec_t get_or_capture_df2_graph(DraftShape shape) {
-        const size_t idx = shape.index();
+        const size_t idx = bank_*DraftShape::capacity + shape.index();
         if (!cfg_.enable_cuda_graphs || !weights_.dflash2.loaded ||
             idx >= df2_graphs_.size()) {
             return nullptr;
@@ -587,14 +712,22 @@ struct Engine::Impl {
             cudaMemcpyAsync(gpu_buf_.d_draft, gpu_buf_.h_draft, sizeof(DraftBatchInput),
                             cudaMemcpyHostToDevice, stream_);
             emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
-                                       {1, kDfBlockSize, 0}, stream_);
+                                       {1, kDfBlockSize, weights_.draft_vocab.enabled() ? 1 : 0}, stream_);
         }
         kernels::attn_slot_reset(attn_pool_, 0, stream_);
         zero_slot_ple_history(gpu_buf_, 0, stream_);
         cudaStreamSynchronize(stream_);
 
-        // 2. Pre-capture hot C=1 & multi-stream buckets so first request experiences zero capture latency!
-        for (int b : {1, 2, 4, 8, 12, 16, 20, 24, 32}) {
+        // Direct decode rotates through four control banks. Each tape binds
+        // its own control addresses. Bank zero is used by prompt tails.
+#ifdef SF_DIRECT
+        for (int index = 0; index < kBanks - 1; ++index) {
+            Binding binding(*this, index);
+            for (int b : {4, 5, 6, 8, 48, 64}) (void)get_or_capture_target_graph(b, false);
+            if (weights_.dflash2.loaded) (void)get_or_capture_df2_graph(draft_shape(1, kDfBlockSize, 1, true));
+        }
+#else
+        for (int b : {1, 2, 4, 8, 12, 16, 20, 24, 32, 48, 64}) {
             (void)get_or_capture_target_graph(b, /*full_logits=*/false);
         }
         for (int b : {1, 16, 24}) {
@@ -604,10 +737,10 @@ struct Engine::Impl {
             if (active_slots_ >= b || b <= 8) (void)get_or_capture_target_graph(b, false, true);
         }
         if (weights_.dflash2.loaded) {
-            (void)get_or_capture_df2_graph({1, kDfBlockSize, 0});
-            (void)get_or_capture_df2_graph({1, kDfBlockSize, 1});
-            kernels::attn_slot_reset(attn_pool_, 0, stream_);
+            (void)get_or_capture_df2_graph(draft_shape(1, kDfBlockSize, 0, true));
+            (void)get_or_capture_df2_graph(draft_shape(1, kDfBlockSize, 1, true));
         }
+#endif
         cudaStreamSynchronize(stream_);
     }
 
@@ -646,8 +779,14 @@ struct Engine::Impl {
     bool run_df2_batch(DraftShape shape) {
         const auto start = Clock::now();
         const auto graph = get_or_capture_df2_graph(shape);
-        auto rc = cudaMemcpyAsync(gpu_buf_.d_draft, gpu_buf_.h_draft, sizeof(DraftBatchInput),
+#ifdef SF_DIRECT
+        auto rc = cudaSuccess;
+#else
+        const auto bytes = offsetof(DraftBatchInput, context)
+                         + (weights_.draft_vocab.enabled() ? shape.count : 0) * sizeof(gpu_buf_.h_draft->context[0]);
+        auto rc = cudaMemcpyAsync(gpu_buf_.d_draft, gpu_buf_.h_draft, bytes,
                                   cudaMemcpyHostToDevice, stream_);
+#endif
         if (rc == cudaSuccess && (!graph || cudaGraphLaunch(graph, stream_) != cudaSuccess)) {
             (void)cudaGetLastError();
             rc = emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, shape, stream_);
@@ -661,6 +800,39 @@ struct Engine::Impl {
     // ------------------------------------------------------------------------
     // Token Sampling & Streaming Delivery Helpers
     // ------------------------------------------------------------------------
+    // Only opted-in requests transfer logits. The kernel still performs the
+    // final greedy or seeded draw, including its ordinary penalty/filter rules.
+    std::vector<float> transform_buffer_;
+    std::vector<int32_t> transform_history_;
+    void transform_row(const ActiveSlot& st, float* logits, DeviceRowSampleParams& rp,
+                       const SpecTreePlan* plan = nullptr, int row = 0) {
+        const auto& transform = st.req.sampling.transform;
+        if (!transform) return;
+        rp.active = 0;
+        try {
+            transform_buffer_.resize(kVocabSize);
+            const size_t bytes = kVocabSize * sizeof(float);
+            if (cudaMemcpyAsync(transform_buffer_.data(), logits, bytes, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+                cudaStreamSynchronize(stream_) != cudaSuccess) return;
+            const auto* history=&st.res.output_tokens;
+            if (plan && row) {
+                // Row zero is the pending anchor, already present in output_tokens.
+                auto& tokens = transform_history_;
+                tokens.assign(history->begin(), history->end());
+                for (int i=1; i<=row; ++i)
+                    if (plan->tree_anc_mask[row] & (1ULL << i)) tokens.push_back(plan->tokens[i]);
+                history = &tokens;
+            }
+            if (!transform(transform_buffer_, st.req.prompt_tokens, *history, rp.temperature, rp.seed))
+                return; // A syntactically unreachable child is never verified.
+            if (cudaMemcpyAsync(logits, transform_buffer_.data(), bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                cudaStreamSynchronize(stream_) != cudaSuccess) return;
+            rp.active = 1;
+        } catch (const std::exception&) {
+            // An exhausted request-local grammar budget must not kill the scheduler.
+        }
+    }
+
     int32_t sample_single_row_from_head(
         ActiveSlot& st,
         int32_t draw_pos,
@@ -713,6 +885,7 @@ struct Engine::Impl {
         rp.want_logprobs = sp.logprobs;
         rp.active        = 1u;
 
+        transform_row(st, gpu_buf_.d_logits, rp);
         cudaMemcpyAsync(d_sample_params_, &rp, sizeof(rp), cudaMemcpyHostToDevice, stream_);
         const bool want_lp = (sp.logprobs >= 0);
         launch_coupled_gumbel_sample(
@@ -743,6 +916,13 @@ struct Engine::Impl {
             st.res.ttft_ms   = elapsed_ms(st.submit_tp, now);
         }
 
+        if (tok < 0 || tok >= kVocabSize) {
+            st.res.ok = false;
+            st.res.finish_reason = "error";
+            st.res.error_message = "No legal token for the requested constraints";
+            return false;
+        }
+        if (tok == kTokThinkEnd) st.req.thinking = false;
         const bool is_stop = is_stop_token_id(tok, st.req);
         if (is_stop && !st.req.emit_stop_token) {
             st.res.finish_reason = "stop";
@@ -757,6 +937,10 @@ struct Engine::Impl {
         if (src == TokenSource::DFlash) {
             st.res.draft_accepted++;
             st.res.dflash2_accepted++;
+            total_draft_accepted_.fetch_add(1, std::memory_order_relaxed);
+        } else if (src == TokenSource::Mtp) {
+            st.res.draft_accepted++;
+            st.res.mtp_accepted++;
             total_draft_accepted_.fetch_add(1, std::memory_order_relaxed);
         } else if (src == TokenSource::Suffix) {
             st.res.draft_accepted++;
@@ -865,6 +1049,7 @@ struct Engine::Impl {
         const auto& prompt = st.req.prompt_tokens;
         const int32_t N_p  = static_cast<int32_t>(prompt.size());
         st.res.prompt_tokens = N_p;
+        if (st.req.on_prefill) st.req.on_prefill(st.slot_id, 0);
 
         if (N_p <= 0) {
             st.res.ok            = false;
@@ -881,6 +1066,13 @@ struct Engine::Impl {
             return;
         }
 
+        if (mtp_.enabled() && !mtp_.begin_slot(st.slot_id,
+            N_p + std::clamp(st.req.max_new_tokens, 0, cfg_.max_context - N_p), st.res.error_message)) {
+            st.res.ok = false;
+            st.res.finish_reason = "error";
+            retire_slot(st);
+            return;
+        }
         // Deterministic Philox seed setup
         if (st.req.sampling.has_seed) {
             st.effective_seed = st.req.sampling.seed;
@@ -898,7 +1090,7 @@ struct Engine::Impl {
         PrefixMatchResult pmatch{};
         // A prefix from another batch may have used a different reduction
         // order. Report probabilities from a reproducible cold forward pass.
-        if (st.req.sampling.logprobs < 0 && cfg_.enable_prefix_cache && prefix_cache_.enabled()) {
+        if (st.req.images.empty() && st.req.sampling.logprobs < 0 && cfg_.enable_prefix_cache && prefix_cache_.enabled()) {
             const bool can_defer_full = !need_logits &&
                 (int64_t(N_p) + std::max(0, st.req.max_new_tokens) <= cfg_.max_context);
             pmatch = prefix_cache_.match_and_restore(
@@ -966,6 +1158,28 @@ struct Engine::Impl {
         }
         if (!reserve_request_pages(st, L_0)) return;
         st.res.prefilled_tokens = N_p - L_0;
+        std::vector<vision::Span> image_rows;
+        if (!st.req.images.empty()) {
+            int32_t grids[kernels::kMaxImages * 4] = {};
+            bool valid = cfg_.vision_dynamic && st.req.images.size() <= kernels::kMaxImages;
+            int end = 0;
+            for (size_t i=0; valid && i<st.req.images.size(); ++i) {
+                auto& f = st.req.images[i];
+                if (f.w<=0 || f.h<=0 || f.w>131072 || f.h>131072 || f.start<end) {valid=false;break;}
+                const int nx=f.w/32, ny=f.h/32;
+                auto* g=grids+i*4;
+                g[0]=f.start; g[1]=nx*ny; g[2]=nx; g[3]=ny;
+                if (f.start>N_p-g[1]) {valid=false;break;}
+                end=f.start+g[1];
+            }
+            if (!valid || !kernels::attn_image_grids(attn_pool_, st.slot_id, grids, stream_) ||
+                !vision::encode(pack_, st.req.images, stream_, image_rows, st.res.error_message)) {
+                st.res.ok=false; st.res.finish_reason="error";
+                if(st.res.error_message.empty()) st.res.error_message="invalid image ranges";
+                retire_slot(st); return;
+            }
+            for(auto& f:st.req.images) std::vector<float>().swap(f.patches);
+        }
 
         int32_t first_tok = 0;
         DeviceRowLogprobOut first_lp{};
@@ -1004,7 +1218,7 @@ struct Engine::Impl {
         //    falling through to `emit_target_prefill_chunk` evaluates `lm_head` on ONLY `M = 1`
         //    row instead of `M = 20..32` rows AND matches cold chunked prefill 0-ULP!)
         // --------------------------------------------------------------------
-        else if (N_p - L_0 == 1) {
+        else if (N_p - L_0 == 1 && !mtp_.enabled()) {
             const int rem      = N_p - L_0;
             const int M_bucket = clamp_decode_bucket(rem);
             DecodeStepMetaBlob& hm = *gpu_buf_.h_meta_pinned;
@@ -1014,7 +1228,7 @@ struct Engine::Impl {
                 hm.slots[r]            = st.slot_id;
                 hm.positions[r]        = pos;
                 hm.parent_idx[r]       = (r == 0) ? -1 : (r - 1);
-                hm.tree_mask[r]        = (r == 63) ? ~0ULL : ((1ULL << (r + 1)) - 1ULL);
+                hm.tree_mask[r]        = prefix_mask64(r + 1);
                 hm.prev2_ids[2 * r]    = (pos >= 2) ? prompt[static_cast<size_t>(pos - 2)] : -1;
                 hm.prev2_ids[2 * r + 1]= (pos >= 1) ? prompt[static_cast<size_t>(pos - 1)] : -1;
                 hm.active_row[r]       = 1u;
@@ -1038,7 +1252,7 @@ struct Engine::Impl {
 
             // Commit all `rem` prompt rows `[0 .. rem - 1]` into GDN, QSA, PLE, and DFlash2!
             kernels::launch_attn_commit_accepted(
-                attn_pool_, st.slot_id, L_0, gpu_buf_.d_iota, nullptr, rem, stream_, true);
+                attn_pool_, st.slot_id, L_0, gpu_buf_.d_iota, nullptr, rem, stream_, fuse_gdn_root(M_bucket));
             kernels::launch_ple_commit(
                 gpu_buf_.d_ple_hist, st.slot_id, gpu_buf_.d_ple_norm_out,
                 gpu_buf_.d_iota, nullptr, rem, stream_);
@@ -1083,6 +1297,7 @@ struct Engine::Impl {
                 rp.slot_row0     = 0;
                 rp.want_logprobs = st.req.sampling.logprobs;
                 rp.active        = 1u;
+                transform_row(st, row_logits, rp);
                 cudaMemcpyAsync(d_sample_params_, &rp, sizeof(rp), cudaMemcpyHostToDevice, stream_);
                 const bool want_lp = (st.req.sampling.logprobs >= 0);
                 launch_coupled_gumbel_sample(
@@ -1110,7 +1325,16 @@ struct Engine::Impl {
         // also gets a page-aligned snapshot before the trailing question.
         // --------------------------------------------------------------------
         else {
-            const bool cache_on = cfg_.enable_prefix_cache && prefix_cache_.enabled();
+            const bool cache_on = st.req.images.empty() && cfg_.enable_prefix_cache && prefix_cache_.enabled();
+            int root_cut = -1;
+            if (cache_on && cfg_.prompt_cache_root>0 && L_0==0 && N_p>cfg_.prompt_cache_root) {
+                auto it=std::find(prompt.begin(),prompt.end(),kTokImEnd);
+                if(it!=prompt.end()) {
+                    int cut=int(it-prompt.begin())+1;
+                    if(cut<N_p && prompt[cut]!=kTokImStart) ++cut;
+                    if(cut>=cfg_.prompt_cache_root && cut<N_p) root_cut=cut;
+                }
+            }
             const int32_t mid_cut = cache_on
                 ? PrefixCheckpointCache::checkpoint_cut(prompt.data(), L_0, N_p) : -1;
             // Preserve the page-aligned fallback for longer edits. Also
@@ -1127,13 +1351,17 @@ struct Engine::Impl {
                 const int32_t last = L_0 + ((mid_cut - L_0 - 1) / prefill_chunk_) * prefill_chunk_;
                 if (last > L_0 && N_p - last >= 256) chunk_cut = last;
             }
-            const int32_t first_end = chunk_cut > 0 ? chunk_cut : mid_cut > 0 ? mid_cut : N_p;
+            int32_t first_end = chunk_cut > 0 ? chunk_cut : mid_cut > 0 ? mid_cut : N_p;
+            if(root_cut>0) first_end=std::min(first_end,root_cut);
             const int32_t df2_win_start = std::max<int32_t>(0, first_end - kDfWindow);
 
             std::vector<int32_t> chunk_prev2;
             int32_t cur_pos = L_0;
             while (cur_pos < N_p) {
+                if (st.req.on_prefill) st.req.on_prefill(st.slot_id, cur_pos);
                 int32_t next_end = std::min<int32_t>(N_p, cur_pos + prefill_chunk_);
+                if (chunk_cut > cur_pos && chunk_cut < next_end) next_end = chunk_cut;
+                if (root_cut > cur_pos && root_cut < next_end) next_end = root_cut;
                 if (mid_cut > cur_pos && mid_cut < next_end) {
                     next_end = mid_cut;
                 }
@@ -1158,17 +1386,33 @@ struct Engine::Impl {
                                 chunk_prev2.size() * sizeof(int32_t),
                                 cudaMemcpyHostToDevice, stream_);
 
+                int mtp_end = N_p;
+                if (mtp_.enabled()) {
+                    for (int cut : {root_cut, mid_cut, chunk_cut, question_cut})
+                        if (cut > cur_pos) mtp_end = std::min(mtp_end, cut);
+                    gpu_buf_.mtp_first_row = std::clamp(mtp_.prefill_start(mtp_end) - cur_pos, 0, chunk_len);
+                    gpu_buf_.mtp_residuals = gpu_buf_.mtp_first_row < chunk_len;
+                }
                 prime_ple(prompt.data() + cur_pos, chunk_prev2.data(), chunk_len);
                 emit_target_prefill_chunk(
                     weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
                     st.slot_id, cur_pos, chunk_len,
                     /*eval_last_token_head=*/is_final,
                     /*full_logits=*/need_logits,
-                    tap_tail, stream_);
+                    tap_tail, stream_, image_rows);
 
+                if (mtp_.enabled() && gpu_buf_.mtp_residuals &&
+                    !mtp_.prefill(st.slot_id, gpu_buf_.d_R, prompt.data() + cur_pos, cur_pos,
+                                  chunk_len, mtp_end, gpu_buf_.d_prefill_toks)) {
+                    st.res.ok = false;
+                    st.res.error_message = "MTP prompt KV initialization failed";
+                    st.res.finish_reason = "error";
+                    retire_slot(st);
+                    return;
+                }
                 cur_pos = next_end;
 
-                if (cur_pos == mid_cut || cur_pos == chunk_cut || cur_pos == question_cut) {
+                if (cur_pos == root_cut || cur_pos == mid_cut || cur_pos == chunk_cut || cur_pos == question_cut) {
                     prefix_cache_.save_checkpoint(
                         st.req.session_id, prompt.data(), cur_pos, st.slot_id,
                         attn_pool_, gpu_buf_.d_ple_hist, /*d_head_mixed_src=*/nullptr, stream_);
@@ -1200,7 +1444,7 @@ struct Engine::Impl {
         }
 
         // Save full-prompt Tier-1 checkpoint (`committed_len == N_p`, `d_head_mixed` intact)
-        if (save_head_mixed_ptr != nullptr && cfg_.enable_prefix_cache && prefix_cache_.enabled() && N_p >= 8) {
+        if (st.req.images.empty() && save_head_mixed_ptr != nullptr && cfg_.enable_prefix_cache && prefix_cache_.enabled() && N_p >= 8) {
             prefix_cache_.save_checkpoint(
                 st.req.session_id, prompt.data(), N_p, st.slot_id,
                 attn_pool_, gpu_buf_.d_ple_hist, save_head_mixed_ptr, stream_, need_logits ? -1 : first_tok);
@@ -1249,7 +1493,7 @@ struct Engine::Impl {
         for (size_t i = 0; i < n; ++i) {
             const int32_t np = static_cast<int32_t>(jobs[i].req.prompt_tokens.size());
             // Score requests use the same projection shape as single-slot prefill.
-            if (np <= 0 || np >= cfg_.max_context || np > prefill_chunk_ || jobs[i].req.sampling.logprobs >= 0) {
+            if (!jobs[i].req.images.empty() || cfg_.drafter == DrafterMode::Mtp || np <= 0 || np >= cfg_.max_context || np > prefill_chunk_ || jobs[i].req.sampling.transform || jobs[i].req.sampling.logprobs >= 0) {
                 admit_and_prefill_slot(*free_slots[i], std::move(jobs[i]));
                 continue;
             }
@@ -1274,6 +1518,13 @@ struct Engine::Impl {
             st.res.request_id    = st.request_id;
             st.res.queue_wait_ms = elapsed_ms(st.submit_tp, t_admit);
             st.res.prompt_tokens = np;
+            if (mtp_.enabled() && !mtp_.begin_slot(st.slot_id,
+                    np + std::clamp(st.req.max_new_tokens, 0, cfg_.max_context - np), st.res.error_message)) {
+                st.res.ok = false;
+                st.res.finish_reason = "error";
+                retire_slot(st);
+                continue;
+            }
 
             if (st.req.sampling.has_seed) {
                 st.effective_seed = st.req.sampling.seed;
@@ -1565,6 +1816,17 @@ struct Engine::Impl {
             for (int b = 0; b < sub_B; ++b) {
                 BatchCand& bc  = cands[cur - static_cast<size_t>(sub_B - b)];
                 ActiveSlot& st = *bc.st;
+                // Batched prefill has materialized the full FFN residual for
+                // every row. Fill the MTP ring after first-token delivery.
+                const auto off = slices[b].row_off;
+                if (mtp_.enabled() && !mtp_.prefill(st.slot_id, gpu_buf_.d_R + size_t(off) * kHcDim,
+                        h_toks.data() + off, bc.L_0, bc.rem, bc.N_p, gpu_buf_.d_prefill_toks + off)) {
+                    st.res.ok = false;
+                    st.res.finish_reason = "error";
+                    st.res.error_message = "Batched MTP prompt KV initialization failed";
+                    retire_slot(st);
+                    continue;
+                }
                 if (cfg_.enable_prefix_cache && prefix_cache_.enabled() && bc.N_p >= 8) {
                     prefix_cache_.save_checkpoint(
                         st.req.session_id, st.req.prompt_tokens.data(), bc.N_p, st.slot_id,
@@ -1588,27 +1850,42 @@ struct Engine::Impl {
         return id >= 0 && (id < kDraftCommonRows || (id >= kDraftTailStart && id < kVocabSize));
     }
 
-    static bool compact_draft(const ActiveSlot& st) {
+    bool compact_draft(const ActiveSlot& st) const {
         static const bool force_full = std::getenv("SF_DFLASH_FULL_HEAD") != nullptr;
         const auto first = st.seq_tokens.end() - std::min<size_t>(31, st.seq_tokens.size());
+        const auto& vocab = weights_.draft_vocab;
+        if (vocab.enabled()) {
+            if (vocab.extended.empty()) return true;
+            // Pay for the second tier only while it is in active use.
+            // SF_ADAPTIVE_VOCAB=0 reproduces the always-wide R5 head.
+            static const bool adaptive = [] {
+                const char* mode = std::getenv("SF_ADAPTIVE_VOCAB");
+                return !mode || std::atoi(mode) != 0;
+            }();
+            if (!adaptive) return false;
+            int hits = vocab.in_second_tier(st.pending_anchor);
+            for (auto it = first; it != st.seq_tokens.end(); ++it)
+                if (vocab.in_second_tier(*it) && ++hits >= 2) return false;
+            return true;
+        }
         return !force_full && draft_covered(st.pending_anchor) &&
                std::all_of(first, st.seq_tokens.end(), draft_covered);
     }
 
-    void read_draft(DFlash2Lattice& lat, int start, int rows, int offset = 0) const {
-        static_assert(2 * (kDfBlockSize - 1) <= DFlash2Lattice::kMaxPositions &&
-                      kDfTopK == DFlash2Lattice::kMaxTopK);
-        lat.top_k = kDfTopK;
+    void read_draft(DFlash2Lattice& lat, int start, int rows, int k, int offset = 0) const {
+        static_assert(kDfMaxBlockSize - 1 <= DFlash2Lattice::kMaxPositions);
+        lat.top_k = k;
         lat.has_pairs = lat.pairs_include_unary = lat.has_primary_path = true;
         lat.num_positions = offset + rows;
         std::copy_n(gpu_buf_.h_df2_draft_ids + start, rows, lat.primary_ids + offset);
         std::copy_n(gpu_buf_.h_df2_conf + start, rows, lat.primary_conf + offset);
-        std::memcpy(lat.cand_id + offset, gpu_buf_.h_df2_top_ids + start * kDfTopK,
-                    rows * sizeof(lat.cand_id[0]));
-        std::memcpy(lat.cand_lp + offset, gpu_buf_.h_df2_top_lps + start * kDfTopK,
-                    rows * sizeof(lat.cand_lp[0]));
-        std::memcpy(lat.pairs + offset, gpu_buf_.h_df2_pairs + start * kDfTopK * kDfTopK,
-                    rows * sizeof(lat.pairs[0]));
+        for (int j = 0; j < rows; ++j) {
+            const int row = start + j;
+            std::copy_n(gpu_buf_.h_df2_top_ids + row*k, k, lat.cand_id[offset+j]);
+            std::copy_n(gpu_buf_.h_df2_top_lps + row*k, k, lat.cand_lp[offset+j]);
+            for (int prev = 0; prev < k; ++prev)
+                std::copy_n(gpu_buf_.h_df2_pairs + (row*k+prev)*k, k, lat.pairs[offset+j][prev]);
+        }
     }
 
     void maybe_extend_draft(const ActiveSlot& st, int budget, int remaining, DFlash2Lattice& lat) {
@@ -1630,9 +1907,9 @@ struct Engine::Impl {
             in.tokens[0] = lat.primary_ids[horizon - 1];
             in.positions[0] = st.committed_len + horizon;
             const bool compact = compact_draft(st) &&
-                std::all_of(lat.primary_ids, lat.primary_ids + horizon, draft_covered);
-            if (run_df2_batch({1, kDfBlockSize, compact}))
-                read_draft(lat, 0, horizon, horizon);
+                (weights_.draft_vocab.enabled() || std::all_of(lat.primary_ids, lat.primary_ids + horizon, draft_covered));
+            if (run_df2_batch(draft_shape(1, kDfBlockSize, compact, false)))
+                read_draft(lat, 0, horizon, single_k_, horizon);
         }
     }
 
@@ -1657,7 +1934,7 @@ struct Engine::Impl {
         // A fresh incidental match needs greater support before skipping
         // the neural block, especially in tables and ordinary prose.
         const bool locked = copy.predicted() || copy.resumed() ||
-                            copy.last_match() >= (copy.current_width() > 8 ? 4 : 10);
+                            copy.last_match() >= (copy.current_width() > 8 ? 4 : 8);
         const bool from_copy = locked && chain.size() >= size_t(std::min(4, cap));
         if (!from_copy) {
             if (!st.req.sam_literals || cap < 8) return false;
@@ -1679,19 +1956,29 @@ struct Engine::Impl {
         auto& pl = st.step_plan;
         const int n = pl.num_nodes;
         if (!st.edits || n < 4 || n != pl.max_depth + 1 || n > cap) return;
-        if (n == kDfBlockSize && pl.reach_prob[n - 1] >= 0.28f && cap >= n + 3) {
-            const auto& copy = st.edits->copy;
-            const auto tail = copy.continuation(pl.tokens + 1, n - 1, std::min(cap - n + 1, 8), 6);
-            if (tail.size() >= 4)
+        if ((n == kDfBlockSize || n == kDfMaxBlockSize) && pl.reach_prob[n - 1] >= 0.28f && cap >= n + 3) {
+            const int room = cap + 1 - n;
+            auto tail = st.edits->copy.continuation(pl.tokens + 1, n - 1, room, 6);
+            if (tail.size() < 4 && st.req.sam_literals && st.suffix.size() > st.edits->start) {
+                const int32_t* recent = st.suffix.data() + st.edits->start;
+                const size_t len = st.suffix.size() - st.edits->start;
+                const auto& literals = *st.req.sam_literals;
+                st.edits->sam.append(recent, len, literals);
+                tail = st.edits->sam.extend_chain(recent, len, literals, room, pl.tokens + 1, n - 1);
+            }
+            if (tail.size() >= 4) {
                 for (int32_t tok : tail) TreePlanner::extend_chain(pl, tok);
-            return;
+                return;
+            }
         }
-        // Recycle only into spare rows, with no larger graph bucket.
-        if (n == pl.bucket_m) return;
         const auto& recycler = st.edits->recycler;
-        const int32_t next = recycler.lookup(pl.tokens[n - 2], pl.tokens[n - 1]);
-        if (next >= 0 && recycler.lookup(pl.tokens[n - 3], pl.tokens[n - 2]) == pl.tokens[n - 1])
-            TreePlanner::extend_chain(pl, next);
+        if (n == pl.bucket_m && (pl.reach_prob[n - 1] < 0.30f ||
+            recycler.lookup(pl.tokens[n - 4], pl.tokens[n - 3]) != pl.tokens[n - 2])) return;
+        if (recycler.lookup(pl.tokens[n - 3], pl.tokens[n - 2]) != pl.tokens[n - 1]) return;
+        for (int j = n; j <= std::min(cap, n + 3); ++j) {
+            int32_t next = recycler.lookup(pl.tokens[j - 2], pl.tokens[j - 1]);
+            if (next < 0 || next == pl.tokens[j-1] || !TreePlanner::extend_chain(pl, next)) break;
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1700,7 +1987,29 @@ struct Engine::Impl {
     void run_decode_batch_step(std::span<ActiveSlot*> batch) {
         const int C = static_cast<int>(batch.size());
         if (C <= 0) return;
+        // Opt-in validation only. The additional completion boundary disambiguates
+        // commit work from the following draft on both backends.
+        static const bool profile = std::getenv("SF_STEP_TRACE") != nullptr;
+        const auto mark = [&] { return profile ? Clock::now() : Clock::time_point{}; };
+        const auto step_start = Clock::now();
 
+#ifdef SF_DIRECT
+        const unsigned slot = step_++ % 4;
+        if (gpu::wait_ticket(retired_[slot]) != cudaSuccess) {
+            for (auto* st : batch) {
+                st->res.ok = false;
+                st->res.error_message = "Decode control retirement failed";
+                st->res.finish_reason = "error";
+                retire_slot(*st);
+            }
+            return;
+        }
+        Binding binding(*this, slot);
+        auto* h_sample_params_ = controls_[slot].params;
+        auto* d_sample_params_ = device_controls_[slot].params;
+        auto* h_penalty_hist_ = controls_[slot].penalties;
+        auto* d_penalty_hist_ = device_controls_[slot].penalties;
+#endif
         // Parity tests can select a drafter per request without a model reload.
         // The _tc suffix pads the reference path to at least eight rows.
         int force_min_bucket = 1;
@@ -1773,6 +2082,8 @@ struct Engine::Impl {
             bool suffix = false;
             bool neural = false;
             bool compact = false;
+            int mtp_depth = 0;
+            bool steer = false;
         } proposals[kMaxTreeNodes]{};
         DraftShape shape{0, std::min(kDfBlockSize, per_slot_budget), 0};
 
@@ -1786,7 +2097,7 @@ struct Engine::Impl {
             int slot_b = std::max(1, eff_budget);
             if (!scoring) (void)parse_req_spec_tag(st.req.session_id, slot_mode, slot_b);
             needs_df2_history[i] = slot_b > 1 &&
-                (slot_mode == DrafterMode::Hybrid || slot_mode == DrafterMode::DFlash2 || slot_mode == DrafterMode::Mtp);
+                (slot_mode == DrafterMode::Hybrid || slot_mode == DrafterMode::DFlash2);
             slot_b = std::min({slot_b, per_slot_budget, rem_gen});
             const bool slot_df2 = C <= draft_limit && weights_.dflash2.loaded && needs_df2_history[i];
             bool slot_sfx = use_suffix &&
@@ -1803,6 +2114,14 @@ struct Engine::Impl {
                 st.suffix_ready = true;
             }
 
+            if (C == 1 && spec_enabled) {
+                if (!st.req.sam_literals) st.req.sam_literals = default_sam_literals_;
+                if (!st.edits) {
+                    st.edits = std::make_unique<EditState>();
+                    const size_t n = st.suffix.size();
+                    st.edits->start = st.edits->indexed = n - std::min<size_t>(n, 8192);
+                }
+            }
             // In multi-stream batches (C >= 2), only expand Suffix tokens on high-certainty Order-6/12 matches
             // so general prose stays in compact M = C Tensor Core buckets without wasted MoE DRAM traffic!
             if (C >= 2 && slot_sfx && slot_b > 1 && st.req.prediction_tokens.empty() &&
@@ -1814,11 +2133,21 @@ struct Engine::Impl {
             }
 
             const int cap = std::min(slot_b - 1, std::clamp(cfg_.spec_max_chain, 1, kMaxSpecTreeNodes - 1));
-            if (slot_b <= 1 || (!slot_df2 && !slot_sfx) || rem_gen <= 0 ||
+            // A long verified edit can use the chain limit without also
+            // increasing the neural search budget or multi-slot row quota.
+            const int copy_cap = C == 1 && slot_mode == DrafterMode::Hybrid && slot_b > kDfBlockSize
+                ? std::min({cfg_.spec_max_chain, kMaxSpecTreeNodes - 1, rem_gen - 1,
+                            cfg_.max_context - st.committed_len - 4})
+                : cap;
+            if (slot_mode == DrafterMode::Mtp && mtp_.enabled()) {
+                st.step_plan = TreePlanner::build_single_token(st.pending_anchor, st.committed_len);
+                proposals[i].mtp_depth = std::max(0, std::min({
+                    mtp_depth_, cap, cfg_.max_context - st.committed_len - 2}));
+            } else if (slot_b <= 1 || (!slot_df2 && !slot_sfx) || rem_gen <= 0 ||
                 st.committed_len + slot_b + 2 >= cfg_.max_context) {
                 st.step_plan = TreePlanner::build_single_token(st.pending_anchor, st.committed_len);
             } else if (slot_sfx && (C == 1 || !st.req.prediction_tokens.empty() || st.edits) &&
-                       st.req.sampling.temperature <= 0.25f && propose_edit(st, cap, copy_offered[i])) {
+                       st.req.sampling.temperature <= 0.25f && propose_edit(st, copy_cap, copy_offered[i])) {
                 // The same target forward and exact walk below verify every
                 // copy, substitution and skeleton proposal.
             } else {
@@ -1836,10 +2165,20 @@ struct Engine::Impl {
                 }
 
                 auto& plan = proposals[i];
-                plan.budget = slot_b;
+                plan.budget = skip_df2_for_sfx_lockon ? std::max(slot_b, std::min(24, copy_cap + 1)) : slot_b;
                 plan.suffix = slot_sfx;
                 plan.neural = slot_df2 && !skip_df2_for_sfx_lockon;
                 if (plan.neural) {
+                    if (C == 1 && slot_mode == DrafterMode::Hybrid) {
+                        plan.steer = steering_ && shape.width == kDfBlockSize;
+                        if (long_mode_ && (long_mode_ == 2 || st.try_long) && rem_gen >= kDfMaxBlockSize &&
+                            slot_b > kDfBlockSize && cfg_.spec_max_chain >= kDfMaxBlockSize - 1 &&
+                            cfg_.max_context - st.committed_len >= kDfMaxBlockSize + 3 &&
+                            st.req.sampling.temperature <= 0.f) {
+                            shape.width = kDfMaxBlockSize;
+                            plan.budget = std::max(plan.budget, shape.width);
+                        }
+                    }
                     plan.compact = compact_draft(st);
                     shape.compact += plan.compact;
                     ++shape.count;
@@ -1847,7 +2186,9 @@ struct Engine::Impl {
             }
         }
 
+        const auto draft_start = mark();
         if (shape.count) {
+            shape = draft_shape(shape.count, shape.width, shape.compact, C == 1 && proposals[0].steer);
             // Cluster by vocabulary coverage without reordering the verifier.
             // Each slot's convolution starts at a fresh anchor.
             auto& in = *gpu_buf_.h_draft;
@@ -1856,18 +2197,62 @@ struct Engine::Impl {
             for (int i = 0; i < C; ++i) {
                 auto& plan = proposals[i];
                 if (!plan.neural) continue;
-                const auto& st = *batch[i];
+                auto& st = *batch[i];
                 const int j = plan.draft_index = plan.compact ? common++ : full++;
                 in.tokens[j * shape.width] = st.pending_anchor;
                 in.positions[j] = st.committed_len;
                 in.slots[j] = st.slot_id;
+                const auto& vocab = weights_.draft_vocab;
+                if (vocab.enabled()) {
+                    st.draft_context.fill(vocab, st.seq_tokens, st.pending_anchor, in.context[j]);
+                    if (!plan.compact) {
+                        // Keep the underlying ring intact for later tier changes.
+                        for (auto& id : in.context[j])
+                            if (vocab.in_second_tier(id)) id = -1;
+                    }
+                }
             }
             // Never feed the planner a previous batch's mapped output.
             if (!run_df2_batch(shape)) {
-                for (int i = 0; i < C; ++i) proposals[i].neural = false;
+                for (int i = 0; i < C; ++i) proposals[i].neural = proposals[i].steer = false;
+            } else if (shape.mtp_quarters) {
+                ++batch[0]->res.mtp_proposed;
             }
         }
 
+        if (mtp_.enabled()) {
+            for (int i = 0; i < C; ++i) {
+                auto& plan = proposals[i];
+                if (plan.mtp_depth <= 0) continue;
+                auto& st = *batch[i];
+                int32_t context[kDraftContextRows];
+                std::fill_n(context, kDraftContextRows, -1);
+                const auto& vocab = weights_.draft_vocab;
+                if (vocab.enabled()) {
+                    st.draft_context.fill(vocab, st.seq_tokens, st.pending_anchor, context);
+                    for (auto& id : context) if (vocab.in_second_tier(id)) id = -1;
+                }
+                NativeMtp::Prediction pred;
+                if (!mtp_.propose(st.slot_id, st.committed_len, st.pending_anchor, plan.mtp_depth,
+                                  context, pred)) {
+                    for (auto* seq : batch) {
+                        seq->res.ok = false;
+                        seq->res.error_message = "Native MTP proposal failed";
+                        seq->res.finish_reason = "error";
+                        retire_slot(*seq);
+                    }
+                    return;
+                }
+                st.res.mtp_proposed += plan.mtp_depth;
+                auto& tree = st.step_plan;
+                for (int j = 0; j < plan.mtp_depth; ++j) {
+                    if (!TreePlanner::extend_chain(tree, pred.tokens[j])) break;
+                    tree.source[j + 1] = TokenSource::Mtp;
+                }
+            }
+        }
+
+        const auto draft_end = mark();
         for (int i = 0; i < C; ++i) {
             auto& st = *batch[i];
             const auto& plan = proposals[i];
@@ -1877,8 +2262,9 @@ struct Engine::Impl {
                 const int cap = std::min(slot_b - 1, std::clamp(cfg_.spec_max_chain, 1, kMaxSpecTreeNodes - 1));
                 DFlash2Lattice lat{};
                 if (plan.neural) {
-                    read_draft(lat, plan.draft_index * (shape.width - 1), shape.width - 1);
-                    if (C == 1) maybe_extend_draft(st, slot_b, rem_gen, lat);
+                    read_draft(lat, plan.draft_index * (shape.width - 1), shape.width - 1, shape.top_k);
+                    if (C == 1) lat.policy = tree_policy_;
+                    if (C == 1 && shape.width == kDfBlockSize) maybe_extend_draft(st, slot_b, rem_gen, lat);
                 }
                 SamplingParams proposal = st.req.sampling;
                 proposal.seed = st.effective_seed;
@@ -1892,10 +2278,16 @@ struct Engine::Impl {
                     plan.suffix ? &st.suffix : nullptr,
                     bucket_costs_,
                     plan.neural,
-                    st.neural.calibration_alpha());
+                    st.neural.calibration_alpha(),
+                    C == 1 && st.neural.obs_predicted > 0 ? st.neural.rate : -1.f,
+                    C == 1 && slot_b > kDfBlockSize
+                        ? std::min({cfg_.spec_max_chain + 1, rem_gen, cfg_.max_context - st.committed_len - 3})
+                        : 0);
                 if (plan.neural) {
                     neural_offered[i] = std::min(st.step_plan.primary_depth, kDfBlockSize - 1);
-                    extend_neural_plan(st, cap);
+                    extend_neural_plan(st, C == 1 && slot_b > kDfBlockSize
+                        ? std::min({cfg_.spec_max_chain, rem_gen - 1, kMaxSpecTreeNodes - 1,
+                                    cfg_.max_context - st.committed_len - 4}) : cap);
                 }
             }
 
@@ -1957,15 +2349,19 @@ struct Engine::Impl {
 
         // 2. Upload step metadata & launch 40-Layer Target CUDA Graph!
         const auto t_v0 = Clock::now();
+#ifndef SF_DIRECT
         cudaMemcpyAsync(gpu_buf_.d_meta, &hm, sizeof(hm), cudaMemcpyHostToDevice, stream_);
         cudaMemcpyAsync(gpu_buf_.d_past_lens, gpu_buf_.h_past_pinned,
                         static_cast<size_t>(total_slots_) * sizeof(int32_t),
                         cudaMemcpyHostToDevice, stream_);
 
+#endif
         prime_ple(hm.token_ids, hm.prev2_ids, total_rows);
         // Every live slot contributes at least one row. Equality excludes
         // every speculative child, independently of the padded graph bucket.
         const bool independent_roots = C >= 2 && C == total_rows;
+        const bool replay_root = !fuse_gdn_root(M_bucket, independent_roots);
+        const auto target_start = mark();
         run_target_forward_bucket(M_bucket, batch_needs_logits, independent_roots);
 
         // 3. If any slot uses stochastic sampling, penalties, or logprobs, run GPU Coupled Gumbel-Max!
@@ -2013,6 +2409,8 @@ struct Engine::Impl {
                     rp.slot_row0     = st.batch_row0;
                     rp.want_logprobs = sp.logprobs;
                     rp.active        = 1u;
+                    if (sp.transform)
+                        transform_row(st, gpu_buf_.d_logits + size_t(g)*kVocabSize, rp, &pl, m);
                 }
             }
             for (int g = total_rows; g < M_bucket; ++g) {
@@ -2020,6 +2418,7 @@ struct Engine::Impl {
                 h_sample_params_[g].active = 0u;
             }
 
+#ifndef SF_DIRECT
             cudaMemcpyAsync(d_sample_params_, h_sample_params_,
                             static_cast<size_t>(M_bucket) * sizeof(DeviceRowSampleParams),
                             cudaMemcpyHostToDevice, stream_);
@@ -2029,6 +2428,7 @@ struct Engine::Impl {
                                 cudaMemcpyHostToDevice, stream_);
             }
 
+#endif
             launch_coupled_gumbel_sample(
                 gpu_buf_.d_logits, M_bucket, kVocabSize,
                 d_sample_params_, gpu_buf_.d_meta->token_ids, d_penalty_hist_,
@@ -2043,9 +2443,19 @@ struct Engine::Impl {
             }
         }
 
-        cudaStreamSynchronize(stream_);
-        if (C == 1) {
-            bucket_costs_.observe_verify_ms(M_bucket, elapsed_ms(t_v0, Clock::now()));
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            for (auto* st : batch) {
+                st->res.ok = false;
+                st->res.error_message = "Target GPU submission failed";
+                st->res.finish_reason = "error";
+                retire_slot(*st);
+            }
+            return;
+        }
+        const auto target_end = mark();
+        if (C == 1 && !batch_needs_logits) {
+            bucket_costs_.observe_verify_ms(M_bucket, elapsed_ms(t_v0, Clock::now()),
+                                             total_rows, total_rows - 1 - batch[0]->step_plan.primary_depth);
         }
 
         // 4. Verify each slot's tree, coalesce all accepted-row commits, and deliver tokens!
@@ -2064,8 +2474,19 @@ struct Engine::Impl {
         for (int i = 0; i < C; ++i) {
             ActiveSlot& st         = *batch[static_cast<size_t>(i)];
             const SpecTreePlan& pl = st.step_plan;
-            const TreeVerifyOutcome out = TreePlanner::verify_tree_picks(
+            TreeVerifyOutcome out = TreePlanner::verify_tree_picks(
                 pl, gpu_buf_.h_out_tokens + st.batch_row0);
+            if (proposals[i].steer && out.num_accepted_tokens > 1 &&
+                out.emitted_sources[0] == TokenSource::DFlash) ++st.res.mtp_accepted;
+            if (proposals[i].neural) {
+                int hits = 0;
+                while (hits + 1 < out.num_accepted_tokens && out.emitted_sources[hits] == TokenSource::DFlash)
+                    ++hits;
+                st.try_long = hits >= kDfBlockSize - 1;
+                if (profile && C == 1)
+                    std::fprintf(stderr, "[sf-df] width=%d k=%d keep=%d steer=%d offered=%d hits=%d\n",
+                        shape.width, shape.top_k, shape.keep, shape.mtp_quarters, pl.primary_depth, hits);
+            }
             if (st.edits) {
                 // Learn substitutions only from a verified prefix and the
                 // subsequent correction. Rejected rows supply hints only.
@@ -2098,6 +2519,16 @@ struct Engine::Impl {
 
                 const DeviceRowLogprobOut* lp_ptr =
                     (batch_any_logprobs && st.req.sampling.logprobs >= 0) ? &h_sample_lps_[global_row] : nullptr;
+                int32_t forced = -1;
+                if (st.req.guard) forced = st.req.guard(st.res.output_tokens, st.req.max_new_tokens);
+                if (st.req.thinking && st.req.answer_now &&
+                    st.req.answer_now->load(std::memory_order_relaxed)) forced = kTokThinkEnd;
+                if (forced >= 0 && forced != out.emitted_tokens[k]) {
+                    out.emitted_tokens[k] = forced;
+                    out.emitted_sources[k] = TokenSource::Target;
+                    out.num_accepted_tokens = k + 1; // Descendants belong to the old path.
+                    lp_ptr = nullptr;
+                }
                 if (!deliver_emitted_token(st, out.emitted_tokens[k], out.emitted_sources[k], lp_ptr)) {
                     slot_alive = false;
                     break;
@@ -2109,6 +2540,17 @@ struct Engine::Impl {
                 static_cast<uint64_t>(n_keep), std::memory_order_relaxed);
 
             const int pre_len = st.committed_len;
+            if (mtp_.enabled() && n_keep &&
+#ifdef SF_DIRECT
+                !cfg_.hybrid_mtp &&
+#endif
+                !mtp_.commit(st.slot_id, pre_len, st.pending_anchor, gpu_buf_.d_R,
+                             gpu_buf_.h_accepted_pin + keep_off, out.emitted_tokens, n_keep)) {
+                st.res.ok = false;
+                st.res.finish_reason = "error";
+                st.res.error_message = "MTP accepted-path commit failed";
+                slot_alive = false;
+            }
 
             if (n_keep > 0) {
                 // Advance committed `seq_tokens`: row 0 committed `pending_anchor`, rows `1..n_keep-1`
@@ -2119,9 +2561,9 @@ struct Engine::Impl {
                 }
                 st.committed_len += n_keep;
                 st.pending_anchor = out.emitted_tokens[n_keep - 1];
-
-                // The suffix index includes the new pending anchor.
+#ifndef SF_DIRECT
                 if (st.suffix_ready) st.suffix.append(out.emitted_tokens, n_keep);
+#endif
             }
 
             cinfo[i].st         = &st;
@@ -2135,7 +2577,86 @@ struct Engine::Impl {
                                   (save_checkpoints || (slot_alive && needs_df2_history[i]));
         }
 
+        const auto commit_start = mark();
         if (total_keep > 0) {
+#ifdef SF_DIRECT
+            bool multi = false;
+            int draft_count = 0;
+            Df2CommitSlice parts[kMaxTreeNodes]{};
+            for (int i = 0; i < C; ++i) {
+                const auto& ci = cinfo[i];
+                controls_[slot].slices[i] = {ci.st->slot_id, ci.pre_len, ci.keep_off, ci.n_keep};
+                multi |= ci.n_keep > 1;
+                if (ci.commit_df2) {
+                    auto& part = parts[draft_count++];
+                    part.slot = ci.st->slot_id;
+                    part.pos0 = ci.pre_len;
+                    part.row_off = ci.keep_off;
+                    part.n_rows = ci.n_keep;
+                }
+            }
+            const bool tape_mtp = cfg_.hybrid_mtp;
+            const bool root_appended = tape_mtp && proposals[0].steer;
+            bool recorded = true;
+            auto emit = [&] {
+                kernels::launch_commit_batch(attn_pool_, gpu_buf_.d_ple_hist, gpu_buf_.d_ple_norm_out,
+                    gpu_buf_.d_accepted_idx, device_controls_[slot].slices, C, independent_roots, multi, stream_, replay_root);
+                if (tape_mtp) {
+                    recorded = mtp_.emit_commit(device_controls_[slot].slices, gpu_buf_.d_R,
+                        gpu_buf_.d_accepted_idx, gpu_buf_.d_meta->token_ids, total_keep, root_appended);
+                }
+                if (draft_count) {
+                    launch_gather_df2_commit_taps(gpu_buf_.d_df2_taps, gpu_buf_.d_accepted_idx,
+                        gpu_buf_.d_df2_commit_taps, total_keep, stream_);
+                    emit_dflash2_batched_commit_taps(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
+                        parts, draft_count, total_keep, gpu_buf_.d_df2_commit_taps, stream_, draft_count == C);
+                }
+            };
+            // When only some slots keep DF history the scalar slice arguments
+            // are dynamic, so those commits must use the eager path.
+            cudaGraphExec_t tape = nullptr;
+            static const bool combine = [] {
+                const char* v = std::getenv("SF_DIRECT_MERGE_COMMIT");
+                return v && std::strcmp(v, "1") == 0;
+            }();
+            if (cfg_.enable_cuda_graphs && (!draft_count || draft_count == C)) {
+                unsigned key = slot | (unsigned(C) << 2) | (unsigned(total_keep) << 9) |
+                    (unsigned(independent_roots) << 16) | (unsigned(multi) << 17) |
+                    (unsigned(bool(draft_count)) << 18) | (unsigned(root_appended) << 19) |
+                    (unsigned(replay_root) << 20);
+                auto [it, insert] = commits_.try_emplace(key, nullptr);
+                if (insert && cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+                    emit();
+                    cudaGraph_t graph = nullptr;
+                    if (cudaStreamEndCapture(stream_, &graph) == cudaSuccess && graph) {
+                        if (recorded) cudaGraphInstantiateWithFlags(&it->second, graph, 0);
+                        cudaGraphDestroy(graph);
+                    }
+                    if (!it->second) (void)cudaGetLastError();
+                }
+                tape = it->second;
+            }
+            cudaError_t submitted;
+            if (tape) {
+                submitted = gpu::launch_commit(tape, combine && C == 1 && draft_count, &retired_[slot]);
+            } else {
+                emit();
+                submitted = recorded ? gpu::kick(&retired_[slot]) : cudaErrorInvalidValue;
+            }
+            if (submitted == cudaSuccess && tape_mtp) {
+                for (int i = 0; i < C; ++i)
+                    mtp_.mark_committed(cinfo[i].st->slot_id, cinfo[i].st->committed_len);
+            }
+            if (submitted != cudaSuccess) {
+                for (int i=0; i<C; ++i) {
+                    auto& st = *cinfo[i].st;
+                    st.res.ok = false;
+                    st.res.error_message = "GPU state commit failed";
+                    st.res.finish_reason = "error";
+                    cinfo[i].slot_alive = false;
+                }
+            }
+#else
             // Single coalesced H2D upload of all accepted row indices across all `C` slots!
             cudaMemcpyAsync(gpu_buf_.d_accepted_idx, gpu_buf_.h_accepted_pin,
                             static_cast<size_t>(total_keep) * sizeof(int32_t),
@@ -2151,7 +2672,7 @@ struct Engine::Impl {
 
                 kernels::launch_attn_commit_accepted(
                     attn_pool_, ci.st->slot_id, ci.pre_len,
-                    slot_d_acc, nullptr, ci.n_keep, stream_, true, independent_roots);
+                    slot_d_acc, nullptr, ci.n_keep, stream_, !replay_root, independent_roots);
                 kernels::launch_ple_commit(
                     gpu_buf_.d_ple_hist, ci.st->slot_id, gpu_buf_.d_ple_norm_out,
                     slot_d_acc, nullptr, ci.n_keep, stream_);
@@ -2183,8 +2704,40 @@ struct Engine::Impl {
                         gpu_buf_.d_df2_commit_taps, stream_, n_df_slices == C);
                 }
             }
+#endif
         }
 
+#ifdef SF_DIRECT
+        // Token callbacks can stop a request and determine n_keep. Only
+        // update suffix indices after the exact commit has been submitted.
+        for (int i=0; i<C; ++i) {
+            const auto& ci = cinfo[i];
+            auto& st = *ci.st;
+            if (!st.suffix_ready || !ci.n_keep) continue;
+            if (ci.n_keep > 1)
+                st.suffix.append(st.seq_tokens.data() + ci.pre_len + 1, ci.n_keep-1);
+            st.suffix.append(&st.pending_anchor, 1);
+        }
+#endif
+
+        {
+            const auto submitted = Clock::now();
+            std::lock_guard lock(telemetry_mu_);
+            if (decode_trace_.size() == 256) decode_trace_.pop_front();
+            decode_trace_.push_back({
+                std::chrono::duration_cast<std::chrono::microseconds>(submitted.time_since_epoch()).count(),
+                C, in_flight_.load(std::memory_order_relaxed), total_rows, M_bucket, total_keep,
+                elapsed_ms(step_start, submitted)});
+        }
+        if (profile) {
+            cudaStreamSynchronize(stream_);
+            const auto stop = Clock::now();
+            std::fprintf(stderr, "[sf-step] %d %d %d %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n",
+                         C, M_bucket, total_keep, elapsed_ms(step_start, draft_start),
+                         elapsed_ms(draft_start, draft_end), elapsed_ms(draft_end, t_v0),
+                         elapsed_ms(t_v0, target_start), elapsed_ms(target_start, target_end),
+                         elapsed_ms(target_end, commit_start), elapsed_ms(commit_start, stop));
+        }
         // Commits and subsequent work share the stream. Overlap planning
         // until retirement or prefill reuses the pinned accepted-row buffer.
         // The verify fence always precedes the next decode write to this buffer.
@@ -2226,12 +2779,23 @@ struct Engine::Impl {
                 static_cast<double>(st.res.draft_accepted) / static_cast<double>(st.res.draft_depth_offered);
         }
 
+        // This explicitly enabled parity diagnostic exposes generated token IDs.
+        // Never enable it for end-user traffic.
+        static const bool trace_ids = std::getenv("SF_TRACE_TOKEN_IDS") != nullptr;
+        if (trace_ids) {
+            uint64_t key = 14695981039346656037ULL;
+            for (int id : st.req.prompt_tokens) key = (key ^ unsigned(id)) * 1099511628211ULL;
+            std::string line = "[sf-ids] " + std::to_string(key);
+            for (int id : st.res.output_tokens) line += " " + std::to_string(id);
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
+
         // Save completed conversation history into `SessionSuffixPool` & `PrefixCheckpointCache`
         if (st.res.ok && !st.seq_tokens.empty()) {
             if (st.suffix_ready && st.suffix.size() <= 131072)
                 suffix_pool_.checkin(st.req.session_id, st.suffix);
 
-            if (cfg_.enable_prefix_cache && prefix_cache_.enabled() &&
+            if (st.req.images.empty() && cfg_.enable_prefix_cache && prefix_cache_.enabled() &&
                 st.committed_len >= 16 && st.committed_len > st.res.prompt_tokens) {
                 prefix_cache_.save_checkpoint(
                     st.req.session_id, st.seq_tokens.data(), st.committed_len,
@@ -2240,6 +2804,7 @@ struct Engine::Impl {
             }
         }
 
+        if (mtp_.enabled()) mtp_.end_slot(st.slot_id);
         // Release slot's physical KV pages beyond floor
         kernels::attn_slot_reset(attn_pool_, st.slot_id, stream_);
 
@@ -2279,6 +2844,8 @@ struct Engine::Impl {
         st.suffix_ready = false;
         st.edits.reset();
         st.neural = {};
+        st.try_long = false;
+        st.draft_context.reset();
         st.seq_tokens.clear();
         st.committed_len = 0;
 
@@ -2619,6 +3186,7 @@ EngineStats Engine::stats() const {
         std::lock_guard<std::mutex> tlock(impl_->telemetry_mu_);
         s.history_tok_s.assign(impl_->history_tok_s_.begin(), impl_->history_tok_s_.end());
         s.recent_requests.assign(impl_->recent_requests_.begin(), impl_->recent_requests_.end());
+        s.decode_trace.assign(impl_->decode_trace_.begin(), impl_->decode_trace_.end());
     }
     return s;
 }

@@ -50,8 +50,8 @@ void test_edit_drafters() {
     assert(sf::fenced_edit_draft("Rename 'x' to 'y'\n```py\nxx = 1\n```").empty());
 
     sf::CopyPredictionDrafter copy;
-    std::vector<int32_t> source(96);
-    for (int i = 0; i < 96; ++i) source[i] = 10 + i;
+    std::vector<int32_t> source(192);
+    for (int i = 0; i < 192; ++i) source[i] = 10 + i;
     const int32_t anchor = source[3];
     copy.add_source_tokens(source.data(), source.size());
     copy.set_prediction({anchor, 9, sf::kVocabSize}, anchor);
@@ -66,13 +66,19 @@ void test_edit_drafters() {
 
     // A full hit widens even when the verifier contributed a bonus token.
     int cursor = 4;
-    for (int width : {8, 16, 31}) {
+    for (int width : {8, 16, 32, 63}) {
         auto chain = copy.propose_copy(source.data(), cursor);
         assert(int(chain.size()) == width && chain[0] == source[cursor]);
         const auto pl = TreePlanner::build_copy_chain(source[cursor - 1], 111, chain);
         assert(pl.num_nodes == width + 1 && pl.max_depth == width);
         assert(pl.positions[width] == 111 + width && pl.active_row[width]);
-        assert(pl.tree_anc_mask[width] == (1ULL << (width + 1)) - 1);
+        for (int i = 0; i <= width; ++i)
+            assert(pl.tree_anc_mask[i] == sf::prefix_mask64(i + 1));
+        if (width == 32) assert(pl.bucket_m == 48);
+        if (width == 63) assert(pl.bucket_m == 64 && pl.tree_anc_mask[63] == ~0ULL);
+        sf::AdaptiveBucketCosts costs;
+        costs.observe_verify_ms(pl.bucket_m, 50, width + 1, 0);
+        assert(costs.legacy_ms(pl.bucket_m) > 0 && costs.verify_cost_ms(pl.bucket_m) > 0);
         for (int stop = 0; stop <= width; ++stop) {
             int32_t picks[sf::kMaxSpecTreeNodes]{};
             std::copy_n(chain.data(), stop, picks);
@@ -85,7 +91,7 @@ void test_edit_drafters() {
         cursor += width + 1;
     }
     assert(TreePlanner::build_copy_chain(1, 0, {2, -1}).num_nodes == 1);
-    assert(TreePlanner::build_copy_chain(1, 0, std::vector<int32_t>(32, 1)).num_nodes == 1);
+    assert(TreePlanner::build_copy_chain(1, 0, std::vector<int32_t>(64, 1)).num_nodes == 1);
 
     // Learn a one-token correction after four hits, resume at the next
     // source token, and apply it to a later occurrence of the identifier.
@@ -114,6 +120,8 @@ void test_edit_drafters() {
     literal[90] = literal[91] = literal[92] = 0;
     const int32_t text[] = {1, 90, 2, 90, 3, 4, 90, 5, 6, 92, 1, 91, 2, 91, 3};
     sam.append(text, 9, literal);
+    assert(sam.extend_chain(text, 9, literal, 63, text + 9, 6) ==
+           std::vector<int32_t>({4, 91, 5, 6}));
     sam.append(text, std::size(text), literal);
     const auto chain = sam.extend_chain(text, std::size(text), literal, 31);
     assert(chain == std::vector<int32_t>({4, 91, 5, 6}));
@@ -121,6 +129,11 @@ void test_edit_drafters() {
     sf::TargetLogitRecycler hints;
     hints.record(3, 4, 42);
     assert(hints.lookup(3, 4) == 42 && hints.lookup(2, 4) < 0);
+    // Different keys with the same high 13 hash bits coexist.
+    int colliding = 5;
+    while (((uint32_t(colliding) * 0x85ebca6bu) >> 19) != ((4u * 0x85ebca6bu) >> 19)) ++colliding;
+    hints.record(3, colliding, 43);
+    assert(hints.lookup(3, 4) == 42 && hints.lookup(3, colliding) == 43);
     auto plan = TreePlanner::build_copy_chain(3, 10, {4});
     assert(TreePlanner::extend_chain(plan, hints.lookup(3, 4)));
     const int32_t picks[] = {4, 43, 44};
@@ -180,6 +193,26 @@ void test_suffix_automaton() {
     assert(ng >= 6);
     assert(match_len >= 4);
     assert(grafted[0] == 100 && grafted[1] == 101);
+    {
+        sf::SuffixAutomaton unique;
+        const int32_t history[] = {8, 1, 2, 3, 4, 9, 10, 11};
+        const int32_t tentative[] = {1, 2, 3, 4};
+        bool single = false;
+        unique.sync(history, 8);
+        assert(unique.propose_after(tentative, 4, 2, grafted, &match_len, nullptr, &single) == 2);
+        assert(single && match_len == 4 && grafted[0] == 9);
+        unique.append(history, 8);
+        assert(unique.propose_after(tentative, 4, 2, grafted, &match_len, nullptr, &single) == 2);
+        assert(single && match_len == 4);
+        for (int j=2; j<6; ++j) unique.append(history,8);
+        assert(unique.propose_after(tentative,4,2,grafted,&match_len,nullptr,&single)==2 && single);
+        const int32_t conflict[]={2,3,4,99,1,2,3,4};
+        unique.propose_after(conflict,8,2,grafted,&match_len,nullptr,&single);
+        assert(!single);
+        unique.append(conflict,4);
+        unique.propose_after(tentative,4,2,grafted,&match_len,nullptr,&single);
+        assert(!single);
+    }
 
     std::printf("[PASS] SuffixAutomaton (multi-order, O(1) cursor, 2-branch, propose_after)\n");
 }
@@ -221,6 +254,12 @@ void test_tree_planner() {
     sf::SamplingParams sp{};
     sp.temperature = 0.0f;
     sf::AdaptiveBucketCosts costs{};
+    for (int b : sf::kCanonicalGraphBuckets) assert(sf::next_graph_bucket(b) == b);
+    assert(costs.prefix_ms(8, 7, 0) < costs.prefix_ms(8, 8, 0));
+    assert(costs.prefix_ms(6, 6, 0) < costs.prefix_ms(6, 6, 2));
+    auto learned = costs;
+    learned.observe_verify_ms(5, 15.0, 5, 0);
+    assert(learned.verify_cost_ms(5) < costs.verify_cost_ms(5));
 
     // The six likely alternatives cover only 60% of the vocabulary mass.
     // A verifier must still reject a target outside this shortlist.
@@ -249,7 +288,7 @@ void test_tree_planner() {
     // confident prefix followed by uniformly weak proposals.
     {
         using Planner = sf::TreePlanner;
-        static_assert(Planner::suffix_skip_threshold(24, 24, 0.0f) == 16);
+        static_assert(Planner::suffix_skip_threshold(24, 24, 0.0f) == 8);
         static_assert(Planner::suffix_skip_threshold(8, 24, 0.0f) == 6);
         static_assert(Planner::suffix_skip_threshold(24, 4, 0.0f) == 6);
         static_assert(Planner::suffix_skip_threshold(24, 24, 0.2f) == 6);
@@ -268,9 +307,12 @@ void test_tree_planner() {
         };
         set_prefix(5);
         const auto masked = Planner::build_hybrid_tree(999, 100, 24, 32, sp, &joint, nullptr);
-        assert(masked.bucket_m == 8 && masked.num_nodes == 6 && masked.primary_depth == 5);
-        for (int i = masked.num_nodes; i < masked.bucket_m; ++i) {
-            assert(!masked.active_row[i] && masked.positions[i] == -1 && masked.parent_row[i] == -1);
+        assert(masked.bucket_m == 6 && masked.num_nodes == 6 && masked.primary_depth == 5);
+        set_prefix(6);
+        const auto padded = Planner::build_hybrid_tree(999, 100, 24, 32, sp, &joint, nullptr);
+        assert(padded.bucket_m == 8 && padded.num_nodes == 7);
+        for (int i = padded.num_nodes; i < padded.bucket_m; ++i) {
+            assert(!padded.active_row[i] && padded.positions[i] == -1 && padded.parent_row[i] == -1);
         }
 
         set_prefix(1);
@@ -289,6 +331,25 @@ void test_tree_planner() {
         sampled.top_k = 1;
         const auto legacy = Planner::build_hybrid_tree(999, 100, 24, 32, sampled, &joint, nullptr);
         assert(legacy.bucket_m == 4 && legacy.num_nodes == 4 && legacy.primary_depth == 3);
+    }
+
+    // A single 16-row pass has no predecessor reset after the seventh mask.
+    {
+        sf::DFlash2Lattice wide{};
+        wide.top_k = 32;
+        wide.num_positions = 15;
+        wide.has_pairs = wide.pairs_include_unary = true;
+        for (int p = 0; p < 15; ++p) {
+            for (int k = 0; k < 32; ++k) {
+                wide.cand_id[p][k] = 500 + p * 32 + k;
+                wide.cand_lp[p][k] = -3.466f;
+                for (int prev = 0; prev < 32; ++prev)
+                    wide.pairs[p][prev][k] = k == (p && !prev ? 0 : 31) ? 0.f : -20.f;
+            }
+        }
+        const auto plan = sf::TreePlanner::build_hybrid_tree(1, 0, 16, 32, sp, &wide, nullptr);
+        assert(plan.primary_depth == 15 && plan.num_nodes == 16);
+        for (int i = 1; i < 16; ++i) assert(plan.tokens[i] == 499 + i * 32);
     }
 
     // Two interleaved branches and a leaf at the root. The children
@@ -480,6 +541,51 @@ void test_tree_planner() {
             }
         }
         assert(common == 1 && neural && suffix);
+    }
+
+    // Seven probabilities of 0.62 give only 0.035 reach at the
+    // boundary. Repeated identical trigrams should still supply a tail.
+    {
+        sf::DFlash2Lattice one{};
+        one.has_pairs=one.pairs_include_unary=one.has_primary_path=true;
+        one.top_k=1;
+        one.num_positions=7;
+        for (int i=0; i<7; ++i) {
+            one.primary_ids[i]=101+i;
+            one.primary_conf[i]=0.62f;
+        }
+        sf::SuffixAutomaton index;
+        int32_t hist[]={105,106,107,201,202,203,204,205,206,88,
+                        105,106,107,201,202,203,204,205,206,99};
+        index.sync(hist,std::size(hist));
+        auto graft=sf::TreePlanner::build_hybrid_tree(99,19,12,24,sp,&one,&index,costs,true,1.f,0.9f,24);
+        assert(graft.num_nodes>8 && graft.tokens[8]==201 && graft.source[8]==sf::TokenSource::Suffix);
+        auto limited=sf::TreePlanner::build_hybrid_tree(99,19,12,8,sp,&one,&index,costs,true,1.f,0.9f,24);
+        assert(limited.num_nodes<=8);
+        // High-scoring early alternatives cannot exhaust the budget
+        // before a unanimous continuation on the spine is examined.
+        one.top_k=2;
+        for (int i=0; i<7; ++i) {
+            for (int k=0; k<2; ++k) {
+                one.cand_id[i][k]=one.primary_ids[i]+k*500;
+                one.cand_lp[i][k]=std::log(k==0?0.62f:0.38f);
+                for (int prev=0; prev<2; ++prev) one.pairs[i][prev][k]=one.cand_lp[i][k];
+            }
+        }
+        auto with_forks=sf::TreePlanner::build_hybrid_tree(99,19,12,24,sp,&one,&index,costs,true,1.f,0.9f,24);
+        assert(with_forks.num_nodes>8 && with_forks.tokens[8]==201);
+        // With poor recent acceptance the same match should leave
+        // room for the alternative first token.
+        auto weak=sf::TreePlanner::build_hybrid_tree(99,19,12,24,sp,&one,&index,costs,true,1.f,0.2f,24);
+        assert(weak.num_nodes<=8 && weak.num_nodes>=3);
+        // Replay orders subtrees for checkpoint reuse. The alternative
+        // may follow several children of the first token.
+        bool root_alternative=false;
+        for (int m=1; m<weak.num_nodes; ++m)
+            root_alternative |= weak.parent_row[m]==0 && weak.tokens[m]==601;
+        assert(root_alternative);
+        auto plain=sf::TreePlanner::build_hybrid_tree(99,19,12,24,sp,&one,nullptr,costs,true,1.f,0.9f,24);
+        assert(plain.num_nodes<=8);
     }
 
     // Verify Wave-4 Sparse-MoE Tree Discipline:

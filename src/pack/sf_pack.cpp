@@ -2,7 +2,8 @@
 
 #include "sf_pack.hpp"
 
-#include <cuda_runtime.h>
+#include "sf_gpu.hpp"
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -10,6 +11,9 @@
 
 #include <algorithm>
 #include <atomic>
+#ifdef SF_DIRECT
+#include <barrier>
+#endif
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -323,8 +327,8 @@ struct HotUploadRegion {
     const uint8_t* out_dev_ptr = nullptr;
 };
 
-// Batched work-stealing 20-thread ring-buffer pread() + cudaMemcpyAsync() into a single contiguous
-// 2-MiB-aligned cudaMalloc large-page GPU slab (~265 GB/s GPU read BW, <0.8s warm load for 22 GB, <0.4 GiB VmRSS!)
+// Both backends populate a single slab. Direct preads into the CPU alias.
+// The CUDA reference path uses a double-buffered upload per worker.
 bool alloc_and_upload_hot_regions(int fd, std::vector<HotUploadRegion>& regions,
                                   void*& out_slab_dev, size_t& out_slab_bytes, std::string& err) {
     out_slab_dev   = nullptr;
@@ -378,6 +382,127 @@ bool alloc_and_upload_hot_regions(int fd, std::vector<HotUploadRegion>& regions,
 
     const unsigned hw_threads = std::max<unsigned>(1u, std::thread::hardware_concurrency());
     const unsigned n_threads  = static_cast<unsigned>(std::min<size_t>({20ULL, static_cast<size_t>(hw_threads), jobs.size()}));
+#ifdef SF_DIRECT
+    auto read_job = [fd](const UploadJob& job, uint8_t* dst) {
+        for (size_t pos = 0; pos < job.len;) {
+            auto rc = ::pread(fd, dst + pos, job.len - pos, static_cast<off_t>(job.file_off + pos));
+            if (rc < 0 && errno == EINTR) continue;
+            if (rc <= 0) return false;
+            pos += size_t(rc);
+        }
+        return true;
+    };
+
+    // On 620.85.02 a CPU mapping of a 31 GiB RM object alone took over 4 s.
+    // The default Direct loader bounds the CPU mapping at 256 MiB. Each barrier
+    // both publishes a full half and retires the GPU's previous read of the
+    // other half. Keep participating after errors so no thread can be stranded.
+    const char* stage = std::getenv("SF_DIRECT_STAGE_WEIGHTS");
+    if ((!stage || std::strcmp(stage, "0") != 0) && total_bytes >= (256ULL << 20)) {
+        constexpr size_t width = 32;
+        constexpr size_t half = width * kChunkBytes;
+        std::barrier ready(n_threads + 1);
+        std::vector<std::jthread> workers;
+        workers.reserve(n_threads);
+        uint8_t* host = nullptr;
+        void* alias = nullptr;
+        if (cudaHostAlloc(&host, 2 * half, cudaHostAllocMapped) == cudaSuccess &&
+            cudaHostGetDevicePointer(&alias, host, 0) == cudaSuccess) {
+            std::atomic<bool> failed{false};
+            const size_t rounds = (jobs.size() + width - 1) / width;
+            auto worker = [&](size_t tid) {
+                ready.arrive_and_wait();
+                const size_t count = workers.size();
+                for (size_t b = 0; b < rounds; ++b) {
+                    for (size_t j = tid; j < width && b * width + j < jobs.size(); j += count) {
+                        if (failed.load(std::memory_order_relaxed)) break;
+                        if (!read_job(jobs[b * width + j], host + (b % 2) * half + j * kChunkBytes))
+                            failed.store(true);
+                    }
+                    ready.arrive_and_wait();
+                }
+            };
+            for (unsigned i = 0; i < n_threads; ++i) {
+                try {
+                    workers.emplace_back(worker, i);
+                } catch (...) {
+                    for (; i < n_threads; ++i) ready.arrive_and_drop();
+                    break;
+                }
+            }
+            if (workers.empty()) failed.store(true);
+            ready.arrive_and_wait();
+            uint64_t consumed = 0;
+            for (size_t b = 0; b < rounds; ++b) {
+                // Retire b-1 before the barrier lets readers refill it.
+                if (consumed && gpu::wait_ticket(consumed) != cudaSuccess) failed.store(true);
+                ready.arrive_and_wait();
+                if (failed.load()) continue;
+                const size_t end = std::min(jobs.size(), (b+1)*width);
+                for (size_t i = b*width; i < end;) {
+                    const auto& job = jobs[i];
+                    auto* src = static_cast<uint8_t*>(alias) + (b%2)*half + (i%width)*kChunkBytes;
+                    size_t bytes = job.len;
+                    ++i;
+                    while (i < end && jobs[i-1].len == kChunkBytes && jobs[i].dst_dev == job.dst_dev + bytes)
+                        bytes += jobs[i++].len;
+                    if (cudaMemcpyAsync(job.dst_dev, src, bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                        failed.store(true);
+                        break;
+                    }
+                }
+                if (gpu::kick(&consumed) != cudaSuccess) failed.store(true);
+            }
+            workers.clear();
+            if (cudaFreeHost(host) != cudaSuccess || failed.load()) {
+                cudaFree(d_slab);
+                err = "Staged weight upload failed";
+                return false;
+            }
+            out_slab_dev = d_slab;
+            out_slab_bytes = total_bytes;
+            return true;
+        }
+        if (host) cudaFreeHost(host);
+        (void)cudaGetLastError();
+    }
+
+    // Workers only access the CPU alias of a fresh slab. Published weight
+    // pointers are relative to the independently reserved GPU address.
+    if (auto* host = static_cast<uint8_t*>(gpu::upload_mapping(d_slab, total_bytes))) {
+        std::atomic<size_t> next{0};
+        std::atomic<bool> failed{false};
+        auto worker = [&] {
+            while (!failed.load(std::memory_order_relaxed)) {
+                size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= jobs.size()) break;
+                auto& job = jobs[i];
+                auto* dst = host + (job.dst_dev - static_cast<uint8_t*>(d_slab));
+                if (!read_job(job, dst)) failed.store(true);
+            }
+        };
+        {
+            std::vector<std::jthread> workers;
+            for (unsigned i = 1; i < n_threads; ++i) {
+                try { workers.emplace_back(worker); }
+                catch (const std::system_error&) { break; }
+            }
+            worker();
+        }
+        if (gpu::finish_upload(d_slab) != cudaSuccess) {
+            cudaFree(d_slab);
+            err = "Failed to unmap weight upload alias";
+            return false;
+        }
+        if (!failed.load()) {
+            out_slab_dev = d_slab;
+            out_slab_bytes = total_bytes;
+            return true;
+        }
+    } else {
+        (void)cudaGetLastError();
+    }
+#else
     const size_t pool_bytes   = static_cast<size_t>(n_threads) * 2ULL * static_cast<size_t>(kChunkBytes);
 
     void* h_pool = nullptr;
@@ -465,6 +590,7 @@ bool alloc_and_upload_hot_regions(int fd, std::vector<HotUploadRegion>& regions,
         (void)cudaGetLastError();
     }
 
+#endif
     // Fallback: synchronous cudaMemcpy from mmap
     for (const auto& reg : regions) {
         if (reg.bytes == 0) continue;
@@ -531,6 +657,9 @@ void BasaltPack::close() {
     reg_spans_.clear();
 
     if (mmap_base_ != nullptr && file_bytes_ > 0) {
+#ifdef SF_DIRECT
+        if (gpu_mapped_) gpu::file_mapping(mmap_base_, file_bytes_, false);
+#endif
         munmap(mmap_base_, static_cast<size_t>(file_bytes_));
     }
     mmap_base_  = nullptr;
@@ -743,6 +872,13 @@ bool BasaltPack::open(const std::string& path, std::string& err, const PackOpenO
                 return false;
             }
         }
+#ifdef SF_DIRECT
+        if (gpu::file_mapping(mmap_base_, file_bytes_, true) != cudaSuccess) {
+            err = "Failed to record GPU-readable pack";
+            close();
+            return false;
+        }
+#endif
         gpu_mapped_ = true;
     }
 
@@ -793,8 +929,7 @@ bool BasaltPack::open(const std::string& path, std::string& err, const PackOpenO
         }
 
         if (opts.map_to_gpu && (opts.promote_dense_to_device || opts.promote_experts_to_device)) {
-            // Batch ALL active hot sections into ONE single 2-MiB-aligned cudaMalloc large-page slab
-            // uploaded via 20-thread work-stealing ring-buffer pread + cudaMemcpyAsync (~265 GB/s GPU BW, <0.8s warm load!)
+            // Pack all promoted sections into a single 2 MiB-aligned slab.
             struct PendingRegion {
                 int      tag;       // 0 = gguf_hot, 1 = section index
                 size_t   sec_idx;
@@ -836,7 +971,11 @@ bool BasaltPack::open(const std::string& path, std::string& err, const PackOpenO
                 } else if (sec_gg && max_non_ple > 0 && max_non_ple <= ple_off && max_non_ple <= sec_gg->bytes) {
                     pending.push_back(PendingRegion{0, 0, sec_gg->file_offset, sec_gg->host_ptr, max_non_ple});
                 }
-                for (const char* sname : {"hc8", "dflash2"}) {
+                // A cold MTP root touches unrelated Q2 expert pages. Put its
+                // small dense and expert sections in the same large-page
+                // upload as the target only when the drafter was requested.
+                for (const char* sname : {"hc8", "dflash2", "mtp/dense", "mtp/experts"}) {
+                    if (!opts.include_mtp && std::string_view(sname).starts_with("mtp/")) continue;
                     auto it = section_idx_.find(sname);
                     if (it != section_idx_.end() && sections_[it->second].bytes > 0) {
                         const SectionView& sv = sections_[it->second];

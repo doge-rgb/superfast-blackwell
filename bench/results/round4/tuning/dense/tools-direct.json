@@ -1,0 +1,109 @@
+{
+  "checks": {
+    "endpoints": {
+      "passed": true,
+      "seconds": 0.007794400000420865
+    },
+    "messages": {
+      "passed": true,
+      "seconds": 0.5719204270008049
+    },
+    "messages_stream": {
+      "passed": true,
+      "seconds": 0.31992596100099036
+    },
+    "thinking": {
+      "passed": false,
+      "seconds": 0.3721821439994528,
+      "reason": "AssertionError No thinking block on auto tool request"
+    },
+    "parallel": {
+      "passed": true,
+      "seconds": 1.5349083529999916
+    },
+    "edit": {
+      "passed": true,
+      "seconds": 0.3376428540013876
+    },
+    "typed": {
+      "passed": true,
+      "seconds": 0.9309242939998512
+    },
+    "chat": {
+      "passed": true,
+      "seconds": 0.44853642099951685
+    },
+    "chat_stream": {
+      "passed": true,
+      "seconds": 0.2707291320002696
+    },
+    "responses": {
+      "passed": true,
+      "seconds": 0.28110491999905207
+    },
+    "apply_patch": {
+      "passed": true,
+      "seconds": 0.5466061910010467
+    },
+    "messages_read": {
+      "passed": true,
+      "seconds": 0.6700878770006966
+    },
+    "responses_read": {
+      "passed": true,
+      "seconds": 0.573744297000303
+    }
+  },
+  "metadata": {
+    "backend": "direct",
+    "binary_sha256": "8c2b623ab0f5d0ed392a441d3b23cf3f8405eb9bc7140e6cb911d6ef52b7e74e",
+    "server_args": [
+      "--alias",
+      "qwen4-35b-a3b",
+      "--kv",
+      "int8",
+      "--max-context",
+      "1048576",
+      "--kv-pool-tokens",
+      "1048576",
+      "--max-running",
+      "64",
+      "--drafter",
+      "hybrid",
+      "--spec",
+      "12",
+      "--spec-chain",
+      "31",
+      "--no-two-block-df",
+      "--vram-reserve-mib",
+      "24576",
+      "--fit-max-tokens"
+    ],
+    "started_utc": "2026-12-28T08:40:44Z",
+    "switches": {
+      "SF_DENSE_CACHE": "1"
+    },
+    "health_s": 1.9367351879991475,
+    "health": {
+      "status": "ok",
+      "service": "superfast",
+      "loaded": true,
+      "model": "qwen4-35b-a3b",
+      "architecture": "qwen4exp",
+      "vocab_size": 248320,
+      "max_context": 1048576,
+      "kv_capacity_tokens": 1077248,
+      "kv_pages_total": 16832,
+      "max_running": 64,
+      "in_flight": 0
+    },
+    "libs": [
+      "/usr/lib/ld-linux-aarch64.so.1",
+      "/usr/lib/libc.so.6",
+      "/usr/lib/libgcc_s.so.1",
+      "/usr/lib/libm.so.6",
+      "/usr/lib/libstdc++.so.6.0.35"
+    ]
+  },
+  "scope": "11 archived HTTP cases and 2 loopback file-read equivalents, no external agent CLIs"
+}

@@ -5,6 +5,7 @@
 // ============================================================================
 
 #include "sf_pdl.cuh"
+#include "sf_df_commit.cuh"
 #include "sf_attn_internal.cuh"
 
 #include <cfloat>
@@ -23,7 +24,7 @@ namespace {
 //      ring cell `(pos % kDfRingCap)`.
 //    Grid = (M, kDfKvHeads = 2), Block = 128 threads (1 thread per head_dim).
 // ----------------------------------------------------------------------------
-__global__ void __launch_bounds__(128) df_kv_commit_kernel(
+__device__ __forceinline__ void df_commit_head(
     AttnPoolDeviceView pv,
     int df_layer_idx,
     int slot,
@@ -84,6 +85,44 @@ __global__ void __launch_bounds__(128) df_kv_commit_kernel(
          d);
     pv.d_df_k_ring[ring_off] = f32_to_fp16_bits(k_rot);
     pv.d_df_v_ring[ring_off] = f32_to_fp16_bits(vx);
+}
+
+__global__ void __launch_bounds__(128) df_kv_commit_kernel(
+    AttnPoolDeviceView pv,
+    int df_layer_idx,
+    int slot,
+    int pos0_host,
+    const int32_t* __restrict__ d_pos0,
+    int M,
+    const uint16_t* __restrict__ k_norm_bf16,
+    const float* __restrict__ d_k_ctx, // [M, 2, 128]
+    const float* __restrict__ d_v_ctx,
+    const int32_t* d_accepted, const int32_t* d_slots, const int32_t* d_positions
+) {
+    df_commit_head(pv, df_layer_idx, slot, pos0_host, d_pos0, M, k_norm_bf16,
+                   d_k_ctx, d_v_ctx, d_accepted, d_slots, d_positions);
+}
+
+struct DfKvNorms {
+    const uint16_t* layers[kDfLayers];
+};
+static_assert(sizeof(DfKvNorms) == 40 && alignof(DfKvNorms) == 8);
+
+__global__ void __launch_bounds__(128) df_kv_commit5_kernel(
+    AttnPoolDeviceView pv, DfKvNorms norms, int slot, int pos0, int M,
+    const float* __restrict__ k, const float* __restrict__ v,
+    const int32_t* accepted, const int32_t* slots, const int32_t* positions
+) {
+    const int layer = blockIdx.z;
+    const int offset = layer * M * kDfKvHeads * kDfHeadDim;
+    // Use constant offsets into cbuf0. Indexing a pointer array directly
+    // causes ptxas to materialize it in 40 bytes of per-thread stack.
+    const uint16_t* norm = nullptr;
+    #pragma unroll
+    for (int l = 0; l < kDfLayers; ++l)
+        if (layer == l) norm = norms.layers[l];
+    df_commit_head(pv, layer, slot, pos0, nullptr, M, norm,
+                   k + offset, v + offset, accepted, slots, positions);
 }
 
 // ----------------------------------------------------------------------------
@@ -391,6 +430,17 @@ void launch_df_kv_commit(
     const dim3 grid(static_cast<unsigned>(M), static_cast<unsigned>(kDfKvHeads));
     launch_pdl(grid, kDfHeadDim, stream, df_kv_commit_kernel,
         pool->view, df_layer_idx, slot, pos0, d_pos0, M, w.k_norm_bf16, d_k_ctx, d_v_ctx, d_accepted, d_slots, d_positions);
+}
+
+void launch_df_kv_commit5(const DFlash2Weights& df, AttnStatePool* pool, int slot, int pos0, int rows,
+                          const float* k, const float* v, cudaStream_t stream,
+                          const int32_t* accepted, const int32_t* slots, const int32_t* positions) {
+    if (!pool || rows <= 0 || rows > 16 || !k || !v) return;
+    if (accepted ? (!slots || !positions) : (slot < 0 || slot >= pool->cfg.max_slots)) return;
+    DfKvNorms norms{};
+    for (int l = 0; l < kDfLayers; ++l) norms.layers[l] = df.layers[l].k_norm_bf16;
+    launch_pdl(dim3(rows, kDfKvHeads, kDfLayers), kDfHeadDim, stream, df_kv_commit5_kernel,
+               pool->view, norms, slot, pos0, rows, k, v, accepted, slots, positions);
 }
 
 void launch_df_draft_attn(

@@ -1,0 +1,75 @@
+{
+  "backend": "direct",
+  "binary_sha256": "61f017840218e8a57f383ba4926a58125062b19914d44f16fd4e72b87e11e5eb",
+  "server_args": [
+    "--alias",
+    "qwen4-35b-a3b",
+    "--kv",
+    "int8",
+    "--max-context",
+    "1048576",
+    "--kv-pool-tokens",
+    "1048576",
+    "--max-running",
+    "64",
+    "--drafter",
+    "hybrid",
+    "--spec",
+    "20",
+    "--spec-chain",
+    "31",
+    "--no-two-block-df",
+    "--vram-reserve-mib",
+    "24576",
+    "--fit-max-tokens"
+  ],
+  "started_utc": "2026-12-28T09:40:06Z",
+  "switches": {},
+  "health_s": 1.9949333619988465,
+  "health": {
+    "status": "ok",
+    "paused": false,
+    "loading": false,
+    "service": "superfast",
+    "loaded": true,
+    "model": "qwen4-35b-a3b",
+    "architecture": "qwen4exp",
+    "vocab_size": 248320,
+    "max_context": 1048576,
+    "kv_capacity_tokens": 1077248,
+    "kv_pages_total": 16832,
+    "max_running": 64,
+    "in_flight": 0
+  },
+  "libs": [
+    "/usr/lib/ld-linux-aarch64.so.1",
+    "/usr/lib/libc.so.6",
+    "/usr/lib/libgcc_s.so.1",
+    "/usr/lib/libm.so.6",
+    "/usr/lib/libstdc++.so.6.0.35",
+    "/usr/lib/libz.so.1.4"
+  ],
+  "peaks": {
+    "rss_gib": 56.49623107910156,
+    "gpu_gib": 56.091796875,
+    "uma_delta_gib": 55.953941345214844
+  },
+  "tag": "m5-1227-1448",
+  "pairings": {
+    "cuda_8d73939": {
+      "request_sha256_matches": 32,
+      "prompt_tokens_matches": 32,
+      "exact_output_matches": 0
+    },
+    "q8_e0869b1": {
+      "request_sha256_matches": 32,
+      "prompt_tokens_matches": 32,
+      "exact_output_matches": 0
+    },
+    "bf16_a7a6226": {
+      "request_sha256_matches": 32,
+      "prompt_tokens_matches": 32,
+      "exact_output_matches": 0
+    }
+  }
+}

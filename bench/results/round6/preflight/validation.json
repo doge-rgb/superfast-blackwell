@@ -1,0 +1,173 @@
+{
+  "arch": "sm_121a",
+  "image_sha256": "8f5c813d8ab243b1dd9d4c9a0940423f49abe671853d6d002c35e8af451b6f91",
+  "image_bytes": 3395840,
+  "entries": 270,
+  "arguments": 2003,
+  "resources": {
+    "q6_stream_kernel<16,2>": {
+      "regs": 123,
+      "smem": 0,
+      "size": 11008
+    },
+    "q6_stream_kernel<16,1>": {
+      "regs": 96,
+      "smem": 0,
+      "size": 9088
+    },
+    "q6_stream_kernel<8,2>": {
+      "regs": 123,
+      "smem": 0,
+      "size": 11008
+    },
+    "q6_stream_kernel<8,1>": {
+      "regs": 96,
+      "smem": 0,
+      "size": 9088
+    },
+    "hc_up_from_split_kernel<2>": {
+      "regs": 96,
+      "smem": 42048,
+      "size": 27136
+    },
+    "hc_up_from_split_kernel<1>": {
+      "regs": 80,
+      "smem": 37920,
+      "size": 22656
+    },
+    "hc8_down_tc_splitk8_kernel<2,false,true>": {
+      "regs": 120,
+      "smem": 34368,
+      "size": 6016
+    },
+    "hc8_down_tc_splitk8_kernel<2,false,false>": {
+      "regs": 111,
+      "smem": 34368,
+      "size": 9856
+    },
+    "hc8_down_tc_splitk8_kernel<2,true,false>": {
+      "regs": 100,
+      "smem": 50176,
+      "size": 13568
+    },
+    "hc8_down_tc_splitk8_kernel<1,true,false>": {
+      "regs": 84,
+      "smem": 33792,
+      "size": 11904
+    },
+    "bf16_router_kernel<256>": {
+      "regs": 155,
+      "smem": 33792,
+      "size": 22912
+    },
+    "bf16_router_kernel<512>": {
+      "regs": 87,
+      "smem": 33792,
+      "size": 25344
+    }
+  },
+  "artifacts": {
+    "superfast": {
+      "sha256": "8174a57da0ef1d425c6fa6c444473bd318ee7b5c6b1a45057b6b0337ed49785e",
+      "needed": [
+        "libz.so.1",
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "superfast-bench": {
+      "sha256": "0b650d69fecdfd62501e2c1d61150196538583464914b4951e4765e19d3a7e95",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_direct": {
+      "sha256": "02e227a661017bdc1d48c77aca41d8b96cd8567f01cd287b3f31c3593425aaaf",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_pack": {
+      "sha256": "1c94954e653e1066d7ca9071043b6b888dfaef9f403797af77281217c2490cbc",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_tokenizer": {
+      "sha256": "fca4491af8aba32b4a4500b225f9db49cc474cfa96e26627be3ffd74d61cc853",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_tokenizer_http": {
+      "sha256": "20cb8860de39394846af01ffc46fbdd41962cd0f69dff7943c1dd880cd5378e8",
+      "needed": [
+        "libz.so.1",
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_gemm_gpu": {
+      "sha256": "f44a064f785c014c40ca842d79ec6a6aa0c64f80b84d81258c6791c22cbe5b87",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_attn_gpu": {
+      "sha256": "28a861ef92a38c6562a6042d710345242b2a8ac65742c3fba2ff074b6a053ba5",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_engine_spec_unit": {
+      "sha256": "00a4167e739cdd6abc5ebd4986553d79bb4b487784a75bebbe898d97cc52b490",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_engine": {
+      "sha256": "a8aeb4d4e012958a3eefef9d17c3733d61ff2a79d18590b6ad5993793149546b",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    }
+  }
+}

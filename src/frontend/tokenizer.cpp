@@ -16,6 +16,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <list>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -1145,6 +1148,184 @@ void Tokenizer::pretokenize_qwen4(const char* text, size_t size, std::vector<siz
     }
 }
 
+namespace {
+// Read only the GGUF metadata prefix. Neither the tensor directory nor the
+// potentially many GiB of weights are mapped by the standalone tokenizer.
+class GgufVocabulary {
+    std::ifstream input;
+    uint64_t remaining;
+    static constexpr uint64_t max_entries = 1u << 22;
+
+    void take(char* dst, uint64_t n) {
+        if (n > remaining || !input.read(dst, static_cast<std::streamsize>(n)))
+            throw std::runtime_error("truncated or oversized GGUF metadata");
+        remaining -= n;
+    }
+
+    template<class T> T scalar() {
+        T result;
+        take(reinterpret_cast<char*>(&result), sizeof result);
+        return result;
+    }
+
+    std::string string() {
+        const auto n = scalar<uint64_t>();
+        if (n > remaining || n > (16u << 20)) throw std::runtime_error("oversized GGUF string");
+        std::string out(n, '\0');
+        take(out.data(), n);
+        return out;
+    }
+
+    void skip(uint32_t type, uint64_t n) {
+        // UINT8, INT8, UINT16, INT16, UINT32, INT32, FLOAT32, BOOL,
+        // STRING, ARRAY, UINT64, INT64, FLOAT64
+        constexpr unsigned widths[]{1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+        if (type == 8) {
+            while (n--) (void)string();
+            return;
+        }
+        if (type >= std::size(widths) || !widths[type]) throw std::runtime_error("invalid GGUF value type");
+        const auto bytes = n * widths[type];
+        if (bytes > remaining || !input.seekg(static_cast<std::streamoff>(bytes), std::ios::cur))
+            throw std::runtime_error("invalid GGUF metadata size");
+        remaining -= bytes;
+    }
+
+public:
+    explicit GgufVocabulary(const std::string& path)
+        : input(path, std::ios::binary),
+          remaining(std::min<uint64_t>(std::filesystem::file_size(path), 256ull << 20)) {}
+
+    bool load(Tokenizer& out, std::string& error) {
+        if (scalar<uint32_t>() != 0x46554747u) throw std::runtime_error("expected GGUF magic");
+        auto version = scalar<uint32_t>();
+        if (version != 2 && version != 3) throw std::runtime_error("only GGUF v2/v3 are supported");
+        (void)scalar<uint64_t>();  // tensor count
+        const auto count = scalar<uint64_t>();
+        if (count > 65536) throw std::runtime_error("too many GGUF metadata fields");
+        std::string vocab = "{", types = "[", merges, pre, model;
+        uint64_t n_tokens = 0, n_types = 0;
+        for (uint64_t i = 0; i < count; ++i) {
+            const auto key = string();
+            auto type = scalar<uint32_t>();
+            if (key == "tokenizer.ggml.pre" || key == "tokenizer.ggml.model") {
+                if (type != 8) throw std::runtime_error("invalid GGUF tokenizer name");
+                (key == "tokenizer.ggml.pre" ? pre : model) = string();
+                continue;
+            }
+            if (type != 9) {
+                skip(type, 1);
+                continue;
+            }
+            type = scalar<uint32_t>();
+            auto n = scalar<uint64_t>();
+            if (n > max_entries) throw std::runtime_error("GGUF array too large");
+            if (key == "tokenizer.ggml.tokens") {
+                if (type != 8 || n_tokens || !n || n > (1u << 20)) throw std::runtime_error("invalid GGUF token array");
+                n_tokens = n;
+                for (uint64_t k = 0; k < n; ++k) {
+                    if (k) vocab.push_back(',');
+                    json::Value::append_escaped_string(vocab, string());
+                    vocab.push_back(':');
+                    vocab += std::to_string(k);
+                }
+            } else if (key == "tokenizer.ggml.token_type") {
+                if ((type != 4 && type != 5) || n_types || n > (1u << 20))
+                    throw std::runtime_error("invalid GGUF token types");
+                n_types = n;
+                for (uint64_t k = 0; k < n; ++k) {
+                    if (k) types.push_back(',');
+                    const int32_t kind = scalar<int32_t>();
+                    if (kind < 0 || kind > 6) throw std::runtime_error("unknown GGUF token type");
+                    types += std::to_string(kind);
+                }
+            } else if (key == "tokenizer.ggml.merges") {
+                if (type != 8 || !merges.empty()) throw std::runtime_error("invalid GGUF merge array");
+                for (uint64_t k = 0; k < n; ++k) {
+                    auto pair = string();
+                    if (pair.find_first_of("\r\n") != std::string::npos) throw std::runtime_error("invalid GGUF merge");
+                    merges += pair;
+                    merges.push_back('\n');
+                }
+            } else skip(type, n);
+        }
+        if (!n_tokens || (n_types && n_types != n_tokens)) throw std::runtime_error("missing or mismatched GGUF tokens");
+        if (!model.empty() && model != "gpt2") throw std::runtime_error("expected a GPT-2 byte-level BPE vocabulary");
+        if (pre == "qwen2") pre = "qwen35";
+        json::Value meta = json::Value::object();
+        meta.set("pre", pre);
+        vocab.push_back('}');
+        types.push_back(']');
+        return out.load_from_memory(vocab, merges, types, meta.dump(), error);
+    }
+};
+} // namespace
+
+bool Tokenizer::load_external(const std::string& path, std::string& error) {
+    namespace fs = std::filesystem;
+    error.clear();
+    try {
+        Tokenizer clean;
+        if (path.empty()) {
+            // One token per byte. Keep Qwen4's control IDs so the production
+            // streaming and tool parsers run unchanged in mock mode.
+            clean.raw_.resize(kQwen4VocabSize);
+            clean.special_.resize(kQwen4VocabSize);
+            for (int b = 0; b < 256; ++b) {
+                clean.raw_[b] = std::string(1, char(b));
+                clean.byte_id_[b] = b;
+            }
+            constexpr const char* controls[]{
+                "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|object_ref_start|>", "<|object_ref_end|>",
+                "<|box_start|>", "<|box_end|>", "<|quad_start|>", "<|quad_end|>", "<|vision_start|>",
+                "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>", "<tool_call>", "</tool_call>",
+                "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>",
+                "<tool_response>", "</tool_response>", "<think>", "</think>", "<|audio_start|>", "<|audio_end|>"
+            };
+            static_assert(kEndOfTextId + std::size(controls) - 1 == kAudioEndId);
+            std::vector<Literal> literals;
+            auto control = [&](int id, const char* text) {
+                clean.raw_[id] = text;
+                clean.special_[id] = 1;
+                literals.push_back({text, id, true});
+            };
+            int id = kEndOfTextId;
+            for (auto tag : controls) control(id++, tag);
+            control(kAudioPadId, "<|audio_pad|>");
+            build_literals(clean.all_, literals);
+            clean.instance_id_ = g_next_tokenizer_id.fetch_add(1, std::memory_order_relaxed);
+        } else if (fs::is_directory(path)) {
+            auto read = [&](const char* name, bool optional = false) {
+                const auto source = fs::path(path) / name;
+                if (optional && !fs::exists(source)) return std::string{};
+                if (!fs::is_regular_file(source)) throw std::runtime_error("expected regular tokenizer file");
+                std::ifstream file(source, std::ios::binary);
+                auto size = fs::file_size(source);
+                if (!file || size > (128ull << 20)) throw std::runtime_error("invalid tokenizer input");
+                std::string data(size, '\0');
+                if (!file.read(data.data(), size)) throw std::runtime_error("short tokenizer file");
+                return data;
+            };
+            if (!clean.load_from_memory(read("vocab.json"), read("merges.txt"), read("token_type.json"),
+                                        read("tokenizer.json", true), error)) return false;
+        } else {
+            if (!fs::is_regular_file(path)) throw std::runtime_error("tokenizer must be a regular file or directory");
+            std::ifstream file(path, std::ios::binary);
+            char magic[4];
+            if (!file.read(magic, 4)) throw std::runtime_error("unreadable tokenizer");
+            if (std::memcmp(magic, "GGUF", 4) == 0) {
+                if (!GgufVocabulary(path).load(clean, error)) return false;
+            } else if (!clean.load_from_pack(path, error)) return false;
+        }
+        for (int id : clean.byte_id_) if (id < 0) throw std::runtime_error("tokenizer is missing byte tokens");
+        *this = std::move(clean);
+        return true;
+    } catch (const std::exception& ex) {
+        error = ex.what();
+        return false;
+    }
+}
+
 bool Tokenizer::load_from_pack(const std::string& basalt_pack_path, std::string& err) {
     err.clear();
     const int fd = ::open(basalt_pack_path.c_str(), O_RDONLY);
@@ -1194,7 +1375,7 @@ bool Tokenizer::load_from_pack(const std::string& basalt_pack_path, std::string&
         uint64_t off = 0, sz = 0;
         std::memcpy(&off, ent + 64, 8);
         std::memcpy(&sz, ent + 72, 8);
-        if (off + sz > file_bytes) {
+        if (off > file_bytes || sz > file_bytes - off) {
             err = "section out of file bounds: " + std::string(name);
             return false;
         }
@@ -1211,6 +1392,7 @@ bool Tokenizer::load_from_pack(const std::string& basalt_pack_path, std::string&
 
     auto read_sec = [&](const SecRange& r, std::string& dst, const char* label) -> bool {
         if (!r.found) { dst.clear(); return true; }
+        if (r.bytes > (128ull << 20)) { err = "tokenizer section too large"; return false; }
         dst.resize(static_cast<size_t>(r.bytes));
         if (r.bytes > 0 && !pread_exact(fd, dst.data(), static_cast<size_t>(r.bytes), static_cast<off_t>(r.offset))) {
             err = std::string("pread failed on section ") + label;
@@ -1273,6 +1455,7 @@ bool Tokenizer::load_from_memory(std::string_view vocab_json,
                     err = "token_type.json: invalid integer entry";
                     return false;
                 }
+                if (types.size() >= (1u << 20)) { err = "too many token types"; return false; }
                 types.push_back(static_cast<int8_t>(t));
             } while (sc.eat(','));
             if (!sc.eat(']')) {
@@ -1305,7 +1488,7 @@ bool Tokenizer::load_from_memory(std::string_view vocab_json,
         if (!sc.eat('}')) {
             do {
                 int64_t id = 0;
-                if (!sc.str_view(key_sv, key_scratch) || !sc.eat(':') || !sc.integer(id) || id < 0) {
+                if (!sc.str_view(key_sv, key_scratch) || !sc.eat(':') || !sc.integer(id) || id < 0 || id >= (1 << 20)) {
                     raw_.clear();
                     special_.clear();
                     err = "vocab.json: malformed entry";
@@ -1379,6 +1562,7 @@ bool Tokenizer::load_from_memory(std::string_view vocab_json,
     size_t n_lines = 0;
     for (char c : merges_txt) n_lines += (c == '\n');
     n_lines += merges_txt.empty() ? 0 : 1;
+    if (n_lines > (1u << 22) + 1) { err = "too many merge rules"; return false; }
     size_t cap = 1024;
     while (cap < n_lines * 2) cap <<= 1;
     merges_.assign(cap, MergeEntry{});
@@ -1653,6 +1837,10 @@ bool Tokenizer::merge_piece(const uint8_t* p, size_t n, ThreadScratch& tls, std:
 }
 
 bool Tokenizer::encode_plain(std::string_view text, ThreadScratch& tls, std::vector<int32_t>& out, std::string& err) const {
+    if (merges_.empty()) {
+        for (unsigned char byte: text) out.push_back(byte);
+        return true;
+    }
     pretokenize_qwen4(text.data(), text.size(), tls.ends);
     if (tls.ends.empty()) return true;
     const size_t min_need = out.size() + tls.ends.size();
@@ -2918,6 +3106,7 @@ bool Qwen4ChatFormatter::anthropic_to_chat(const json::Value& request,
         fn.set("name", name);
         fn.set("description", tool.get("description").as_string());
         fn.set("parameters", schema.is_null() ? Value::object() : schema);
+        if (tool.contains("strict")) fn.set("strict", tool.get("strict"));
         Value wrap = Value::object();
         wrap.set("type", "function");
         wrap.set("function", std::move(fn));

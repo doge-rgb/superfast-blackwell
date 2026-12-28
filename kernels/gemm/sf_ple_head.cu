@@ -7,6 +7,12 @@
 
 namespace sf::kernels {
 
+#ifdef SF_DIRECT
+using DraftHalf = _Float16;
+#else
+using DraftHalf = __half;
+#endif
+
 namespace {
 
 using namespace gemm_internal;
@@ -451,7 +457,8 @@ void swizzled_q8_0_block_argmax_kernel(const uint4* __restrict__ frags,
                                        int32_t* __restrict__ part_ids,
                                        int num_kb, int M, int num_rt,
                                        float4* __restrict__ centers,
-                                       const int* __restrict__ fallback) {
+                                       const int* __restrict__ fallback,
+                                       const uint8_t* __restrict__ active) {
     pdl_wait();
     pdl_launch_dependents();
     if (fallback && !*fallback) return;
@@ -462,6 +469,10 @@ void swizzled_q8_0_block_argmax_kernel(const uint4* __restrict__ frags,
     const int g = lane >> 2;
     const int t = lane & 3;
     const int mt0 = blockIdx.x * MTile;
+    if (active) {
+        const int m = 8 * mt0 + lane;
+        if (!__any_sync(0xffffffffu, lane < 8 * MTile && m < M && active[m])) return;
+    }
     float acc[MTile][4] = {};
     // Center fragments share a 128-bit load across two consecutive K blocks.
     // Keep the original scale layout and accumulate in ascending K order.
@@ -533,7 +544,7 @@ void final_argmax_reduce_kernel(const float* __restrict__ part_vals,
                                 const int32_t* __restrict__ part_ids,
                                 int32_t* __restrict__ out_tokens,
                                 int num_blocks, int M, const TargetBoundsPass* pass,
-                                const TargetHeadMemo* memo) {
+                                const TargetHeadMemo* memo, const uint8_t* __restrict__ active) {
     pdl_wait();
     pdl_launch_dependents();
     __shared__ float   s_v[256];
@@ -542,6 +553,10 @@ void final_argmax_reduce_kernel(const float* __restrict__ part_vals,
     const int m   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     if (m >= M) return;
+    if (active && !active[m]) {
+        if (!tid) out_tokens[m] = 0;
+        return;
+    }
 
     // After refinement only the compact prefix is valid. A dense fallback
     // overwrites every slot and must ignore counts (which may exceed the stride).
@@ -812,7 +827,8 @@ void draft_final_topk_lse_reduce_kernel(float* __restrict__ part_vals,
                                         const float* __restrict__ part_sumexp,
                                         int32_t* __restrict__ out_top_ids,
                                         float* __restrict__ out_top_logprobs,
-                                        int num_blocks, int top_k, int vocab_rows, int M_sub) {
+                                        int num_blocks, int top_k, int vocab_rows, int M_sub,
+                                        float* __restrict__ row_lse) {
     pdl_wait();
     pdl_launch_dependents();
     __shared__ float   s_v[256];
@@ -851,6 +867,7 @@ void draft_final_topk_lse_reduce_kernel(float* __restrict__ part_vals,
     }
     if (tid == 0) {
         s_lse = g_max + logf(fmaxf(s_v[0], 1e-38f));
+        if (row_lse) row_lse[mc] = s_lse;
     }
     __syncthreads();
 
@@ -945,12 +962,27 @@ __device__ __forceinline__ float exact_swizzled_q8_0_row_dot_subwarp4(const uint
 
 // Greedy target head only. A center score can exclude a row, but every
 // possible winner is evaluated with the original Q8_0 fragments.
+struct HeadTree {
+    const uint8_t* active;
+    const int32_t* parents;
+    const int32_t* tokens;
+    int offset, rows, vocab, children;
+};
+
 __global__ void target_bounds_cut(const uint4* __restrict__ frags, const uint32_t* __restrict__ scales,
                                   const SfQ8_1* __restrict__ q8, const int* __restrict__ invalid,
-                                  TargetBoundsPass* pass, const TargetHeadMemo* __restrict__ memo) {
+                                  TargetBoundsPass* pass, const TargetHeadMemo* __restrict__ memo,
+                                  HeadTree tree) {
     pdl_wait();
     pdl_launch_dependents();
     const int m = blockIdx.x, t = threadIdx.x;
+    const int parent = tree.offset + m;
+    // Inactive activations may be stale, nonfinite or have a very loose
+    // bound. Ignore them before either safety check can force a full scan.
+    if (tree.active && !tree.active[parent]) {
+        if (!t) pass->norm[m] = pass->cut[m] = 0.0f;
+        return;
+    }
     __shared__ SfQ8_1 x[64];
     __shared__ float sum[2];
     x[t] = q8[m * 64 + t];
@@ -978,9 +1010,32 @@ __global__ void target_bounds_cut(const uint4* __restrict__ frags, const uint32_
         }
         return;
     }
-    if (t < 4) {
-        const float cut = exact_swizzled_q8_0_row_dot_subwarp4(
-            frags, scales, pass->seed[m], x, t, 15u);
+    if (t < 32) {
+        // One subwarp for the center winner and up to three for proposed
+        // children. The metadata uses global row indices, even when a
+        // large tree spans multiple 32-row projection chunks.
+        const int group = t >> 2;
+        int token = group ? -1 : pass->seed[m];
+        int found = 0;
+        for (int base = 0; base < tree.rows && found < tree.children; base += 32) {
+            const int i = base + t;
+            const bool child = i < tree.rows && i != parent && (!tree.active || tree.active[i]) &&
+                               tree.parents[i] == parent;
+            const int id = child ? tree.tokens[i] : -1;
+            unsigned mask = __ballot_sync(0xffffffffu, unsigned(id) < unsigned(tree.vocab));
+            while (mask && found < tree.children) {
+                const int proposal = __shfl_sync(0xffffffffu, id, __ffs(mask) - 1);
+                if (group == ++found) token = proposal;
+                mask &= mask - 1;
+            }
+        }
+        float score = -INFINITY;
+        if (token >= 0)
+            score = exact_swizzled_q8_0_row_dot_subwarp4(
+                frags, scales, token, x, t & 3, 15u << (t & 28));
+        // This is only a lower bound. The keep kernel still includes every
+        // possible tie, and the final exact reduction breaks ties by token.
+        const float cut = warp_reduce_max(score);
         if (!t) {
             pass->norm[m] = hit ? -1.0f : sqrtf(sum[0] + sum[1]);
             pass->cut[m] = cut;
@@ -996,6 +1051,7 @@ __global__ void target_bounds_keep(const float4* __restrict__ center, const floa
     const int lane = threadIdx.x & 31;
     const int m0 = blockIdx.y * 8 + 2 * (lane & 3);
     if (m0 >= M) return;
+    if (pass->norm[m0] <= 0 && (m0 + 1 >= M || pass->norm[m0 + 1] <= 0)) return;
     const int row = (i / 32) * 16 + lane / 4;
     const float4 c = center[blockIdx.y * tiles * 32 + i];
     const float r[2] = {radius[row], radius[row + 8]};
@@ -1064,40 +1120,40 @@ __global__ void target_bounds_remember(const TargetBoundsPass* pass, const uint4
 template<int MT>
 void launch_bounded_head(const GemmWeightCache::TargetBounds& screen, const SwizzledQ8_0& w,
                          const HeadInputTile* x, int* tokens, int M, const GemmWorkspaceView& ws,
-                         cudaStream_t stream) {
+                         cudaStream_t stream, HeadTree tree) {
     static_assert(MT * 8 <= kBoundedHeadMaxM);
     const int tiles = screen.rows / 16;
     auto* pass = reinterpret_cast<TargetBoundsPass*>(ws.head_part_sumexp);
     auto* partial = reinterpret_cast<float4*>(ws.moe_routed_down);
     auto* candidates = ws.head_part_ids + M * tiles;
+    const uint8_t* active = tree.active ? tree.active + tree.offset : nullptr;
     const dim3 grid(1, tiles / 4);
     launch_pdl(grid, 128, stream, swizzled_q8_0_block_argmax_kernel<MT, true>,
         reinterpret_cast<const uint4*>(screen.centers), w.scales, x, ws.head_part_vals,
-        ws.head_part_ids, 64, M, tiles, partial, nullptr);
+        ws.head_part_ids, 64, M, tiles, partial, nullptr, active);
     launch_pdl(M, 256, stream, final_argmax_reduce_kernel,
-        ws.head_part_vals, ws.head_part_ids, pass->seed, tiles, M, nullptr, nullptr);
+        ws.head_part_vals, ws.head_part_ids, pass->seed, tiles, M, nullptr, nullptr, active);
     launch_pdl(M, 64, stream, target_bounds_cut,
-        w.frags, w.scales, ws.q8_act, screen.invalid, pass, ws.target_memo);
+        w.frags, w.scales, ws.q8_act, screen.invalid, pass, ws.target_memo, tree);
     launch_pdl(dim3(tiles / 4, (M + 7) / 8), 128, stream, target_bounds_keep,
         partial, screen.radius, pass, candidates, M, tiles);
     launch_pdl(dim3((tiles + 31) / 32, M), 128, stream, target_bounds_refine,
         w.frags, w.scales, ws.q8_act, pass, candidates, ws.head_part_vals, ws.head_part_ids, tiles);
     // Keep the decision on device even during CUDA Graph replay.
     launch_pdl(grid, 128, stream, swizzled_q8_0_block_argmax_kernel<MT>,
-        w.frags, w.scales, x, ws.head_part_vals, ws.head_part_ids, 64, M, tiles, nullptr, &pass->full);
+        w.frags, w.scales, x, ws.head_part_vals, ws.head_part_ids, 64, M, tiles, nullptr, &pass->full, active);
     launch_pdl(M, 256, stream, final_argmax_reduce_kernel,
-        ws.head_part_vals, ws.head_part_ids, tokens, tiles, M, pass, ws.target_memo);
+        ws.head_part_vals, ws.head_part_ids, tokens, tiles, M, pass, ws.target_memo, active);
     launch_pdl(1, 64, stream, target_bounds_remember,
         pass, w.frags, ws.q8_act, tokens, ws.target_memo, M, tiles);
 }
 
 // The proposal head and the exact verifier share only the Q8_0 weights.
 // Use 128 independent stripes to spread the shortlist across vocabulary.
-// We refine four candidates per stripe with the full Q8_0 dot product.
+// We refine four or eight candidates per stripe with the full Q8_0 dot product.
 // The tail of the log-normalizer remains approximate, for drafting only.
 constexpr int kDraftBuckets = 128;
-constexpr int kDraftKeep = 4;
-constexpr int kDraftCandidates = kDraftBuckets * kDraftKeep;
+constexpr int kMaxDraftKeep = 8;
 constexpr int kDraftDepth = 8;
 constexpr int kDraftMaxVocab = kDraftBuckets * 256 * kDraftDepth;
 // Keep the score plane within the existing routed-down scratch, including
@@ -1106,8 +1162,8 @@ constexpr int kDraftBatchRows = 32;
 static_assert(kDraftCommonRows <= kDraftTailStart && kDraftTailStart <= kVocabSize);
 static_assert(kDraftCommonRows % 64 == 0 && kDraftTailStart % 64 == 0 && kDraftHeadRows % 64 == 0);
 static_assert(kDraftHeadRows >= kDraftBuckets * 256 && kDraftHeadRows <= kVocabSize && kVocabSize <= kDraftMaxVocab);
-static_assert(kDraftBatchRows * kDraftMaxVocab * sizeof(__half) <= kRoutedDownBytes);
-static_assert(kDraftBatchRows * kDraftCandidates <= kHeadPartEntries);
+static_assert(kDraftBatchRows * kDraftMaxVocab * sizeof(DraftHalf) <= kRoutedDownBytes);
+static_assert(kDraftBatchRows * kDraftBuckets * kMaxDraftKeep <= kHeadPartEntries);
 static_assert(kDraftBatchRows * kDraftBuckets <= kHeadStatsEntries);
 
 struct DraftInputTile {
@@ -1180,7 +1236,7 @@ void draft_head_mma(const uint4* __restrict__ frags,
                     const uint32_t* __restrict__ scales,
                     const DraftInputTile* __restrict__ x,
                     const float* __restrict__ gs,
-                    __half* __restrict__ logits, int rows, int M, bool compact) {
+                    DraftHalf* __restrict__ logits, int rows, int M, bool compact) {
     // Keep the wait unconditional and outside the unrolled K loop. A first-
     // iteration predicate permits activation loads to move before ACQBULK.
     pdl_wait();
@@ -1226,12 +1282,16 @@ void draft_head_mma(const uint4* __restrict__ frags,
 // a monotone float encoding with +/-0 mapped to the same comparison key.
 struct DraftBest { int key; int id; };
 
+__device__ __forceinline__ int draft_key(float v) {
+    const int bits = __float_as_int(v == 0.0f ? 0.0f : v);
+    return bits < 0 ? bits ^ 0x7fffffff : bits;
+}
+
 __device__ __forceinline__ DraftBest draft_best(float v, int id) {
     __shared__ DraftBest scratch[8];
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    const int bits = __float_as_int(v == 0.0f ? 0.0f : v);
-    const int key = bits < 0 ? bits ^ 0x7fffffff : bits;
+    const int key = draft_key(v);
     const int wk = __reduce_max_sync(0xffffffffu, key);
     const int wi = __reduce_min_sync(0xffffffffu, key == wk ? id : 0x7fffffff);
     if (lane == 0) scratch[warp] = {wk, wi};
@@ -1257,29 +1317,60 @@ __device__ __forceinline__ float draft_sum(float local) {
     return __shfl_sync(0xffffffffu, sum, 0);
 }
 
-template<bool Compact>
+// A fixed grid keeps graph replay independent of the number of session
+// tokens. Skip unused rows before touching the full Q8_0 projection.
+__global__ __launch_bounds__(128)
+void draft_context_scores(const uint4* __restrict__ frags,
+                          const uint32_t* __restrict__ scales,
+                          const SfQ8_1* __restrict__ q8, const int32_t* __restrict__ context,
+                          DraftHalf* __restrict__ logits, int rows, int m0, int rows_per_slot) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ SfQ8_1 x[64];
+    const int m = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int i = blockIdx.x * 32 + (tid >> 2);
+    const int id = context[(m0 + m) / rows_per_slot * kDraftContextRows + i];
+    if (tid < 64) x[tid] = q8[m * 64 + tid];
+    __syncthreads();
+    float score = -INFINITY;
+    if (static_cast<unsigned>(id) < kVocabSize) {
+        score = clamp_draft_score(exact_swizzled_q8_0_row_dot_subwarp4(
+            frags, scales, id, x, tid & 3, 0xfu << (tid & 28)));
+    }
+    if ((tid & 3) == 0) {
+        const int dst = (i & ~15) + 2 * (i & 7) + ((i >> 3) & 1);
+        logits[m * rows + rows - kDraftContextRows + dst] = __float2half_rn(score);
+    }
+}
+
+template<int Keep, bool Compact, bool Listed, int Passes = 2>
 __global__ __launch_bounds__(256)
-void draft_shortlist(const __half* __restrict__ logits, int rows,
-                     int32_t* __restrict__ ids, float* __restrict__ tail) {
+void draft_shortlist(const DraftHalf* __restrict__ logits, int rows,
+                     int32_t* __restrict__ ids, float* __restrict__ tail,
+                     const int32_t* __restrict__ base, int base_rows,
+                     const int32_t* __restrict__ context, int m0, int rows_per_slot) {
     pdl_wait();
     pdl_launch_dependents();
     const int m = blockIdx.y;
     const int stripe = blockIdx.x;
     const int tid = threadIdx.x;
     const int first = stripe * 32 + (tid & 31) + (tid >> 5) * kDraftBuckets * 32;
-    // Undo the (g, g+8) pairing only for the load. IDs and tie breaks stay in token order.
+    // Undo the (g, g+8) pairing for the load. Break ties by screen row.
     const int src = (first & ~15) + 2 * (tid & 7) + ((tid >> 3) & 1);
     constexpr int stride = kDraftBuckets * 256;
-    constexpr int depth = Compact ? (kDraftHeadRows + stride - 1) / stride : kDraftDepth;
+    constexpr int depth = Listed ? Passes : Compact ? (kDraftHeadRows + stride - 1) / stride : kDraftDepth;
+    static_assert(stride == 32768 && kDraftContextRows % 64 == 0);
     float scores[depth];
     #pragma unroll
     for (int j = 0; j < depth; ++j) {
         const int id = first + j * stride;
-        scores[j] = id < rows ? __half2float(logits[m * rows + src + j * stride]) : -INFINITY;
+        const bool padding = Listed && id >= base_rows && id < rows - kDraftContextRows;
+        scores[j] = id < rows && !padding ? __half2float(logits[m * rows + src + j * stride]) : -INFINITY;
     }
     const int out = m * kDraftBuckets + stripe;
     #pragma unroll 1
-    for (int k = 0; k < kDraftKeep; ++k) {
+    for (int k = 0; k < Keep; ++k) {
         float best = -INFINITY;
         int id = 0x7fffffff;
         #pragma unroll
@@ -1291,8 +1382,17 @@ void draft_shortlist(const __half* __restrict__ logits, int rows,
         }
         const int win = draft_best(best, id).id;
         // Restore the physical Q8_0 row before rescoring.
-        if (tid == 0) ids[out * kDraftKeep + k] = Compact && win >= kDraftCommonRows
-            ? win + kDraftTailStart - kDraftCommonRows : win;
+        if (tid == 0) {
+            int token = win;
+            if constexpr (Listed) {
+                const int slot = (m0 + m) / rows_per_slot;
+                token = win < base_rows ? base[win]
+                    : context[slot * kDraftContextRows + win - (rows - kDraftContextRows)];
+            } else if constexpr (Compact) {
+                if (win >= kDraftCommonRows) token += kDraftTailStart - kDraftCommonRows;
+            }
+            ids[out * Keep + k] = token;
+        }
         #pragma unroll
         for (int j = 0; j < depth; ++j)
             if (first + j * stride == win) scores[j] = -INFINITY;
@@ -1324,7 +1424,7 @@ void draft_rescore_row(const uint4* __restrict__ raw,
     static_assert(chunks == 136);
     const int lane = threadIdx.x;
     const int m = blockIdx.y;
-    const int i = m * kDraftCandidates + blockIdx.x;
+    const int i = m * gridDim.x + blockIdx.x;
     const uint4* row = raw + ids[i] * chunks;
     __shared__ uint4 staged[chunks];
     #pragma unroll
@@ -1374,37 +1474,116 @@ void draft_rescore(const uint4* __restrict__ frags,
     const int tid = threadIdx.x;
     if (tid < 64) x[tid] = q8[m * 64 + tid];
     __syncthreads();
-    const int i = m * kDraftCandidates + blockIdx.x * 32 + (tid >> 2);
+    const int i = (m * gridDim.x + blockIdx.x) * 32 + (tid >> 2);
     const float score = exact_swizzled_q8_0_row_dot_subwarp4(
         frags, scales, ids[i], x, tid & 3, 0xfu << (tid & 28));
     if ((tid & 3) == 0) scores[i] = score;
 }
 
+template<int Keep>
 __global__ __launch_bounds__(256)
 void draft_output(const float* __restrict__ scores, const int32_t* __restrict__ ids,
                   const float* __restrict__ tail, int top_k,
-                  int32_t* __restrict__ top_ids, float* __restrict__ top_logprobs) {
+                  int32_t* __restrict__ top_ids, float* __restrict__ top_logprobs,
+                  float* __restrict__ row_lse) {
     pdl_wait();
     pdl_launch_dependents();
-    static_assert(kDraftCandidates == 512);
+    constexpr int candidates = kDraftBuckets * Keep;
+    constexpr int n = candidates / 256;
+    static_assert((Keep == 4 || Keep == 8) && candidates % 256 == 0);
     const int tid = threadIdx.x;
     const int m = blockIdx.x;
-    const int i = m * kDraftCandidates + tid;
-    float a = scores[i], b = scores[i + 256];
-    const int ia = ids[i], ib = ids[i + 256];
+    const int i = m * candidates + tid;
+    float v[n];
+    int token[n];
     const float c = tid < kDraftBuckets ? tail[m * kDraftBuckets + tid] : -INFINITY;
-    const float peak = draft_value(draft_best(fmaxf(a, fmaxf(b, c)), tid).key);
-    const float denom = draft_sum(expf(a - peak) + expf(b - peak) + expf(c - peak));
+    float peak = c;
+    #pragma unroll
+    for (int j = n - 1; j >= 0; --j) {
+        v[j] = scores[i + 256 * j];
+        token[j] = ids[i + 256 * j];
+        peak = fmaxf(v[j], peak);
+    }
+    peak = draft_value(draft_best(peak, tid).key);
+    float sum = expf(v[0] - peak);
+    #pragma unroll
+    for (int j = 1; j < n; ++j) sum += expf(v[j] - peak);
+    const float denom = draft_sum(sum + expf(c - peak));
     const float lse = peak + logf(denom);
+    if (!tid && row_lse) row_lse[m] = lse;
     for (int k = 0; k < top_k; ++k) {
-        const bool use_a = a > b || (a == b && ia < ib);
-        const DraftBest winner = draft_best(use_a ? a : b, use_a ? ia : ib);
+        float best = v[0];
+        int id = token[0];
+        #pragma unroll
+        for (int j = 1; j < n; ++j) {
+            if (v[j] > best || (v[j] == best && token[j] < id)) {
+                best = v[j];
+                id = token[j];
+            }
+        }
+        const DraftBest winner = draft_best(best, id);
         if (tid == 0) {
             top_ids[m * top_k + k] = winner.id;
             top_logprobs[m * top_k + k] = draft_value(winner.key) - lse;
         }
-        if (ia == winner.id) a = -INFINITY;
-        if (ib == winner.id) b = -INFINITY;
+        #pragma unroll
+        for (int j = 0; j < n; ++j)
+            if (token[j] == winner.id) v[j] = -INFINITY;
+    }
+}
+
+// For each candidate from either top-K list, its own exact logit already
+// contributed to its stored log probability. Score it on the other head
+// with the same Q8_0 reduction, using that head's own normalizer. The
+// unscreened fallback has both full rows in scratch and needs no new dots.
+__global__ __launch_bounds__(256)
+void draft_blend_root(const uint4* __restrict__ frags, const uint32_t* __restrict__ scales,
+                      const SfQ8_1* __restrict__ q8, const float* __restrict__ dense,
+                      int stride, bool compact, const float* __restrict__ lse,
+                      int32_t* __restrict__ ids, float* __restrict__ logprobs,
+                      int top_k, int steps, int quarters) {
+    pdl_wait();
+    const int t = threadIdx.x;
+    __shared__ SfQ8_1 x[128];
+    __shared__ DraftBest choices[64];
+    if (!dense && t < 128) x[t] = q8[(t < 64 ? 0 : steps * 64) + (t & 63)];
+    __syncthreads();
+    const int i = t >> 2;
+    const bool mtp = i >= 32;
+    const int k = i & 31;
+    const int src = (mtp ? steps : 0) * top_k + k;
+    const int id = k < top_k ? ids[src] : -1;
+    float score = -INFINITY;
+    if (id >= 0) {
+        float other;
+        if (dense) {
+            const int row = compact && id >= kDraftTailStart ? id - kDraftTailStart + kDraftCommonRows : id;
+            other = dense[(mtp ? 0 : steps * stride) + row];
+        } else {
+            other = exact_swizzled_q8_0_row_dot_subwarp4(
+                frags, scales, id, x + (mtp ? 0 : 64), t & 3, 15u << (t & 28));
+        }
+        other -= lse[mtp ? 0 : steps];
+        const float df_lp = mtp ? other : logprobs[src];
+        const float mtp_lp = mtp ? logprobs[src] : other;
+        score = (__fmul_rn(float(4 - quarters), df_lp) + __fmul_rn(float(quarters), mtp_lp)) * 0.25f;
+    }
+    if (!(t & 3)) choices[i] = {draft_key(score), id};
+    // All reads of both lists must finish before overwriting row zero.
+    __syncthreads();
+    if (t >= 32) return;
+    DraftBest a = choices[t], b = choices[t + 32];
+    for (int rank = 0; rank < top_k; ++rank) {
+        const int best = __reduce_max_sync(0xffffffffu, max(a.key, b.key));
+        const int win = __reduce_min_sync(0xffffffffu, min(a.key == best ? a.id : INT_MAX,
+                                                          b.key == best ? b.id : INT_MAX));
+        if (!t) {
+            ids[rank] = win;
+            logprobs[rank] = draft_value(best);
+        }
+        // A shared candidate can appear in both heads. Retire both copies.
+        if (a.id == win) a.key = INT_MIN;
+        if (b.id == win) b.key = INT_MIN;
     }
 }
 
@@ -1420,7 +1599,7 @@ void df_candidate_pair_scores_kernel(const int32_t* __restrict__ d_anchor_id,
                                      const uint16_t* __restrict__ d_pred_cb,
                                      const uint16_t* __restrict__ d_succ_cb,
                                      float* __restrict__ out_pair_scores, // [D1, top_k, top_k]
-                                     int D1, int top_k, int rank) {
+                                     int D1, int top_k, int rank, float root_weight) {
     pdl_wait();
     pdl_launch_dependents();
     const int p = static_cast<int>(blockIdx.x);
@@ -1453,7 +1632,7 @@ void df_candidate_pair_scores_kernel(const int32_t* __restrict__ d_anchor_id,
                 v = __fmaf_rn(ph, bf16_bits_to_f32(sr[r]), v);
             }
             v = warp_reduce_sum(v);
-            score = lp + v;
+            score = lp + (p ? v : __fmul_rn(root_weight, v));
         }
 
         if (lane == 0) {
@@ -1470,8 +1649,9 @@ void df_candidate_pair_scores_kernel(const int32_t* __restrict__ d_anchor_id,
 }
 
 // Keep the scalar walk's first-index tie break and ascending softmax
-// denominator order. The 16 lanes evaluate their exponentials in parallel.
-__global__ void df_candidate_walk16_kernel(const int32_t* __restrict__ ids,
+// denominator order. One lane per candidate evaluates its exponential.
+template<int K>
+__global__ void df_candidate_walk_warp_kernel(const int32_t* __restrict__ ids,
                                           const float* __restrict__ pairs,
                                           int32_t* __restrict__ out_ids,
                                           float* __restrict__ out_conf, int D1) {
@@ -1480,8 +1660,8 @@ __global__ void df_candidate_walk16_kernel(const int32_t* __restrict__ ids,
     int prev = 0;
     const int base = blockIdx.x * D1;
     for (int p = base; p < base + D1; ++p) {
-        const int id = k < 16 ? ids[p * 16 + k] : -1;
-        const float score = k < 16 ? pairs[(p * 16 + prev) * 16 + k] : -INFINITY;
+        const int id = k < K ? ids[p * K + k] : -1;
+        const float score = k < K ? pairs[(p * K + prev) * K + k] : -INFINITY;
         const bool valid = id >= 0;
         const unsigned active = __ballot_sync(0xffffffffu, valid);
         const float best = warp_reduce_max(valid && !isnan(score) ? score : -INFINITY);
@@ -1493,7 +1673,7 @@ __global__ void df_candidate_walk16_kernel(const int32_t* __restrict__ ids,
             const float term = valid && score > -INFINITY ? expf(score - best) : 0.0f;
             float sum = 0.0f;
             #pragma unroll
-            for (int j = 0; j < 16; ++j) sum += __shfl_sync(0xffffffffu, term, j);
+            for (int j = 0; j < K; ++j) sum += __shfl_sync(0xffffffffu, term, j);
             conf = sum > 0.0f ? 1.0f / sum : 0.0f;
         }
         if (!k && out_ids) out_ids[p] = active ? token : 0;
@@ -1566,7 +1746,7 @@ void df_candidate_walk_direct_kernel(const int32_t* __restrict__ d_anchor_id,
                                      const uint16_t* __restrict__ d_succ_cb,
                                      int32_t* __restrict__ out_draft_ids,
                                      float* __restrict__ out_conf,
-                                     int D1, int top_k, int rank) {
+                                     int D1, int top_k, int rank, float root_weight) {
     __shared__ float   smem_scores[64];
     __shared__ int32_t smem_prev_id;
 
@@ -1594,7 +1774,7 @@ void df_candidate_walk_direct_kernel(const int32_t* __restrict__ d_anchor_id,
                     v = __fmaf_rn(ph, bf16_bits_to_f32(sr[r]), v);
                 }
                 v = warp_reduce_sum(v);
-                score = lp + v;
+                score = lp + (p == base ? __fmul_rn(root_weight, v) : v);
             }
             if (lane == 0) smem_scores[k] = score;
         }
@@ -1712,15 +1892,23 @@ void launch_lm_head_logits(const LinearWeight& lm_head, const float* d_mixed, fl
 }
 
 void launch_lm_head_argmax(const LinearWeight& lm_head, const float* d_mixed, int32_t* d_out_tokens, int M,
-                           const GemmWeightCache* cache, void* workspace, cudaStream_t stream) {
+                           const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
+                           const uint8_t* active_row, const int32_t* parent_idx, const int32_t* token_ids,
+                           int seed_children) {
     using namespace gemm_internal;
     if (M <= 0 || !lm_head.data || !d_mixed || !d_out_tokens || !workspace) return;
 
     const GemmWorkspaceView ws = make_workspace_view(workspace);
     const SwizzledQ8_0* swiz = (cache && lm_head.dtype == TensorDType::Q8_0) ? cache->find_q80(lm_head.data) : nullptr;
-    // Greedy target screening uses only Q8_0 weights and conservative bounds.
-    for (int m0 = 0; m0 < M; m0 += kHeadBatchRows) {
-        const int cur_m = min(kHeadBatchRows, M - m0);
+    const int children = (parent_idx && token_ids) ? min(3, max(0, seed_children)) : 0;
+    const bool bounded = swiz && cache->target_bounds.source == lm_head.data &&
+        cache->target_bounds.rows == lm_head.rows && lm_head.cols == kHiddenSize &&
+        cache->ws_host.target_memo == ws.target_memo;
+    // Preserve wide dense batches for callers without tree metadata.
+    const int batch = bounded && (active_row || children) ? kBoundedHeadMaxM : kHeadBatchRows;
+    for (int m0 = 0; m0 < M; m0 += batch) {
+        const int cur_m = min(batch, M - m0);
+        const uint8_t* active = active_row ? active_row + m0 : nullptr;
         const float* x_chunk = d_mixed + static_cast<size_t>(m0) * lm_head.cols;
         int32_t* tok_chunk = d_out_tokens + m0;
         const int num_rt = lm_head.rows >> 4;
@@ -1728,9 +1916,7 @@ void launch_lm_head_argmax(const LinearWeight& lm_head, const float* d_mixed, in
             const int num_kb = lm_head.cols >> 5;
             launch_quantize_q8_1(x_chunk, ws.q8_act, cur_m, lm_head.cols, stream);
             auto* tiles = reinterpret_cast<HeadInputTile*>(ws.f16_act);
-            const bool can_bound = cur_m <= kBoundedHeadMaxM && cache->target_bounds.source == lm_head.data &&
-                cache->target_bounds.rows == lm_head.rows && lm_head.cols == kHiddenSize &&
-                cache->ws_host.target_memo == ws.target_memo;
+            const bool can_bound = cur_m <= kBoundedHeadMaxM && bounded;
             auto run = [&](auto tile_count) {
                 constexpr int mt = decltype(tile_count)::value;
                 const int groups = (cur_m + 8 * mt - 1) / (8 * mt);
@@ -1739,15 +1925,16 @@ void launch_lm_head_argmax(const LinearWeight& lm_head, const float* d_mixed, in
                     ws.q8_act, tiles, num_kb, cur_m, n,
                     can_bound ? reinterpret_cast<TargetBoundsPass*>(ws.head_part_sumexp) : nullptr);
                 if (can_bound) {
-                    launch_bounded_head<mt>(cache->target_bounds, *swiz, tiles, tok_chunk, cur_m, ws, stream);
+                    const HeadTree tree{active_row, parent_idx, token_ids, m0, M, lm_head.rows, children};
+                    launch_bounded_head<mt>(cache->target_bounds, *swiz, tiles, tok_chunk, cur_m, ws, stream, tree);
                     return;
                 }
                 const dim3 grid(groups, (num_rt + 3) / 4);
                 launch_pdl(grid, 128, stream, swizzled_q8_0_block_argmax_kernel<mt>,
                     swiz->frags, swiz->scales, tiles, ws.head_part_vals, ws.head_part_ids,
-                    num_kb, cur_m, num_rt, nullptr, nullptr);
+                    num_kb, cur_m, num_rt, nullptr, nullptr, active);
                 launch_pdl(cur_m, 256, stream, final_argmax_reduce_kernel,
-                    ws.head_part_vals, ws.head_part_ids, tok_chunk, num_rt, cur_m, nullptr, nullptr);
+                    ws.head_part_vals, ws.head_part_ids, tok_chunk, num_rt, cur_m, nullptr, nullptr, active);
             };
             if (cur_m <= 8) run(std::integral_constant<int, 1>{});
             else if (cur_m <= 16) run(std::integral_constant<int, 2>{});
@@ -1763,7 +1950,8 @@ void launch_lm_head_argmax(const LinearWeight& lm_head, const float* d_mixed, in
                 logits_block_argmax_kernel<<<dim3(num_blocks, sub_m), 256, 0, stream>>>(
                     tmp_logits, ws.head_part_vals, ws.head_part_ids, lm_head.rows, num_blocks, sub_m);
                 launch_pdl(sub_m, 256, stream, final_argmax_reduce_kernel,
-                    ws.head_part_vals, ws.head_part_ids, tok_chunk + ms, num_blocks, sub_m, nullptr, nullptr);
+                    ws.head_part_vals, ws.head_part_ids, tok_chunk + ms, num_blocks, sub_m, nullptr, nullptr,
+                    active ? active + ms : nullptr);
             }
         }
     }
@@ -1771,7 +1959,9 @@ void launch_lm_head_argmax(const LinearWeight& lm_head, const float* d_mixed, in
 
 void launch_lm_head_topk_logprobs(const LinearWeight& lm_head, const float* d_normed_x,
                                   int32_t* d_top_ids, float* d_top_logprobs, int M, int top_k,
-                                  const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool compact) {
+                                  const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
+                                  bool compact, const int32_t* d_context, int rows_per_slot,
+                                  int keep, const float* mtp_mixed, int mtp_quarters) {
     using namespace gemm_internal;
     if (M <= 0 || top_k <= 0 || top_k > 32 || lm_head.rows <= 0 || lm_head.cols <= 0 ||
         !lm_head.data || !d_normed_x || !d_top_ids || !d_top_logprobs || !workspace) return;
@@ -1779,44 +1969,82 @@ void launch_lm_head_topk_logprobs(const LinearWeight& lm_head, const float* d_no
     const GemmWorkspaceView ws = make_workspace_view(workspace);
     const SwizzledQ8_0* swiz = (cache && lm_head.dtype == TensorDType::Q8_0) ? cache->find_q80(lm_head.data) : nullptr;
     const DraftNvfp4Head* proxy = swiz ? cache->find_draft_head(lm_head.data) : nullptr;
-    if (proxy && lm_head.cols == kHiddenSize && (lm_head.rows % 128) == 0 &&
+    // A single joint draft fits one batch. The engine writes the MTP
+    // activation directly after the mask rows, sharing the same quantizer.
+    const int steps = M;
+    const bool separate = mtp_mixed && mtp_mixed != d_normed_x + size_t(M) * lm_head.cols;
+    if (mtp_mixed) {
+        if (M >= kDraftBatchRows) return;
+        rows_per_slot = ++M; // the MTP row uses the same context as position zero
+    }
+    auto quantize = [&](int m0, int count) {
+        launch_quantize_q8_1(d_normed_x + size_t(m0) * lm_head.cols, ws.q8_act,
+                             count - int(separate), lm_head.cols, stream);
+        if (separate)
+            launch_quantize_q8_1(mtp_mixed, ws.q8_act + steps * (lm_head.cols / 32), 1, lm_head.cols, stream);
+    };
+    float* lse = mtp_mixed ? ws.f16_row_scale : nullptr;
+    auto blend = [&](const float* dense, int stride, bool subset) {
+        if (mtp_mixed)
+            launch_pdl(1, 256, stream, draft_blend_root,
+                swiz ? swiz->frags : nullptr, swiz ? swiz->scales : nullptr, ws.q8_act,
+                dense, stride, subset, lse, d_top_ids, d_top_logprobs, top_k, steps,
+                min(4, max(0, mtp_quarters)));
+    };
+    const bool listed = proxy && proxy->ids && d_context && rows_per_slot > 0;
+    if (proxy && (!proxy->ids || listed) && lm_head.cols == kHiddenSize && (lm_head.rows % 128) == 0 &&
         lm_head.rows >= 32768 && lm_head.rows <= kDraftMaxVocab) {
         auto* tiles = reinterpret_cast<DraftInputTile*>(ws.f16_act);
-        auto* proxy_logits = reinterpret_cast<__half*>(ws.moe_routed_down);
-        const bool subset = compact && lm_head.rows == kVocabSize;
-        const int rows = subset ? kDraftHeadRows : lm_head.rows;
+        auto* proxy_logits = reinterpret_cast<DraftHalf*>(ws.moe_routed_down);
+        const bool subset = compact && !listed && lm_head.rows == kVocabSize;
+        const int base_rows = compact && proxy->frequent_rows ? proxy->frequent_rows : proxy->base_rows;
+        const int mma_rows = listed ? (base_rows + 63) & ~63 : subset ? kDraftHeadRows : lm_head.rows;
+        const int rows = mma_rows + (listed ? kDraftContextRows : 0);
         for (int m0 = 0; m0 < M; m0 += kDraftBatchRows) {
             const int count = min(kDraftBatchRows, M - m0);
             const int padded = count <= 8 ? 8 : count <= 16 ? 16 : 32;
-            launch_quantize_q8_1(d_normed_x + static_cast<size_t>(m0) * kHiddenSize,
-                                 ws.q8_act, count, kHiddenSize, stream);
+            quantize(m0, count);
             launch_pdl(padded, 128, stream, quantize_draft_head_inputs,
                 ws.q8_act, tiles, ws.f16_row_scale, count);
             auto mma = padded == 8 ? draft_head_mma<1> :
                        padded == 16 ? draft_head_mma<2> : draft_head_mma<4>;
-            launch_pdl(rows / 64, 128, stream, mma,
+            launch_pdl(mma_rows / 64, 128, stream, mma,
                 proxy->frags, proxy->scales, tiles, ws.f16_row_scale,
                 proxy_logits, rows, count, subset);
-            auto shortlist = subset ? draft_shortlist<true> : draft_shortlist<false>;
-            launch_pdl(dim3(kDraftBuckets, count), 256, stream, shortlist,
-                proxy_logits, rows, ws.head_part_ids, ws.head_part_max);
-            if ((reinterpret_cast<uintptr_t>(lm_head.data) & 15u) == 0) {
-                launch_pdl(dim3(kDraftCandidates, count), 32, stream, draft_rescore_row,
-                    static_cast<const uint4*>(lm_head.data), ws.q8_act, ws.head_part_ids, ws.head_part_vals);
-            } else {
-                launch_pdl(dim3(kDraftCandidates / 32, count), 128, stream, draft_rescore,
-                    swiz->frags, swiz->scales, ws.q8_act, ws.head_part_ids, ws.head_part_vals);
+            if (listed) {
+                launch_pdl(dim3(kDraftContextRows / 32, count), 128, stream, draft_context_scores,
+                    swiz->frags, swiz->scales, ws.q8_act, d_context, proxy_logits, rows, m0, rows_per_slot);
             }
-            launch_pdl(count, 256, stream, draft_output,
-                ws.head_part_vals, ws.head_part_ids, ws.head_part_max, top_k,
-                d_top_ids + static_cast<size_t>(m0) * top_k,
-                d_top_logprobs + static_cast<size_t>(m0) * top_k);
+            auto finish = [&](auto width) {
+                constexpr int K = decltype(width)::value;
+                constexpr int candidates = K * kDraftBuckets;
+                auto shortlist = listed ? (rows <= 65536 ? draft_shortlist<K, false, true, 2>
+                                                           : draft_shortlist<K, false, true, 4>) :
+                                 subset ? draft_shortlist<K, true, false> : draft_shortlist<K, false, false>;
+                launch_pdl(dim3(kDraftBuckets, count), 256, stream, shortlist,
+                    proxy_logits, rows, ws.head_part_ids, ws.head_part_max,
+                    proxy->ids, base_rows, d_context, m0, rows_per_slot);
+                if ((reinterpret_cast<uintptr_t>(lm_head.data) & 15u) == 0) {
+                    launch_pdl(dim3(candidates, count), 32, stream, draft_rescore_row,
+                        static_cast<const uint4*>(lm_head.data), ws.q8_act, ws.head_part_ids, ws.head_part_vals);
+                } else {
+                    launch_pdl(dim3(candidates / 32, count), 128, stream, draft_rescore,
+                        swiz->frags, swiz->scales, ws.q8_act, ws.head_part_ids, ws.head_part_vals);
+                }
+                launch_pdl(count, 256, stream, draft_output<K>,
+                    ws.head_part_vals, ws.head_part_ids, ws.head_part_max, top_k,
+                    d_top_ids + static_cast<size_t>(m0) * top_k,
+                    d_top_logprobs + static_cast<size_t>(m0) * top_k, lse);
+            };
+            if (keep == 8) finish(std::integral_constant<int, 8>{});
+            else finish(std::integral_constant<int, 4>{});
         }
+        blend(nullptr, 0, false);
         return;
     }
 
     if (swiz && (lm_head.rows % 16) == 0 && (lm_head.cols % 32) == 0 && lm_head.rows <= 327680) {
-        const bool subset = compact && lm_head.rows == kVocabSize;
+        const bool subset = compact && !d_context && lm_head.rows == kVocabSize;
         const int rows = subset ? kDraftHeadRows : lm_head.rows;
         const int num_blocks = (rows + kExactBucketRows - 1) / kExactBucketRows;
         float* tmp_logits = ws.moe_routed_down;
@@ -1824,8 +2052,7 @@ void launch_lm_head_topk_logprobs(const LinearWeight& lm_head, const float* d_no
         for (int m0 = 0; m0 < M; m0 += batch) {
             const int sub_m = min(batch, M - m0);
             const int kb = lm_head.cols / 32;
-            launch_quantize_q8_1(d_normed_x + static_cast<size_t>(m0) * lm_head.cols,
-                                 ws.q8_act, sub_m, lm_head.cols, stream);
+            quantize(m0, sub_m);
             // The two ranges are aligned to full 16-row MMA tiles. Read each
             // directly from the shared cache, packing logits contiguously so
             // the normalizer includes precisely the scored vocabulary.
@@ -1851,15 +2078,19 @@ void launch_lm_head_topk_logprobs(const LinearWeight& lm_head, const float* d_no
                 ws.head_part_vals, ws.head_part_ids, ws.head_part_max, ws.head_part_sumexp,
                 d_top_ids + static_cast<size_t>(m0) * top_k,
                 d_top_logprobs + static_cast<size_t>(m0) * top_k,
-                num_blocks, top_k, lm_head.rows, sub_m);
+                num_blocks, top_k, lm_head.rows, sub_m, lse);
         }
+        blend(tmp_logits, rows, subset);
     } else {
         // Uncached / small-vocab test fallback
-        for (int m0 = 0; m0 < M; m0 += 8) {
-            const int sub_m = (M - m0 < 8) ? (M - m0) : 8;
+        const int batch = mtp_mixed ? M : 8;
+        for (int m0 = 0; m0 < M; m0 += batch) {
+            const int sub_m = min(batch, M - m0);
             float* tmp_logits = ws.moe_routed_down;
             launch_linear(lm_head, d_normed_x + static_cast<size_t>(m0) * lm_head.cols,
-                          tmp_logits, sub_m, cache, workspace, stream);
+                          tmp_logits, sub_m - int(separate), cache, workspace, stream);
+            if (separate)
+                launch_linear(lm_head, mtp_mixed, tmp_logits + steps * lm_head.rows, 1, cache, workspace, stream);
 
             const int num_blocks = max(1, (lm_head.rows + 1023) / 1024);
             logits_block_topk_lse_kernel<<<dim3(num_blocks, sub_m), 256, 0, stream>>>(
@@ -1870,8 +2101,9 @@ void launch_lm_head_topk_logprobs(const LinearWeight& lm_head, const float* d_no
                 ws.head_part_vals, ws.head_part_ids, ws.head_part_max, ws.head_part_sumexp,
                 d_top_ids + static_cast<size_t>(m0) * top_k,
                 d_top_logprobs + static_cast<size_t>(m0) * top_k,
-                num_blocks, top_k, lm_head.rows, sub_m);
+                num_blocks, top_k, lm_head.rows, sub_m, lse);
         }
+        blend(ws.moe_routed_down, lm_head.rows, false);
     }
 }
 
@@ -1879,21 +2111,23 @@ void launch_df_candidate_select(const int32_t* d_anchor_id, const int32_t* d_top
                                 const float* d_sel_h, const uint16_t* d_pred_codebook, const uint16_t* d_succ_codebook,
                                 int D1, int top_k, int rank,
                                 int32_t* d_out_draft_ids, float* d_out_conf, float* d_out_pair_scores,
-                                cudaStream_t stream, int slots) {
+                                cudaStream_t stream, int slots, int mtp_quarters) {
     if (slots <= 0 || D1 <= 0 || top_k <= 0 || rank <= 0 || !d_anchor_id || !d_top_ids || !d_top_logprobs ||
         !d_sel_h || !d_pred_codebook || !d_succ_codebook) return;
 
     // The grid's Z axis separates slots. The path walk then runs one CTA per
     // slot, using only shared memory when transition scores are not requested.
+    const float root_weight = 1.0f - 0.25f * min(4, max(0, mtp_quarters));
     if (d_out_pair_scores != nullptr) {
-        const dim3 grid(D1, top_k == 16 ? 32 : 1, slots);
+        const dim3 grid(D1, top_k == 32 ? 128 : top_k == 16 ? 32 : 1, slots);
         launch_pdl(grid, 256, stream, df_candidate_pair_scores_kernel,
             d_anchor_id, d_top_ids, d_top_logprobs, d_sel_h,
-            d_pred_codebook, d_succ_codebook, d_out_pair_scores, D1, top_k, rank);
+            d_pred_codebook, d_succ_codebook, d_out_pair_scores, D1, top_k, rank, root_weight);
 
         if (d_out_draft_ids || d_out_conf) {
-            if (top_k == 16) {
-                launch_pdl(slots, 32, stream, df_candidate_walk16_kernel,
+            if (top_k == 16 || top_k == 32) {
+                auto walk = top_k == 16 ? df_candidate_walk_warp_kernel<16> : df_candidate_walk_warp_kernel<32>;
+                launch_pdl(slots, 32, stream, walk,
                     d_top_ids, d_out_pair_scores, d_out_draft_ids, d_out_conf, D1);
             } else {
                 df_candidate_walk_kernel<<<slots, 32, 0, stream>>>(
@@ -1903,7 +2137,7 @@ void launch_df_candidate_select(const int32_t* d_anchor_id, const int32_t* d_top
     } else if (d_out_draft_ids || d_out_conf) {
         df_candidate_walk_direct_kernel<<<slots, 256, 0, stream>>>(
             d_anchor_id, d_top_ids, d_top_logprobs, d_sel_h,
-            d_pred_codebook, d_succ_codebook, d_out_draft_ids, d_out_conf, D1, top_k, rank);
+            d_pred_codebook, d_succ_codebook, d_out_draft_ids, d_out_conf, D1, top_k, rank, root_weight);
     }
 }
 

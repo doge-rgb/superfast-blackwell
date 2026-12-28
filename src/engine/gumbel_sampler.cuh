@@ -15,7 +15,7 @@
 #include "sf_engine.hpp"
 #include "tree_planner.hpp"
 
-#include <cuda_runtime.h>
+#include "sf_gpu.hpp"
 #include <cstdint>
 
 namespace sf {
@@ -40,6 +40,23 @@ struct alignas(16) DeviceRowSampleParams {
     uint8_t  active        = 1;     // 0 = padded inactive row
     uint8_t  pad[7]        = {};
 };
+static_assert(sizeof(DeviceRowSampleParams) == 80 && alignof(DeviceRowSampleParams) == 16);
+static_assert(offsetof(DeviceRowSampleParams, seed) == 0);
+static_assert(offsetof(DeviceRowSampleParams, draw_pos) == 8);
+static_assert(offsetof(DeviceRowSampleParams, tree_anc_mask) == 16);
+static_assert(offsetof(DeviceRowSampleParams, temperature) == 24);
+static_assert(offsetof(DeviceRowSampleParams, top_p) == 28);
+static_assert(offsetof(DeviceRowSampleParams, min_p) == 32);
+static_assert(offsetof(DeviceRowSampleParams, top_k) == 36);
+static_assert(offsetof(DeviceRowSampleParams, rep_penalty) == 40);
+static_assert(offsetof(DeviceRowSampleParams, freq_penalty) == 44);
+static_assert(offsetof(DeviceRowSampleParams, pres_penalty) == 48);
+static_assert(offsetof(DeviceRowSampleParams, hist_offset) == 52);
+static_assert(offsetof(DeviceRowSampleParams, hist_len) == 56);
+static_assert(offsetof(DeviceRowSampleParams, slot_row0) == 60);
+static_assert(offsetof(DeviceRowSampleParams, want_logprobs) == 64);
+static_assert(offsetof(DeviceRowSampleParams, active) == 68);
+static_assert(offsetof(DeviceRowSampleParams, pad) == 69);
 
 struct alignas(16) DeviceRowLogprobOut {
     float   chosen_logprob                = 0.0f;
@@ -47,6 +64,11 @@ struct alignas(16) DeviceRowLogprobOut {
     int32_t top_ids[kMaxTopLogprobsOut]   = {};
     float   top_lps[kMaxTopLogprobsOut]   = {};
 };
+static_assert(sizeof(DeviceRowLogprobOut) == 176 && alignof(DeviceRowLogprobOut) == 16);
+static_assert(offsetof(DeviceRowLogprobOut, chosen_logprob) == 0);
+static_assert(offsetof(DeviceRowLogprobOut, num_top) == 4);
+static_assert(offsetof(DeviceRowLogprobOut, top_ids) == 8);
+static_assert(offsetof(DeviceRowLogprobOut, top_lps) == 88);
 
 // Launch tree-aware penalty pre-pass (if `any_penalties`) + exact Coupled Philox4x32-10 Gumbel-Max
 // sampling across `M` rows of `d_logits [M, vocab_size]`.

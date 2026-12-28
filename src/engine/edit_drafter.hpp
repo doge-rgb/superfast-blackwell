@@ -19,7 +19,7 @@ namespace sf {
 class CopyPredictionDrafter {
 public:
     static constexpr int    kGram          = 4;
-    static constexpr int32_t kMaxCopyWidth = 31; // anchor + 31 drafts
+    static constexpr int32_t kMaxCopyWidth = 63; // anchor + 63 drafts
     static constexpr size_t kMaxOccPerGram = 8;
 
     void reset() {
@@ -354,14 +354,21 @@ public:
     }
 
     std::vector<int32_t> extend_chain(const int32_t* history, size_t n,
-                                      const std::vector<uint8_t>& literals, int cap) const {
+                                      const std::vector<uint8_t>& literals, int cap,
+                                      const int32_t* extra = nullptr, size_t count = 0) const {
         if (cap < 4 || size_ != n || n < 9) return {};
+        // Match a hypothetical continuation without adding it to verified history.
+        std::array<int32_t, 12> tip{};
+        size_t use = std::min(count, tip.size());
+        size_t old_count = std::min(n, tip.size() - use);
+        std::copy_n(history + n - old_count, old_count, tip.end() - use - old_count);
+        if (use) std::copy_n(extra + count - use, use, tip.end() - use);
         int syntax = 0;
-        for (size_t i = n - 6; i < n; ++i) syntax += literal(history[i], literals);
+        for (size_t i = 6; i < 12; ++i) syntax += literal(tip[i], literals);
         if (syntax < 2) return {};
         for (size_t w : windows_) {
             if (n < w + 4) continue;
-            const int32_t* tail = history + n - w;
+            const int32_t* tail = tip.data() + tip.size() - w;
             const auto it = index_.find(hash(tail, w, literals));
             if (it == index_.end() || it->second + w + 4 > n) continue;
             const int32_t* old = history + it->second;
@@ -418,26 +425,29 @@ private:
     std::unordered_map<uint64_t, size_t> index_;
 };
 
-// A direct-mapped table for one request. Keep winners from rejected paths as
+// A two-way set-associative table for one request. Keep winners from rejected paths as
 // well as the accepted path. A collision evicts a hint and never aliases it.
 class TargetLogitRecycler {
     struct Hint { int32_t prev = -1, token = -1, next = -1; };
-    std::array<Hint, 1024> hints_{};
+    std::array<std::array<Hint, 2>, 8192> hints_{};
 
     static size_t slot(int32_t prev, int32_t token) noexcept {
         const uint32_t h = uint32_t(prev) * 0x9e3779b9u ^ uint32_t(token) * 0x85ebca6bu;
-        return h >> 22;
+        return h >> 19;
     }
 
 public:
     void record(int32_t prev, int32_t token, int32_t next) noexcept {
-        if (static_cast<uint32_t>(next) < kVocabSize)
-            hints_[slot(prev, token)] = {prev, token, next};
+        if (static_cast<uint32_t>(next) >= kVocabSize) return;
+        auto& ways = hints_[slot(prev, token)];
+        if (ways[0].prev != prev || ways[0].token != token) ways[1] = ways[0];
+        ways[0] = {prev, token, next};
     }
 
     int32_t lookup(int32_t prev, int32_t token) const noexcept {
-        const Hint& h = hints_[slot(prev, token)];
-        return h.prev == prev && h.token == token ? h.next : -1;
+        for (const Hint& h : hints_[slot(prev, token)])
+            if (h.prev == prev && h.token == token) return h.next;
+        return -1;
     }
 };
 

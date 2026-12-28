@@ -1,0 +1,72 @@
+{
+  "backend": "direct",
+  "binary_sha256": "ebe61ce3145b673ee1c50aeb9cd39182706a729eced1f70505e1227f0a19bd14",
+  "server_args": [
+    "--alias",
+    "qwen4-35b-a3b",
+    "--kv",
+    "int8",
+    "--max-context",
+    "1048576",
+    "--kv-pool-tokens",
+    "1048576",
+    "--max-running",
+    "64",
+    "--drafter",
+    "hybrid",
+    "--spec",
+    "32",
+    "--spec-chain",
+    "31",
+    "--no-two-block-df",
+    "--vram-reserve-mib",
+    "24576",
+    "--fit-max-tokens"
+  ],
+  "started_utc": "2026-12-28T07:28:29Z",
+  "switches": {},
+  "health_s": 2.0638400690004346,
+  "health": {
+    "status": "ok",
+    "service": "superfast",
+    "loaded": true,
+    "model": "qwen4-35b-a3b",
+    "architecture": "qwen4exp",
+    "vocab_size": 248320,
+    "max_context": 1048576,
+    "kv_capacity_tokens": 1077248,
+    "kv_pages_total": 16832,
+    "max_running": 64,
+    "in_flight": 0
+  },
+  "libs": [
+    "/usr/lib/ld-linux-aarch64.so.1",
+    "/usr/lib/libc.so.6",
+    "/usr/lib/libgcc_s.so.1",
+    "/usr/lib/libm.so.6",
+    "/usr/lib/libstdc++.so.6.0.35"
+  ],
+  "peaks": {
+    "rss_gib": 56.599151611328125,
+    "gpu_gib": 56.2548828125,
+    "uma_delta_gib": 55.7339973449707
+  },
+  "tag": "m5-1227-1448",
+  "pairings": {
+    "cuda_8d73939": {
+      "request_sha256_matches": 32,
+      "prompt_tokens_matches": 32,
+      "exact_output_matches": 0
+    },
+    "q8_e0869b1": {
+      "request_sha256_matches": 32,
+      "prompt_tokens_matches": 32,
+      "exact_output_matches": 0
+    },
+    "bf16_a7a6226": {
+      "request_sha256_matches": 32,
+      "prompt_tokens_matches": 32,
+      "exact_output_matches": 0
+    }
+  }
+}

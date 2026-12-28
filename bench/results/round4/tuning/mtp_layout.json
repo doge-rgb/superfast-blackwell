@@ -1,0 +1,51 @@
+{
+  "kind": "CPU layout and arithmetic only",
+  "mtp_dense_bytes": 69106688,
+  "mtp_dense_tensors": 29,
+  "mtp_experts_bytes": 226492416,
+  "experts": 256,
+  "expert_bytes": 884736,
+  "expert_hidden": 2048,
+  "expert_ff": 512,
+  "expert_plane_byte_offsets": {
+    "gate_up_codes": 0,
+    "down_codes": 524288,
+    "gate_up_scales": 786432,
+    "down_scales": 851968
+  },
+  "samples": {
+    "0": {
+      "scale_range": [
+        0.02001953125,
+        0.474609375
+      ],
+      "synthetic_q8_dots": [
+        79.85986328125,
+        -45.839447021484375,
+        -34.21826171875
+      ]
+    },
+    "128": {
+      "scale_range": [
+        0.01336669921875,
+        0.75
+      ],
+      "synthetic_q8_dots": [
+        25.5916748046875,
+        -57.3577880859375,
+        -19.501708984375
+      ]
+    },
+    "255": {
+      "scale_range": [
+        0.0181884765625,
+        0.9296875
+      ],
+      "synthetic_q8_dots": [
+        -46.1448974609375,
+        83.107421875,
+        12.622314453125
+      ]
+    }
+  }
+}

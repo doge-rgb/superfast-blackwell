@@ -1,0 +1,739 @@
+{
+  "arch": "sm_121a",
+  "abi": 8,
+  "image_sha256": "3da69b44013a3de9bcb69b4bbaffb5e4342162d701d5f4dfbedb64bd8215c623",
+  "image_bytes": 3440128,
+  "entries": 280,
+  "arguments": 2096,
+  "resources": {
+    "df_window_merge_kernel<4>": {
+      "regs": 32,
+      "smem": 0,
+      "size": 4224
+    },
+    "df_window_splitk_kernel<4>": {
+      "regs": 40,
+      "smem": 9224,
+      "size": 7552
+    },
+    "df_qk_prepare_kernel": {
+      "regs": 22,
+      "smem": 1552,
+      "size": 3968
+    },
+    "df_kv_commit5_kernel": {
+      "regs": 21,
+      "smem": 1552,
+      "size": 3072
+    },
+    "df_kv_commit_kernel": {
+      "regs": 21,
+      "smem": 1552,
+      "size": 2944
+    },
+    "q6_stream_kernel<16,2>": {
+      "regs": 123,
+      "smem": 0,
+      "size": 11008
+    },
+    "q6_stream_kernel<16,1>": {
+      "regs": 96,
+      "smem": 0,
+      "size": 9088
+    },
+    "q6_stream_kernel<8,2>": {
+      "regs": 123,
+      "smem": 0,
+      "size": 11008
+    },
+    "q6_stream_kernel<8,1>": {
+      "regs": 96,
+      "smem": 0,
+      "size": 9088
+    },
+    "df_kv_planes_mma8_kernel<2>": {
+      "regs": 116,
+      "smem": 33792,
+      "size": 8064
+    },
+    "df_kv_planes_mma8_kernel<1>": {
+      "regs": 90,
+      "smem": 17408,
+      "size": 6784
+    },
+    "draft_bf16_mma8_kernel<2>": {
+      "regs": 79,
+      "smem": 0,
+      "size": 6784
+    },
+    "draft_bf16_mma8_kernel<1>": {
+      "regs": 72,
+      "smem": 0,
+      "size": 7040
+    },
+    "draft_planes_mma8_kernel<2>": {
+      "regs": 120,
+      "smem": 33792,
+      "size": 11392
+    },
+    "draft_planes_mma8_kernel<1>": {
+      "regs": 96,
+      "smem": 17408,
+      "size": 10240
+    },
+    "df_dyn_conv2_kernel": {
+      "regs": 22,
+      "smem": 0,
+      "size": 1536
+    },
+    "moe_deterministic_combine_kernel<true>": {
+      "regs": 40,
+      "smem": 0,
+      "size": 2816
+    },
+    "moe_fp4_grouped_mxf4_kernel<false,false>": {
+      "regs": 160,
+      "smem": 40192,
+      "size": 12544
+    },
+    "moe_fp4_grouped_mxf4_kernel<false,true>": {
+      "regs": 160,
+      "smem": 40192,
+      "size": 13312
+    },
+    "moe_fp4_quantize_kernel<1,512,false,false>": {
+      "regs": 40,
+      "smem": 0,
+      "size": 5504
+    },
+    "moe_fp4_grouped_mxf4_kernel<true,false>": {
+      "regs": 154,
+      "smem": 40192,
+      "size": 26752
+    },
+    "moe_fp4_quantize_kernel<4,2048,false,false>": {
+      "regs": 96,
+      "smem": 0,
+      "size": 16512
+    },
+    "moe_deterministic_combine_kernel<false>": {
+      "regs": 40,
+      "smem": 0,
+      "size": 1792
+    },
+    "moe_fp4_stream_kernel<false>": {
+      "regs": 106,
+      "smem": 40000,
+      "size": 7552
+    },
+    "moe_fp4_stream_kernel<true>": {
+      "regs": 114,
+      "smem": 20512,
+      "size": 11136
+    },
+    "moe_fp4_quantize_kernel<1,512,true,false>": {
+      "regs": 40,
+      "smem": 0,
+      "size": 6016
+    },
+    "moe_fp4_quantize_kernel<1,512,true,true>": {
+      "regs": 35,
+      "smem": 0,
+      "size": 3712
+    },
+    "moe_fp4_bulk_kernel<false,false,false,false,false>": {
+      "regs": 48,
+      "smem": 13832,
+      "size": 4352
+    },
+    "moe_fp4_bulk_kernel<false,false,true,false,false>": {
+      "regs": 48,
+      "smem": 18440,
+      "size": 5248
+    },
+    "moe_fp4_bulk_kernel<false,false,false,true,false>": {
+      "regs": 40,
+      "smem": 13832,
+      "size": 4224
+    },
+    "moe_fp4_bulk_kernel<false,false,true,true,false>": {
+      "regs": 44,
+      "smem": 18440,
+      "size": 5120
+    },
+    "moe_fp4_bulk_kernel<true,false,false,false,true>": {
+      "regs": 114,
+      "smem": 42504,
+      "size": 13184
+    },
+    "moe_fp4_bulk_kernel<true,false,false,false,false>": {
+      "regs": 64,
+      "smem": 23816,
+      "size": 9984
+    },
+    "moe_fp4_bulk_kernel<true,false,true,false,false>": {
+      "regs": 97,
+      "smem": 42504,
+      "size": 10880
+    },
+    "moe_fp4_bulk_kernel<true,false,false,true,false>": {
+      "regs": 64,
+      "smem": 23816,
+      "size": 9600
+    },
+    "moe_fp4_bulk_kernel<true,false,true,true,false>": {
+      "regs": 74,
+      "smem": 42504,
+      "size": 10624
+    },
+    "moe_fp4_quantize_kernel<4,2048,true,false>": {
+      "regs": 96,
+      "smem": 0,
+      "size": 17408
+    },
+    "moe_fp4_quantize_kernel<4,2048,true,true>": {
+      "regs": 89,
+      "smem": 0,
+      "size": 8192
+    },
+    "moe_softmax_top8_and_shexp_gate_kernel<true>": {
+      "regs": 36,
+      "smem": 0,
+      "size": 13184
+    },
+    "moe_softmax_top8_and_shexp_gate_kernel<false>": {
+      "regs": 36,
+      "smem": 0,
+      "size": 11776
+    },
+    "moe_decode_routes_kernel<false>": {
+      "regs": 40,
+      "smem": 2624,
+      "size": 38400
+    },
+    "moe_decode_routes_kernel<true>": {
+      "regs": 40,
+      "smem": 2624,
+      "size": 36096
+    },
+    "bf16_router_kernel<256>": {
+      "regs": 155,
+      "smem": 33792,
+      "size": 22912
+    },
+    "bf16_router_kernel<512>": {
+      "regs": 87,
+      "smem": 33792,
+      "size": 25344
+    },
+    "moe_narrow_bulk_gate_up_swiglu_kernel": {
+      "regs": 61,
+      "smem": 24200,
+      "size": 13824
+    },
+    "moe_build_csr_tiles_kernel": {
+      "regs": 40,
+      "smem": 2112,
+      "size": 15872
+    },
+    "moe_prep_split8_f16_kernel": {
+      "regs": 24,
+      "smem": 1032,
+      "size": 3072
+    },
+    "moe_scalar_down_and_combine_kernel": {
+      "regs": 46,
+      "smem": 1120,
+      "size": 12928
+    },
+    "moe_scalar_gate_up_swiglu_kernel": {
+      "regs": 44,
+      "smem": 0,
+      "size": 12032
+    },
+    "df_candidate_walk_warp_kernel<32>": {
+      "regs": 32,
+      "smem": 0,
+      "size": 7936
+    },
+    "df_candidate_walk_warp_kernel<16>": {
+      "regs": 32,
+      "smem": 0,
+      "size": 5888
+    },
+    "draft_output<4>": {
+      "regs": 36,
+      "smem": 1120,
+      "size": 6144
+    },
+    "draft_shortlist<4,false,false,2>": {
+      "regs": 35,
+      "smem": 1120,
+      "size": 5120
+    },
+    "draft_shortlist<4,true,false,2>": {
+      "regs": 31,
+      "smem": 1120,
+      "size": 4608
+    },
+    "draft_shortlist<4,false,true,4>": {
+      "regs": 28,
+      "smem": 1120,
+      "size": 4608
+    },
+    "draft_shortlist<4,false,true,2>": {
+      "regs": 24,
+      "smem": 1120,
+      "size": 3968
+    },
+    "draft_output<8>": {
+      "regs": 35,
+      "smem": 1120,
+      "size": 5760
+    },
+    "draft_shortlist<8,false,false,2>": {
+      "regs": 35,
+      "smem": 1120,
+      "size": 5120
+    },
+    "draft_shortlist<8,true,false,2>": {
+      "regs": 31,
+      "smem": 1120,
+      "size": 4608
+    },
+    "draft_shortlist<8,false,true,4>": {
+      "regs": 28,
+      "smem": 1120,
+      "size": 4608
+    },
+    "draft_shortlist<8,false,true,2>": {
+      "regs": 24,
+      "smem": 1120,
+      "size": 3968
+    },
+    "draft_head_mma<1>": {
+      "regs": 40,
+      "smem": 0,
+      "size": 2176
+    },
+    "draft_head_mma<4>": {
+      "regs": 48,
+      "smem": 0,
+      "size": 4608
+    },
+    "draft_head_mma<2>": {
+      "regs": 39,
+      "smem": 0,
+      "size": 2944
+    },
+    "df_candidate_walk_direct_kernel": {
+      "regs": 47,
+      "smem": 1284,
+      "size": 12288
+    },
+    "df_candidate_walk_kernel": {
+      "regs": 24,
+      "smem": 0,
+      "size": 10752
+    },
+    "df_candidate_pair_scores_kernel": {
+      "regs": 40,
+      "smem": 0,
+      "size": 12288
+    },
+    "draft_blend_root": {
+      "regs": 39,
+      "smem": 7680,
+      "size": 7552
+    },
+    "draft_rescore": {
+      "regs": 39,
+      "smem": 4096,
+      "size": 4480
+    },
+    "draft_rescore_row": {
+      "regs": 45,
+      "smem": 3200,
+      "size": 2304
+    },
+    "draft_context_scores": {
+      "regs": 40,
+      "smem": 4096,
+      "size": 5248
+    },
+    "draft_final_topk_lse_reduce_kernel": {
+      "regs": 39,
+      "smem": 4100,
+      "size": 13952
+    },
+    "draft_exact_topk_lse_kernel": {
+      "regs": 60,
+      "smem": 0,
+      "size": 9216
+    },
+    "mtp_expert_down": {
+      "regs": 40,
+      "smem": 0,
+      "size": 2944
+    },
+    "mtp_pack_down": {
+      "regs": 18,
+      "smem": 0,
+      "size": 2560
+    },
+    "mtp_expert_gate": {
+      "regs": 40,
+      "smem": 0,
+      "size": 5888
+    },
+    "mtp_route": {
+      "regs": 34,
+      "smem": 1056,
+      "size": 7680
+    },
+    "mtp_attention_merge": {
+      "regs": 38,
+      "smem": 3076,
+      "size": 10112
+    },
+    "mtp_attention_parts": {
+      "regs": 40,
+      "smem": 9280,
+      "size": 6272
+    },
+    "mtp_norm_rope": {
+      "regs": 25,
+      "smem": 1312,
+      "size": 2560
+    },
+    "mtp_add_embedding": {
+      "regs": 12,
+      "smem": 0,
+      "size": 512
+    },
+    "mtp_commit_input": {
+      "regs": 24,
+      "smem": 0,
+      "size": 1408
+    },
+    "mtp_root_input": {
+      "regs": 18,
+      "smem": 0,
+      "size": 640
+    },
+    "mtp_bind_slot": {
+      "regs": 10,
+      "smem": 0,
+      "size": 384
+    }
+  },
+  "artifacts": {
+    "superfast": {
+      "sha256": "f866eec12433cd53c0ddd9c9f8a4dee2586f875b2efe3963a85bfbec711c59de",
+      "needed": [
+        "libz.so.1",
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ],
+      "link_map_sha256": "3a89ec09db9d3f331ea0059819a7cba83a75ca30485c45cde22b7da2140a0637"
+    },
+    "superfast-bench": {
+      "sha256": "208dab0d0fd612c51ce5810900c3aa7ad52d3b06072bc5fc2c6cd0629312b850",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ],
+      "link_map_sha256": "b6573c85088ab77586e45d696a331506a2c229968e8c4d4ad5ad076aff8e5c74"
+    },
+    "test_direct": {
+      "sha256": "787dfc3c6b52913f68db9b954872b7078ec446d87675cdf176ee714b7dda65ad",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_pack": {
+      "sha256": "c553275e9e5ec53c57734a309913217e9231c8bebbb6513ad728622bf7936fb5",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_tokenizer": {
+      "sha256": "fca4491af8aba32b4a4500b225f9db49cc474cfa96e26627be3ffd74d61cc853",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_tokenizer_http": {
+      "sha256": "a309c13706a7a2c88c97ffc1c10e6463f1c866842a0797eea1bcb30cb5f6211a",
+      "needed": [
+        "libz.so.1",
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_gemm_gpu": {
+      "sha256": "a0a2675b72c55c25bcfe183b4b987bde7e5105a58a75389bbfb42e8448a8ff2c",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_attn_gpu": {
+      "sha256": "c4b548331efad3720f4b781ebd7758f85bf7e6c9cbf99dbee40da62552d024a8",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_engine_spec_unit": {
+      "sha256": "7717d229327bae357f599a89bb4e35dccfe2fe94e0855620d49aea5e3938a203",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_engine": {
+      "sha256": "f3d310bdbe6e84a299b8bc02825914c6fca7501109be51178c23c1f8a5632390",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    }
+  },
+  "runtime_maps": {
+    "ab-direct.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "tools-direct.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "m5/portable.resources.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "m5/c16.resources.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "m5/long128.resources.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "decode-trace.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "forward/r6/paired.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "forward/r6/portable.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "forward/r6/decode-trace.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "forward/r7/paired.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "forward/r7/portable.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "forward/r7/decode-trace.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "reverse/r7/paired.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "reverse/r7/portable.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "reverse/r7/decode-trace.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "reverse/r6/paired.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "reverse/r6/portable.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "reverse/r6/decode-trace.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "test-maps.json#test_direct": [
+      "ld-linux-aarch64.so.1",
+      "ld.so.cache",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "test-maps.json#test_pack": [
+      "ld-linux-aarch64.so.1",
+      "ld.so.cache",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "test-maps.json#test_tokenizer": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "test-maps.json#test_tokenizer_http": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libnss_mdns_minimal.so.2",
+      "libnss_mymachines.so.2",
+      "libnss_resolve.so.2",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "test-maps.json#test_gemm_gpu": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "test-maps.json#test_attn_gpu": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "test-maps.json#test_engine_spec_unit": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "test-maps.json#test_engine": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ]
+  }
+}

@@ -7,9 +7,13 @@
 #include "sf_config.h"
 #include "sf_model.hpp"
 
+#ifdef SF_DIRECT
+#include "sf_gpu.hpp"
+#else
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#endif
 #include <cstdint>
 
 namespace sf::kernels {
@@ -121,6 +125,8 @@ void launch_df_dyn_conv2(const float* d_x, const float* d_dyn_512, const uint16_
                          float* d_out_or_residual, int M, int seg_len, bool is_post_add, cudaStream_t stream);
 
 //    - SwiGLU (`out[i] = silu(gate[i]) * up[i]`)
+void launch_draft_down(const LinearWeight& down, const float* gate, const float* up, float* tmp,
+                       float* out, int rows, const GemmWeightCache* cache, void* workspace, cudaStream_t stream);
 void launch_swiglu_f32(const float* d_gate, const float* d_up, float* d_out, int n_elems, cudaStream_t stream);
 
 // 8. LM Head (`output.weight` [248320, 2048]) & Speculative / DFlash2 Top-K Candidate Scoring
@@ -128,25 +134,33 @@ void launch_swiglu_f32(const float* d_gate, const float* d_up, float* d_out, int
 void launch_lm_head_logits(const LinearWeight& lm_head, const float* d_mixed, float* d_logits, int M,
                            const GemmWeightCache* cache, void* workspace, cudaStream_t stream);
 
-//    - Fast fused Greedy Argmax (`d_out_tokens[M]`) without materializing/reading 248K floats back on host!
+//    - Fast fused Greedy Argmax (`d_out_tokens[M]`). Inactive rows return 0 and cannot force dense refinement.
+//      With both tree arrays, up to three active children per parent tighten the exact Q8_0 lower bound.
 void launch_lm_head_argmax(const LinearWeight& lm_head, const float* d_mixed, int32_t* d_out_tokens, int M,
-                           const GemmWeightCache* cache, void* workspace, cudaStream_t stream);
+                           const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
+                           const uint8_t* active_row = nullptr, const int32_t* parent_idx = nullptr,
+                           const int32_t* token_ids = nullptr, int seed_children = 3);
 
-//    - Fused LM-Head Log-Softmax Top-K (`K = 16`) for DFlash2 (`d_top_ids[M, K]`, `d_top_logprobs[M, K]`)
+//    - Fused LM-Head Log-Softmax Top-K (K <= 32) for DFlash2. The proxy keeps 4 or 8 tokens per stripe.
+//      For a single 7- or 15-step draft, mtp_mixed appends one MTP row in both [M+1,K] outputs.
+//      Row zero combines both heads' candidates with MTP weight mtp_quarters / 4.
 void launch_lm_head_topk_logprobs(const LinearWeight& lm_head, const float* d_normed_x,
                                   int32_t* d_top_ids, float* d_top_logprobs, int M, int top_k,
-                                  const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool compact = false);
+                                  const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
+                                  bool compact = false, const int32_t* d_context = nullptr, int rows_per_slot = 0,
+                                  int keep = 4, const float* mtp_mixed = nullptr, int mtp_quarters = 0);
 
 //    - DFlash2 Candidate Selector Rescoring (`score[p, k] = logprob[p, k] + sum_i bf16(pred[prev, i]) * sel_h[p, i] * bf16(succ[cand, i])`)
 //      Computes both greedy linear draft path `d_out_draft_ids[D1]` + `d_out_conf[D1]` AND optional full `[D1, top_k, top_k]` transition
 //      scores `d_out_pair_scores` so the tree planner can expand multi-branch speculative trees at low-confidence positions!
 //      For multiple slots, anchors are at d_anchor_id[slot * (D1 + 1)] in the original masked blocks.
 //      All candidate arrays use contiguous D1-row segments per slot, excluding anchors.
+//      The MTP weight attenuates only the position-zero bilinear term.
 void launch_df_candidate_select(const int32_t* d_anchor_id, const int32_t* d_top_ids, const float* d_top_logprobs,
                                 const float* d_sel_h, const uint16_t* d_pred_codebook, const uint16_t* d_succ_codebook,
                                 int D1, int top_k, int rank,
                                 int32_t* d_out_draft_ids, float* d_out_conf, float* d_out_pair_scores,
-                                cudaStream_t stream, int slots = 1);
+                                cudaStream_t stream, int slots = 1, int mtp_quarters = 0);
 
 
 // ===========================================================================
@@ -164,6 +178,7 @@ enum class KvPrecision : int {
     INT8 = 0,   // default: high accuracy + 2x bandwidth at 10K-128K+ context
     FP8  = 1,
     BF16 = 2,
+    NVFP4 = 3,  // E2M1 pairs and one unsigned E4M3 scale per 16 values
 };
 
 struct AttnPoolConfig {
@@ -171,6 +186,7 @@ struct AttnPoolConfig {
     int         max_context     = 32768;  // max tokens per slot (or shared page pool capacity)
     int         max_tree_nodes  = kMaxTreeNodes;
     KvPrecision kv_precision    = KvPrecision::INT8;
+    bool        vision = false;
     int         kv_pool_tokens  = 0;      // Shared across all slots. Zero follows max_context.
 };
 
@@ -182,6 +198,8 @@ int64_t attn_pool_capacity_tokens(const AttnStatePool* pool) noexcept;
 bool attn_ensure_writable_pages(AttnStatePool* pool, int slot, int tok_begin, int tok_end, cudaStream_t stream);
 
 // Reset a sequence slot to empty (pos = 0), or fork/copy `[0 .. prefix_len)` KV pages + GDN state from `src_slot` to `dst_slot`
+constexpr int kMaxImages = 16;
+bool attn_image_grids(AttnStatePool*, int slot, const int32_t* grids, cudaStream_t stream);
 void attn_slot_reset(AttnStatePool* pool, int slot, cudaStream_t stream);
 bool attn_slot_copy_prefix(AttnStatePool* pool, int dst_slot, int src_slot, int prefix_len, cudaStream_t stream);
 
@@ -202,6 +220,18 @@ struct VerifyTreeMeta {
     // Use with speculative and commit_gdn_root. The commit call must set conv_committed.
     bool            independent_roots = false;
 };
+static_assert(sizeof(VerifyTreeMeta) == 64 && alignof(VerifyTreeMeta) == 8);
+static_assert(offsetof(VerifyTreeMeta, M) == 0);
+static_assert(offsetof(VerifyTreeMeta, slot) == 4);
+static_assert(offsetof(VerifyTreeMeta, d_slots) == 8);
+static_assert(offsetof(VerifyTreeMeta, d_pos) == 16);
+static_assert(offsetof(VerifyTreeMeta, d_past_len) == 24);
+static_assert(offsetof(VerifyTreeMeta, d_parent_idx) == 32);
+static_assert(offsetof(VerifyTreeMeta, d_tree_mask) == 40);
+static_assert(offsetof(VerifyTreeMeta, d_active_row) == 48);
+static_assert(offsetof(VerifyTreeMeta, speculative) == 56);
+static_assert(offsetof(VerifyTreeMeta, commit_gdn_root) == 57);
+static_assert(offsetof(VerifyTreeMeta, independent_roots) == 58);
 
 // 1. GDN (Gated DeltaNet) Sequence Mixer Post-Projection Kernel (`gdn_layer_idx` in 0..29, corresponding to model layer `l`)
 //    Inputs already projected by the GEMM kernels (or fused):
@@ -233,6 +263,9 @@ struct GdnInt8Activation {
     uint2* codes = nullptr;
     float* scales = nullptr;
 };
+static_assert(sizeof(GdnInt8Activation) == 16 && alignof(GdnInt8Activation) == 8);
+static_assert(offsetof(GdnInt8Activation, codes) == 0);
+static_assert(offsetof(GdnInt8Activation, scales) == 8);
 
 // A nonempty projection lets the GDN epilogue write straight into the
 // existing GEMM workspace. Consume it before reusing that workspace.
@@ -244,6 +277,12 @@ struct GdnQ6Projection {
     const float2* scales = nullptr;
     explicit operator bool() const { return slabs || i8.codes; }
 };
+static_assert(sizeof(GdnQ6Projection) == 48 && alignof(GdnQ6Projection) == 8);
+static_assert(offsetof(GdnQ6Projection, slabs) == 0);
+static_assert(offsetof(GdnQ6Projection, weight) == 8);
+static_assert(offsetof(GdnQ6Projection, i8) == 16);
+static_assert(offsetof(GdnQ6Projection, fragments) == 32);
+static_assert(offsetof(GdnQ6Projection, scales) == 40);
 GdnQ6Projection prepare_gdn_q6_projection(const LinearWeight& w, int M,
                                           const GemmWeightCache* cache, void* workspace, bool use_int8 = true);
 void launch_gdn_q6_projection(GdnQ6Projection input, float* y, int M, cudaStream_t stream);
@@ -284,6 +323,25 @@ void launch_attn_commit_accepted(AttnStatePool* pool, int slot, int past_len_bef
                                  const int32_t* d_accepted_indices, const int32_t* d_n_accepted, int n_accepted_host,
                                  cudaStream_t stream, bool gdn_root_committed = false,
                                  bool conv_committed = false);
+
+// One device-resident slice per distinct slot. A zero count pads a graph bucket.
+// The scheduler reserves the writable page range before capture and keeps both
+// arrays alive until the last consumer has completed. The verifier already
+// advanced the GDN recurrent root (and the convolution for independent roots).
+struct CommitSlice {
+    int32_t slot, pos0, row_off, n_rows;
+};
+static_assert(sizeof(CommitSlice) == 16 && alignof(CommitSlice) == 4);
+static_assert(offsetof(CommitSlice, slot) == 0 && offsetof(CommitSlice, pos0) == 4 &&
+              offsetof(CommitSlice, row_off) == 8 && offsetof(CommitSlice, n_rows) == 12);
+
+// Set replay_root when verification left the matrix untouched. Even a
+// one-row acceptance must then replay the anchor. With a fused anchor,
+// any_multirow may be false only when no slot keeps a descendant.
+void launch_commit_batch(AttnStatePool* pool, float* d_ple_hist, const float* d_ple_norm_out,
+                         const int32_t* d_accepted, const CommitSlice* d_slices, int count,
+                         bool independent_roots, bool any_multirow, cudaStream_t stream,
+                         bool replay_root = false);
 
 // 4. DFlash2 Drafter KV Commit & Causal Sliding-Window (2048) GQA Attention (`df_layer_idx` in 0..4)
 //    - `launch_df_kv_commit`: applies `k_norm` (BF16 [128]) + full 128-dim NeoX RoPE (theta=1e7) to `d_k_ctx [M, 256]`

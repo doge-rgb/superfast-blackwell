@@ -27,9 +27,18 @@ void download(std::vector<T>& host, const T* src, cudaStream_t stream) {
 
 void measure_draft_recall(const LinearWeight& head, const float* x,
                           int32_t* ids, float* lp, int M, int K,
-                          const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool compact) {
+                          const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool compact,
+                          const int32_t* context, int rows_per_slot, int keep,
+                          const float* mtp_mixed, int mtp_quarters) {
+    // The recall report samples ordinary seven-position, top-16 drafts.
+    // A joint head also writes the padded MTP row, outside that report.
+    if (mtp_mixed || M != 7 || K != 16) {
+        launch_lm_head_topk_logprobs(head, x, ids, lp, M, K, cache, workspace, stream, compact,
+                                      context, rows_per_slot, keep, mtp_mixed, mtp_quarters);
+        return;
+    }
     if (!cache || !cache->find_draft_head(head.data) || !cache->find_q80(head.data) ||
-        M != 7 || K != 16 || head.rows != kVocabSize) {
+        head.rows != kVocabSize) {
         std::fprintf(stderr, "Expected screened Q8_0 head, seven draft rows and Top-16\n");
         std::abort();
     }
@@ -37,7 +46,8 @@ void measure_draft_recall(const LinearWeight& head, const float* x,
     static thread_local unsigned ordinal = 0;
     const unsigned n = ordinal++;
     auto propose = [&](const GemmWeightCache* view) {
-        launch_lm_head_topk_logprobs(head, x, ids, lp, M, K, view, workspace, stream, compact);
+        launch_lm_head_topk_logprobs(head, x, ids, lp, M, K, view, workspace, stream, compact,
+                                      context, rows_per_slot, keep);
     };
     if (n % 8 != 0) {
         propose(cache);

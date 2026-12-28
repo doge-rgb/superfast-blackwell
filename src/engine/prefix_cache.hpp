@@ -6,6 +6,7 @@
 // ============================================================================
 
 #include "sf_config.h"
+#include "sf_mtp.cuh"
 #include "sf_kernels.cuh"
 
 #include <algorithm>
@@ -34,7 +35,8 @@ class PrefixCheckpointCache {
 public:
     PrefixCheckpointCache() = default;
 
-    void init(int cache_slot_begin, int num_cache_slots) {
+    void init(int cache_slot_begin, int num_cache_slots, NativeMtp* mtp = nullptr) {
+        mtp_ = mtp;
         std::lock_guard<std::mutex> lock(mu_);
         slot_begin_ = cache_slot_begin;
         num_slots_  = std::max(0, num_cache_slots);
@@ -63,6 +65,7 @@ public:
                 kernels::attn_slot_reset(attn_pool, e.cache_slot, stream);
             }
             e.valid          = false;
+            if (mtp_) mtp_->clear_checkpoint(e.cache_slot);
             e.has_head_mixed = false;
             e.session_id.clear();
             e.tokens.clear();
@@ -150,6 +153,7 @@ public:
             return res;
         }
 
+        if (mtp_ && !mtp_->restore_checkpoint(dst_active_slot, hit.cache_slot, best_len)) return res;
         if (!kernels::attn_slot_copy_prefix(attn_pool, dst_active_slot, hit.cache_slot, best_len, stream)) {
             return res;
         }
@@ -195,6 +199,7 @@ public:
         if (!attn_pool || cache_slot < slot_begin_ || cache_slot >= slot_begin_ + num_slots_ || matched_len <= 0) {
             return false;
         }
+        if (mtp_ && !mtp_->restore_checkpoint(dst_active_slot, cache_slot, matched_len)) return false;
         if (!kernels::attn_slot_copy_prefix(attn_pool, dst_active_slot, cache_slot, matched_len, stream)) {
             return false;
         }
@@ -298,6 +303,7 @@ public:
             return false;
         }
         dst.valid = false;
+        if (mtp_ && !mtp_->save_checkpoint(dst.cache_slot, src_active_slot, ckpt_len)) return false;
         dst.target_argmax = -1;
         if (d_ple_hist_all != nullptr) {
             constexpr size_t kPleSlotFloats = static_cast<size_t>(kHcDim) * static_cast<size_t>(kPleHistoryRows);
@@ -347,6 +353,7 @@ public:
             kernels::attn_slot_reset(attn_pool, e.cache_slot, stream);
         }
         e.valid          = false;
+        if (mtp_) mtp_->clear_checkpoint(e.cache_slot);
         e.has_head_mixed = false;
         e.tokens.clear();
         e.head_mixed.clear();
@@ -399,6 +406,7 @@ private:
         return h;
     }
 
+    NativeMtp*         mtp_ = nullptr;
     int                slot_begin_       = 0;
     int                num_slots_        = 0;
     uint64_t           tick_             = 0;

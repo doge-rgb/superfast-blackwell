@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "started_utc": "2026-12-28T07:29:05.066261+00:00",
+  "tag": "m5-1227-1448",
+  "suite": "long128",
+  "smoke": false,
+  "context": [
+    8000,
+    32000
+  ],
+  "strategy": "dflash2-tree",
+  "model": "qwen4-35b-a3b",
+  "base_url": "http://127.0.0.1:47123",
+  "plan_sha256": "089d797e06f64a6baac9df591419d7039f24e637c7309cfb638c6ea235b869ac",
+  "batches": {
+    "sf/128k/cold": {
+      "requests": [
+        {
+          "output": {
+            "content": "# Build and Deployment Options in llama.cpp\n\nThe provided documentation covers an extensive range of **build and deployment options** spanning numerous platforms, accelerators, and workflows",
+            "reasoning_content": ""
+          },
+          "output_sha256": "a17964be841bde94d0d4e41777f5e9635bf131aea257349d4116d5a11250a728",
+          "finish_reason": "length",
+          "prompt_tokens": 127514,
+          "completion_tokens": 32,
+          "cached_tokens": 0,
+          "chunks": 32,
+          "ttft_s": 37.342299529999764,
+          "e2e_s": 37.654014357999586,
+          "decode_tps": 101.92662562624476,
+          "request_sha256": "00d6eb5affdfac6dbf2d8e8ed5993b91642550ae072c4b14254ea6cdc38264a7",
+          "messages_sha256": "6732b9fc011537c2df25efaa51ea1ec9275c0931ce4f74b431e5c716d6bd251e"
+        }
+      ],
+      "wall_s": 37.65448451700013,
+      "wall_tps": 0.8498323748278307,
+      "sum_decode_tps": 101.92662562624476,
+      "median_ttft_s": 37.342299529999764,
+      "p95_ttft_s": 37.342299529999764
+    },
+    "sf/128k/repeat": {
+      "requests": [
+        {
+          "output": {
+            "content": "# Build and Deployment Options in llama.cpp\n\nThe provided documentation covers an extensive range of **build and deployment options** spanning numerous platforms, accelerators, and workflows",
+            "reasoning_content": ""
+          },
+          "output_sha256": "a17964be841bde94d0d4e41777f5e9635bf131aea257349d4116d5a11250a728",
+          "finish_reason": "length",
+          "prompt_tokens": 127514,
+          "completion_tokens": 32,
+          "cached_tokens": 127514,
+          "chunks": 32,
+          "ttft_s": 0.002624589000333799,
+          "e2e_s": 0.2927266670003519,
+          "decode_tps": 108.88483308104136,
+          "request_sha256": "00d6eb5affdfac6dbf2d8e8ed5993b91642550ae072c4b14254ea6cdc38264a7",
+          "messages_sha256": "6732b9fc011537c2df25efaa51ea1ec9275c0931ce4f74b431e5c716d6bd251e"
+        }
+      ],
+      "wall_s": 0.29319573800057697,
+      "wall_tps": 109.14210492356143,
+      "sum_decode_tps": 108.88483308104136,
+      "median_ttft_s": 0.002624589000333799,
+      "p95_ttft_s": 0.002624589000333799
+    },
+    "sf/128k/reask": {
+      "requests": [
+        {
+          "output": {
+            "content": "# Performance Tuning and Portability Across the llama.cpp Documentation\n\n## Performance Tuning\n\nThe documents address performance tuning across multiple dimensions—hardware backends, threading",
+            "reasoning_content": ""
+          },
+          "output_sha256": "c46ed7821dbaa22ee398dfdac8994ec867ac4cae8eb854bc2e8da5c1da08f610",
+          "finish_reason": "length",
+          "prompt_tokens": 127514,
+          "completion_tokens": 32,
+          "cached_tokens": 127488,
+          "chunks": 32,
+          "ttft_s": 0.07016706199920009,
+          "e2e_s": 0.38567994899949554,
+          "decode_tps": 100.86913598158979,
+          "request_sha256": "1e60e67fa5907d54789a7ce56bf0db9cde4ff5e1fb23d29921cdfb55e625ef9d",
+          "messages_sha256": "5fdcab13f4714c25aa8248e3ec3ec3fcf8c22ddc1485c503388159af55e86fb3"
+        }
+      ],
+      "wall_s": 0.38675265299934836,
+      "wall_tps": 82.740221047828,
+      "sum_decode_tps": 100.86913598158979,
+      "median_ttft_s": 0.07016706199920009,
+      "p95_ttft_s": 0.07016706199920009
+    }
+  },
+  "median_decode_tps": {}
+}

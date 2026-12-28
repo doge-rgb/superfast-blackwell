@@ -10,12 +10,15 @@
 #include "sf_config.h"
 #include "sf_kernels.cuh"
 #include "sf_model.hpp"
+#include "../vision/tower.hpp"
 
-#include <cuda_runtime.h>
+#include "sf_gpu.hpp"
 #include <cstddef>
 #include <cstdint>
 
 namespace sf {
+
+class NativeMtp;
 
 // Coalesced device-side step metadata buffer (uploaded in 1 async H2D memcpy per decode step!)
 struct alignas(64) DecodeStepMetaBlob {
@@ -28,6 +31,15 @@ struct alignas(64) DecodeStepMetaBlob {
     uint8_t  active_row[kMaxTreeNodes]{};    // [M] 1 = active, 0 = padded inactive row
     uint8_t  pad[64]{};
 };
+static_assert(sizeof(DecodeStepMetaBlob) == 2176 && alignof(DecodeStepMetaBlob) == 64);
+static_assert(offsetof(DecodeStepMetaBlob, token_ids) == 0);
+static_assert(offsetof(DecodeStepMetaBlob, slots) == 256);
+static_assert(offsetof(DecodeStepMetaBlob, positions) == 512);
+static_assert(offsetof(DecodeStepMetaBlob, parent_idx) == 768);
+static_assert(offsetof(DecodeStepMetaBlob, tree_mask) == 1024);
+static_assert(offsetof(DecodeStepMetaBlob, prev2_ids) == 1536);
+static_assert(offsetof(DecodeStepMetaBlob, active_row) == 2048);
+static_assert(offsetof(DecodeStepMetaBlob, pad) == 2112);
 
 // Verification must use one precision for every bucket, including one-row
 // references. Short prompts share the native Q6_K path. Classify requests
@@ -41,20 +53,42 @@ struct DraftBatchInput {
     int32_t tokens[kMaxTreeNodes];
     int32_t positions[kMaxDraftSlots];
     int32_t slots[kMaxDraftSlots];
+    int32_t context[kMaxDraftSlots][kDraftContextRows]; // session-local token IDs, -1 for padding
 };
+static_assert(sizeof(DraftBatchInput) == 384 + kMaxDraftSlots * kDraftContextRows * 4 &&
+              alignof(DraftBatchInput) == 4);
+static_assert(offsetof(DraftBatchInput, tokens) == 0);
+static_assert(offsetof(DraftBatchInput, positions) == 256);
+static_assert(offsetof(DraftBatchInput, slots) == 320);
+static_assert(offsetof(DraftBatchInput, context) == 384);
 
 struct DraftShape {
     int count;
     int width;    // anchor plus causal mask tokens
     int compact;  // number of leading blocks scored against the compact head
 
+    int top_k = kDfTopK;
+    int keep = 4;
+    int mtp_quarters = 0;
+
+    // Top-k, keep and the nonzero steering weight are fixed for an engine.
+    // Distinguish the secondary unsteered block even when count is one.
     static constexpr int stride = kMaxDraftSlots + 1;
-    static constexpr int capacity = (kDfBlockSize - 1) * stride * stride;
-    int index() const { return ((width - 2) * stride + count) * stride + compact; }
+    static constexpr int capacity = 2 * (kDfMaxBlockSize - 1) * stride * stride;
+    int index() const { return (mtp_quarters ? capacity / 2 : 0) + ((width - 2) * stride + count) * stride + compact; }
 };
+
+// Tree rows are provisional. Keep the matrix in registers while walking
+// the tree and write it only once, after the accepted path is known.
+constexpr bool fuse_gdn_root(int rows, bool independent_roots = false) noexcept {
+    return rows == 1 || independent_roots;
+}
 
 // Pre-allocated GPU activation & graph-capture workspace (fixed device pointers!)
 struct EngineGpuBuffers {
+    NativeMtp*          mtp = nullptr;
+    bool                mtp_residuals = false;
+    int                 mtp_first_row = 0;
     // 1. Step metadata (device + pinned host staging)
     DecodeStepMetaBlob* d_meta        = nullptr;
     DecodeStepMetaBlob* h_meta_pinned = nullptr;
@@ -179,7 +213,7 @@ void emit_target_prefill_chunk(
     bool eval_last_token_head,
     bool full_logits,
     int tap_tail_rows,
-    cudaStream_t stream
+    cudaStream_t stream, const std::vector<vision::Span>& image_rows
 );
 
 // Per-slot slice descriptor for fused multi-slot batched prefill (`C = 2..64`)
@@ -217,7 +251,9 @@ void emit_target_batched_prefill(
     cudaStream_t stream
 );
 
-// Project `total_rows` DFlash2 taps ONCE (`fc` + `hidden_norm` + 5x `k_proj, v_proj`) and commit per-slot slices!
+// With all_decode_rows, slices may be null. Commit the fixed number of rows
+// using the accepted indices and slot/position metadata bound for the step.
+// Otherwise scatter each host-specified slice after the shared projection.
 void emit_dflash2_batched_commit_taps(
     const ModelWeights& weights,
     const kernels::GemmWeightCache* gemm_cache,

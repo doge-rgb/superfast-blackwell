@@ -132,6 +132,8 @@ inline constexpr int      kDfFfSize              = 6144;
 inline constexpr int      kDfConvGroup           = 16;            // groups = 2048 / 16 = 128; dyn proj = 4 * 128 = 512
 inline constexpr int      kDfConvGroups          = kHiddenSize / kDfConvGroup; // 128
 inline constexpr int      kDfRank                = 256;           // candidate_selector rank
+inline constexpr int      kDfMaxBlockSize        = 16;
+inline constexpr int      kDfMaxTopK             = 32;
 inline constexpr int      kDfTopK                = 16;            // top-16 logprob candidates per draft position
 
 // ---------------------------------------------------------------------------

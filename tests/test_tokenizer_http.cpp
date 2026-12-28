@@ -798,7 +798,11 @@ void test_agent_protocols(int port, const sf::Tokenizer& tok) {
     check_response_eviction(port);
 }
 
+#include "round5_http.hpp"
+
 } // namespace
+
+#include "round5_constraints.hpp"
 
 int main() {
     sf::Tokenizer tok;
@@ -809,11 +813,14 @@ int main() {
         return 1;
     }
 
+    test_round5_constraints(tok);
+
     // Deterministic zero-GPU mock backend that tokenizes scripted responses using real Qwen4 token IDs!
     std::mutex prefix_mu;
     std::vector<std::vector<int32_t>> cached_prefixes;
     std::atomic<uint64_t> backend_calls{0};
 
+    std::atomic<bool> mock_waiting=false;
     sf::ServerBackend backend{};
     backend.max_context = 1048576;
     backend.max_running = 32;
@@ -865,6 +872,13 @@ int main() {
         const bool thinking_open =
             (prompt_text.size() >= 7 && prompt_text.substr(prompt_text.size() - 7) == "<think>");
 
+        if(prompt_text.find("INTERVENTION_TEST")!=std::string::npos) {
+            mock_waiting=true;
+            CHECK(greq.answer_now!=nullptr);
+            for(int i=0;i<500 && greq.answer_now && !greq.answer_now->load();++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            CHECK(greq.answer_now && greq.answer_now->load());
+        }
         std::string reply_markup;
         const bool agent = prompt_text.find("AGENT_") != std::string::npos;
         if (agent) {
@@ -1013,7 +1027,7 @@ int main() {
         CHECK(hj.get("loaded").as_bool() == true);
         CHECK(hj.get("model").as_string() == "qwen4-35b-a3b");
 
-        auto root = one_shot_http(port, "GET", "/");
+        auto root = one_shot_http(port, "GET", "/v1/status");
         CHECK(root.status == 200);
         sf::json::Value rj;
         CHECK(sf::json::parse(root.body, rj));
@@ -1143,6 +1157,24 @@ int main() {
         CHECK(detj.contains("output"));
     }
 
+    {
+        for (const auto& body : {
+            R"({"input":"hi","reasoning":{"summary":"invalid"}})",
+            R"({"input":[{"type":"context_compaction"}]})",
+            R"({"input":"hi","logit_bias":{"248320":1}})",
+            R"({"input":"hi","logit_bias":{"1":101}})",
+            R"({"input":"hi","grammar":"root ::= unknown"})",
+            R"({"input":"hi","xtc_probability":1.1})",
+            R"({"input":"hi","text":{"format":{"type":"json_schema"}}})"}) {
+            CHECK(one_shot_http(port,"POST","/v1/responses",body).status==400);
+        }
+        auto raw=one_shot_http(port,"POST","/v1/responses",
+            R"({"stream":true,"reasoning":{"effort":"high"},"input":[{"type":"compaction"},{"type":"message","role":"user","content":"17 + 25"}]})");
+        CHECK(raw.status==200);
+        CHECK(raw.body.find("event: response.reasoning_text.delta")!=std::string::npos);
+        CHECK(raw.body.find("response.reasoning_summary")==std::string::npos);
+    }
+
     // 5. OpenAI Responses API (`/v1/responses`) for Codex TUI (Streaming SSE + Custom `apply_patch` Tool)
     {
         auto rr = one_shot_http(
@@ -1184,6 +1216,8 @@ int main() {
     }
 
     test_agent_protocols(port, tok);
+    test_console_api(port);
+    test_live_interrupt(port,mock_waiting);
     srv.stop();
     CHECK(!srv.is_running());
 
@@ -1202,7 +1236,11 @@ int main() {
     CHECK(count("x-api-key: fixture-key\r\n").status == 200);
     CHECK(count("Authorization: Bearer fixture-key\r\n").status == 200);
     CHECK(backend_calls.load() == before_count);
+    CHECK(one_shot_http(key_port,"GET","/v1/models").status==401);
+    for(auto path:{"/docs","/redoc","/openapi.json","/health"}) CHECK(one_shot_http(key_port,"GET",path).status==200);
     protected_server.stop();
+    test_split_and_persistence(tok,backend);
+    test_startup_control(tok,backend);
 
     std::printf("\n=== HTTP SERVER INTEGRATION SUMMARY: %d / %d checks PASSED (%d failures) ===\n",
                 g_checks - g_failures, g_checks, g_failures);

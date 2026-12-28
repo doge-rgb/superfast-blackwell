@@ -16,7 +16,11 @@
 // ============================================================================
 
 #include "sf_server.hpp"
+#include "http_telemetry.hpp"
+#include "web_console.hpp"
+#include "documents.hpp"
 #include "draft_hints.hpp"
+#include "sampling.hpp"
 #include "json.hpp"
 
 #include <arpa/inet.h>
@@ -234,16 +238,23 @@ const char* http_status_reason(int code) noexcept {
         case 204: return "No Content";
         case 400: return "Bad Request";
         case 401: return "Unauthorized";
+        case 403: return "Forbidden";
         case 404: return "Not Found";
+        case 409: return "Conflict";
+        case 415: return "Unsupported Media Type";
+        case 501: return "Not Implemented";
         case 405: return "Method Not Allowed";
         case 413: return "Payload Too Large";
         case 422: return "Unprocessable Entity";
+        case 429: return "Too Many Requests";
         case 500: return "Internal Server Error";
         case 503: return "Service Unavailable";
         default:  return "OK";
     }
 }
 
+// Scoped to a single dispatch on a worker, never read by the GPU scheduler.
+thread_local std::string response_headers;
 struct HttpRequest {
     std::string method;
     std::string raw_target;
@@ -324,8 +335,8 @@ public:
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream; charset=utf-8\r\n"
             "Cache-Control: no-cache\r\n"
-            "X-Accel-Buffering: no\r\n"
-            "Access-Control-Allow-Origin: *\r\n";
+            "X-Accel-Buffering: no\r\n";
+        hdr += response_headers;
         if (chunked_) {
             hdr += "Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
         } else {
@@ -644,24 +655,24 @@ void send_http_response(int fd,
                         std::string_view body,
                         bool keep_alive,
                         int timeout_ms) noexcept {
-    char head[512];
+    char head[4096];
     int n = std::snprintf(
         head,
         sizeof(head),
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %.*s\r\n"
         "Content-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
+        "%s%s"
         "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization, OpenAI-Beta, X-Api-Key, X-Request-Id, Anthropic-Version, Anthropic-Beta\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization, OpenAI-Beta, X-Api-Key, X-Request-Id, X-Client-Request-Id, X-Session-Conversations, X-Session-Id, X-OpenCode-Session-Id, Anthropic-Version, Anthropic-Beta\r\n"
         "Connection: %s\r\n\r\n",
         status_code,
         http_status_reason(status_code),
         static_cast<int>(content_type.size()),
         content_type.data(),
-        body.size(),
+        body.size(), response_headers.c_str(), (status_code==503 || status_code==429)?"Retry-After: 1\r\n":"",
         keep_alive ? "keep-alive" : "close");
-    if (n <= 0) return;
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(head)) return;
     if (body.size() <= 16384) {
         std::string combined;
         combined.reserve(static_cast<size_t>(n) + body.size());
@@ -696,65 +707,7 @@ void send_openai_error(int fd,
     send_json(fd, status_code, root, keep_alive, timeout_ms);
 }
 
-// Extract sampling parameters cleanly from OpenAI / Basalt / vLLM JSON fields
-SamplingParams parse_sampling_params(const json::Value& req, bool is_chat) {
-    SamplingParams sp{};
-    const json::Value* t_val = req.find("temperature");
-    if (t_val && t_val->is_number()) {
-        sp.temperature = static_cast<float>(std::max(0.0, t_val->as_double(0.0)));
-    } else {
-        // Qwen4 default chat sampling when omitted; raw completions default 0.0
-        sp.temperature = is_chat ? 0.6f : 0.0f;
-    }
-
-    if (sp.temperature <= 1e-6f) {
-        sp.temperature = 0.0f;
-        sp.top_p = 1.0f;
-        sp.top_k = 0;
-        sp.min_p = 0.0f;
-    } else {
-        const json::Value* tp = req.find("top_p");
-        sp.top_p = (tp && tp->is_number()) ? static_cast<float>(std::clamp(tp->as_double(0.95), 1e-4, 1.0))
-                                           : (is_chat ? 0.95f : 1.0f);
-        const json::Value* tk = req.find("top_k");
-        sp.top_k = (tk && tk->is_number()) ? static_cast<int32_t>(std::max<int64_t>(0, tk->as_int(0)))
-                                           : (is_chat ? 20 : 0);
-        const json::Value* mp = req.find("min_p");
-        sp.min_p = (mp && mp->is_number()) ? static_cast<float>(std::clamp(mp->as_double(0.0), 0.0, 1.0)) : 0.0f;
-    }
-
-    if (const json::Value* seed_v = req.find("seed"); seed_v && seed_v->is_number()) {
-        sp.seed = static_cast<uint64_t>(seed_v->as_int(0));
-        sp.has_seed = true;
-    }
-    if (const json::Value* rp = req.find("repetition_penalty"); rp && rp->is_number()) {
-        sp.repetition_penalty = static_cast<float>(std::max(0.01, rp->as_double(1.0)));
-    }
-    if (const json::Value* fp = req.find("frequency_penalty"); fp && fp->is_number()) {
-        sp.frequency_penalty = static_cast<float>(fp->as_double(0.0));
-    }
-    if (const json::Value* pp = req.find("presence_penalty"); pp && pp->is_number()) {
-        sp.presence_penalty = static_cast<float>(pp->as_double(0.0));
-    }
-    if (const json::Value* pln = req.find("penalty_last_n"); pln && pln->is_number()) {
-        sp.penalty_last_n = static_cast<int32_t>(std::max<int64_t>(0, pln->as_int(64)));
-    }
-
-    // Logprobs: chat uses bool `logprobs` + int `top_logprobs`; raw completions uses int `logprobs`
-    if (const json::Value* lp = req.find("logprobs")) {
-        if (lp->is_bool() && lp->as_bool()) {
-            int32_t top_lp = 0;
-            if (const json::Value* tlp = req.find("top_logprobs"); tlp && tlp->is_number()) {
-                top_lp = static_cast<int32_t>(std::clamp<int64_t>(tlp->as_int(0), 0, 20));
-            }
-            sp.logprobs = top_lp;
-        } else if (lp->is_number()) {
-            int64_t n = lp->as_int(-1);
-            sp.logprobs = (n >= 0) ? static_cast<int32_t>(std::min<int64_t>(n, 20)) : -1;
-        }
-    }
-    return sp;
-}
+using sampling::parse_sampling_params;
 
 std::vector<std::string> parse_stop_strings(const json::Value& req) {
     std::vector<std::string> stops;
@@ -805,6 +758,8 @@ json::Value build_timings_json(const GenerateResult& res) {
     t.set("draft_n", static_cast<int64_t>(res.draft_depth_offered));
     t.set("draft_n_accepted", static_cast<int64_t>(res.draft_accepted));
     t.set("dflash2_accepted", static_cast<int64_t>(res.dflash2_accepted));
+    t.set("mtp_accepted", static_cast<int64_t>(res.mtp_accepted));
+    t.set("mtp_proposed", static_cast<int64_t>(res.mtp_proposed));
     t.set("suffix_accepted", static_cast<int64_t>(res.suffix_accepted));
     t.set("mean_accepted_len", std::round(res.mean_accepted_len * 1000.0) / 1000.0);
     t.set("acceptance_rate", std::round(res.acceptance_rate * 10000.0) / 10000.0);
@@ -878,6 +833,8 @@ GenerateResult merge_two_pass_results(const GenerateResult& r1, const GenerateRe
     m.draft_tree_nodes_verified = r1.draft_tree_nodes_verified + r2.draft_tree_nodes_verified;
     m.draft_accepted = r1.draft_accepted + r2.draft_accepted;
     m.dflash2_accepted = r1.dflash2_accepted + r2.dflash2_accepted;
+    m.mtp_accepted = r1.mtp_accepted + r2.mtp_accepted;
+    m.mtp_proposed = r1.mtp_proposed + r2.mtp_proposed;
     m.suffix_accepted = r1.suffix_accepted + r2.suffix_accepted;
 
     m.queue_wait_ms = r1.queue_wait_ms;
@@ -916,6 +873,13 @@ class ResponseHistory {
     static constexpr size_t max_bytes = 128u << 20;
 
 public:
+    void clear() {
+        std::lock_guard lock(mu_);
+        by_id_.clear();
+        lru_.clear();
+        bytes_=0;
+    }
+
     Snapshot lookup(const std::string& id) {
         std::lock_guard lock(mu_);
         auto it = by_id_.find(id);
@@ -973,7 +937,7 @@ struct ResponsesTranslation {
             item.set("name", flat.substr(it->second.size() + 1));
         }
     }
-    std::string                       reasoning_summary_mode = "auto"; // "auto", "concise", "detailed", "none"
+    std::string                       reasoning_summary_mode = "none"; // "auto", "concise", "detailed", "none"
     std::string                       effective_effort;
 };
 
@@ -1048,7 +1012,20 @@ bool translate_responses_request(const json::Value& req,
         u.set("content", inp->as_string());
         messages.push_back(std::move(u));
     } else if (inp->is_array()) {
+        bool compact=false, conversation=false;
         for (const auto& item : inp->as_array()) {
+            const auto& type=item.get("type").as_string();
+            if (type=="compaction" || type=="context_compaction") {
+                flush_pending_asst();
+                compact=true;
+                auto msg=json::Value::object();
+                msg.set("role","user");
+                msg.set("content","[Compacted context unavailable]");
+                messages.push_back(std::move(msg));
+                continue;
+            }
+            if (item.is_string() || item.contains("role") || type=="message" ||
+                type=="function_call_output" || type=="custom_tool_call_output") conversation=true;
             if (item.is_string()) {
                 flush_pending_asst();
                 json::Value u = json::Value::object();
@@ -1125,6 +1102,10 @@ bool translate_responses_request(const json::Value& req,
             }
         }
         flush_pending_asst();
+        if (compact && !conversation) {
+            err="A compaction snapshot alone cannot be replayed";
+            return false;
+        }
     }
 
     if (messages.empty()) {
@@ -1191,6 +1172,7 @@ bool translate_responses_request(const json::Value& req,
         fn.set("name", flat);
         if (!desc.empty() || t.contains("description")) fn.set("description", std::move(desc));
         fn.set("parameters", std::move(params));
+        if (t.contains("strict")) fn.set("strict", t.get("strict"));
         auto wrap = json::Value::object();
         wrap.set("type", "function");
         wrap.set("function", std::move(fn));
@@ -1235,8 +1217,13 @@ bool translate_responses_request(const json::Value& req,
         if (const json::Value* eff = r->find("effort"); eff && eff->is_string()) {
             effort = eff->as_string();
         }
-        if (const json::Value* sum = r->find("summary"); sum && sum->is_string()) {
-            out.reasoning_summary_mode = sum->as_string();
+        if (const json::Value* sum = r->find("summary"); sum && !sum->is_null()) {
+            const auto& mode=sum->as_string();
+            if (mode!="auto" && mode!="concise" && mode!="detailed" && mode!="none") {
+                err="reasoning.summary must be auto, concise, detailed or none";
+                return false;
+            }
+            out.reasoning_summary_mode = mode;
         }
     }
     if (effort.empty()) {
@@ -1264,7 +1251,25 @@ bool translate_responses_request(const json::Value& req,
 // Monitor Record & Server Implementation
 // ============================================================================
 
+struct Live {
+    enum Phase {Queued, Prompt, Thinking, Answering, Raw};
+    static const char* name(Phase phase) {
+        constexpr const char* names[]={"queued","prompt","thinking","answering","raw"};
+        return names[phase];
+    }
+    std::string id, key, session, client, preview;
+    std::atomic<Phase> phase{Queued};
+    std::atomic<int> tokens{0};
+    std::atomic<int> slot{-1}, prefilled{0};
+    std::atomic<int64_t> heartbeat{0};
+    std::atomic<bool> stalled{false};
+    bool pinned=false;
+    std::shared_ptr<std::atomic<bool>> signal=std::make_shared<std::atomic<bool>>(false);
+};
+thread_local std::shared_ptr<Live> tls_live;
+
 struct MonitorRecord {
+    std::shared_ptr<Live> live;
     std::string                id;
     std::string                model;
     std::string                path;
@@ -1282,7 +1287,7 @@ struct MonitorRecord {
     int32_t                    cached_tokens = 0;
     int32_t                    completion_tokens = 0;
     int32_t                    reasoning_tokens = 0;
-    GenerateResult             last_result{};
+    json::Value                timings;
     std::string                reasoning_text;
     std::string                output_text;
     std::vector<ParsedToolCall> tool_calls;
@@ -1290,8 +1295,10 @@ struct MonitorRecord {
 
 static constexpr uint64_t kEpollTagWake   = 1;
 static constexpr uint64_t kEpollTagListen = 2;
+static constexpr uint64_t kEpollTagWeb = 3;
 
 struct ConnState {
+    bool web=false;
     uint64_t               id = 0;
     int                    fd = -1;
     std::string            buf;
@@ -1306,12 +1313,14 @@ struct HttpServer::Impl {
     ServerBackend                 backend;
     std::shared_ptr<const std::vector<uint8_t>> sam_literals;
 
+    int                           web_fd = -1;
     int                           listen_fd = -1;
     int                           epoll_fd  = -1;
     int                           wake_fd   = -1;
     std::atomic<int>              actual_port{0};
     std::atomic<bool>             running{false};
     std::atomic<bool>             stopping{false};
+    std::atomic<bool>             starting{false};
     int64_t                       start_steady_ms = 0;
     int64_t                       start_epoch_s   = 0;
 
@@ -1319,7 +1328,7 @@ struct HttpServer::Impl {
     std::thread                   metrics_thread;
     std::vector<std::thread>      workers;
 
-    std::atomic<uint64_t>         next_conn_id{3};
+    std::atomic<uint64_t>         next_conn_id{4};
     std::mutex                    conn_mu;
     std::unordered_map<uint64_t, std::shared_ptr<ConnState>> conns;
 
@@ -1333,9 +1342,6 @@ struct HttpServer::Impl {
     // Live server-level counters & rolling 1 Hz throughput history
     std::atomic<uint64_t>         req_seq{0};
     std::atomic<int32_t>          in_flight{0};
-    std::atomic<uint64_t>         total_requests{0};
-    std::atomic<uint64_t>         total_prompt_tokens{0};
-    std::atomic<uint64_t>         total_generated_tokens{0};
     std::atomic<uint64_t>         live_token_ticks{0};
 
     mutable std::mutex            hist_mu;
@@ -1371,6 +1377,41 @@ struct HttpServer::Impl {
     std::list<std::shared_ptr<const PreparedChatBody>> prepared_bodies;
 
     bool encode_chat(const FormattedPrompt& prompt, std::vector<int32_t>& ids, std::string& err) {
+        if (!media.empty()) {
+            // Only normalized image parts may introduce vision special IDs.
+            // Reject extra markers instead of silently moving image rows.
+            constexpr std::string_view marker = "[SF_VISION_5]";
+            const int start = tokenizer->token_id("<|vision_start|>");
+            const int pad = tokenizer->token_id("<|image_pad|>");
+            const int end = tokenizer->token_id("<|vision_end|>");
+            if (start<0 || pad<0 || end<0 || media.size()>16) {
+                err="Vision requires a compatible tokenizer and at most 16 images";
+                return false;
+            }
+            size_t index=0;
+            ids.clear();
+            for (const auto& seg:prompt.segments) {
+                std::string_view rest=seg.text;
+                while(!rest.empty()) {
+                    auto pos=rest.find(marker);
+                    if(pos!=0) {
+                        std::vector<int32_t> tokens;
+                        if(!tokenizer->encode(rest.substr(0,pos),seg.allow_special,tokens,err)) return false;
+                        ids.insert(ids.end(),tokens.begin(),tokens.end());
+                    }
+                    if(pos==rest.npos) break;
+                    if(index>=media.size()) {err="Ambiguous image marker";return false;}
+                    auto& f=media[index++];
+                    ids.push_back(start);
+                    f.start=int(ids.size());
+                    ids.insert(ids.end(),(f.w/32)*(f.h/32),pad);
+                    ids.push_back(end);
+                    rest.remove_prefix(pos+marker.size());
+                }
+            }
+            if(index!=media.size()) {err="Image marker missing";return false;}
+            return true;
+        }
         if (prompt.text.size() < 4096 || prompt.text.size() > (4u << 20))
             return Qwen4ChatFormatter::encode_formatted(*tokenizer, prompt, ids, err);
         {
@@ -1398,8 +1439,9 @@ struct HttpServer::Impl {
     ResponseHistory               response_history;
 
     Impl(const ServerConfig& c, const Tokenizer* tok, ServerBackend b)
-        : cfg(c), tokenizer(tok), backend(std::move(b)) {
+        : cfg(c), tokenizer(tok), backend(std::move(b)), telemetry(cfg), reserve_mib(backend.reserve_mib) {
         if (cfg.worker_threads < 4) cfg.worker_threads = 4;
+        init_models();
         if (tok && tok->loaded()) sam_literals = build_sam_literals(*tok);
     }
 
@@ -1450,10 +1492,11 @@ struct HttpServer::Impl {
                                                  bool stream,
                                                  std::string_view effort,
                                                  int32_t prompt_toks) {
-        const uint64_t seq = ++req_seq;
         auto rec = std::make_shared<MonitorRecord>();
-        rec->id = "req_" + std::to_string(seq);
-        rec->model = cfg.model_alias;
+        rec->live=tls_live;
+        rec->id = tls_live ? tls_live->key : "req_" + std::to_string(++req_seq);
+        if(tls_live && (effort=="none" || effort=="off")) tls_live->phase=Live::Answering;
+        rec->model = profile().model_alias;
         rec->path = std::string(path);
         rec->stream = stream;
         rec->state = "generating";
@@ -1474,6 +1517,8 @@ struct HttpServer::Impl {
                               double elapsed_first_s) {
         if (!rec) return;
         std::lock_guard<std::mutex> lk(mon_mu);
+        if (rec->live && rec->live->phase!=Live::Raw)
+            rec->live->phase=(ev.kind==StreamEventKind::Reasoning?Live::Thinking:Live::Answering);
         if (!rec->has_first_token && elapsed_first_s > 0.0) {
             rec->first_token_s = elapsed_first_s;
             rec->has_first_token = true;
@@ -1492,7 +1537,7 @@ struct HttpServer::Impl {
                         std::string_view finish_reason,
                         bool ok, size_t reasoning_tokens = 0) {
         if (!rec) return;
-        std::lock_guard<std::mutex> lk(mon_mu);
+        std::unique_lock<std::mutex> lk(mon_mu);
         rec->state = ok ? "completed" : "error";
         rec->finished_at = wall_epoch_s();
         rec->has_finished = true;
@@ -1505,7 +1550,18 @@ struct HttpServer::Impl {
         rec->cached_tokens = res.cached_prefix_tokens;
         rec->completion_tokens = res.generated_tokens;
         rec->reasoning_tokens = static_cast<int32_t>(reasoning_tokens);
-        rec->last_result = res;
+        // Keep only timings. Full logprob arrays scale with the output length.
+        rec->timings = build_timings_json(res);
+        lk.unlock();   // Do not hold the stream callback lock across a totals-file update.
+        log(rec->id+" "+rec->finish_reason+" "+std::to_string(res.generated_tokens)+" tokens");
+        telemetry.finish(res,finish_reason,(rec->finished_at-rec->started_at)*1000,rec->first_token_s*1000);
+        if (cfg.request_lines) {
+            std::printf("[server] request prompt %d cached %d output %d prompt_read %.0f ms total %.0f ms prefill %.1f tok/s decode %.1f tok/s\n",
+                res.prompt_tokens,res.cached_prefix_tokens,res.generated_tokens,res.prefill_ms,res.prefill_ms+res.decode_ms,
+                res.prefill_ms>0?1000.0*res.prefilled_tokens/res.prefill_ms:0.,
+                res.decode_ms>0?1000.0*res.generated_tokens/res.decode_ms:0.);
+            std::fflush(stdout);
+        }
     }
 
     json::Value serialize_monitor_record(const MonitorRecord& r, bool full_detail) const {
@@ -1543,9 +1599,10 @@ struct HttpServer::Impl {
         u.set("output_tokens_details", std::move(output_details));
         item.set("usage", std::move(u));
 
-        item.set("timings", build_timings_json(r.last_result));
+        item.set("timings", r.timings);
 
         if (full_detail) {
+            if (r.live) item.set("request_preview",r.live->preview);
             item.set("reasoning", r.reasoning_text);
             item.set("output", r.output_text);
             json::Value tcs = json::Value::array();
@@ -1692,7 +1749,7 @@ struct HttpServer::Impl {
                     err_status = 400;
                     return false;
                 }
-                if (decoded.size() + chunk_len > cfg.max_body_bytes) {
+                if (chunk_len > cfg.max_body_bytes - decoded.size()) {
                     err_status = 413;
                     return false;
                 }
@@ -1758,39 +1815,56 @@ struct HttpServer::Impl {
         return false;
     }
 
-    EngineStats current_engine_stats() const {
+    EngineStats current_engine_stats(bool* loading_snapshot=nullptr, bool* paused_snapshot=nullptr,
+                                     bool* asleep_snapshot=nullptr,int* reserve_snapshot=nullptr) const {
+        std::lock_guard lock(gate);
+        if(loading_snapshot) *loading_snapshot=changing.load();
+        if(paused_snapshot) *paused_snapshot=paused.load();
+        if(asleep_snapshot) *asleep_snapshot=sleeping;
+        if(reserve_snapshot) *reserve_snapshot=reserve_mib;
         EngineStats st{};
-        if (backend.stats) {
-            st = backend.stats();
-        } else {
-            st.loaded = true;
-            st.model_alias = cfg.model_alias;
+        const bool ready=!starting && !unloaded && !changing;
+        if (ready && backend.stats) st=backend.stats();
+        else st.loaded=ready;
+        if (!ready || !backend.stats || cfg.engine_provider=="mock") {
             st.max_context = backend.max_context;
             st.max_running = backend.max_running;
         }
-        if (st.model_alias.empty()) st.model_alias = cfg.model_alias;
+        st.model_alias=profile().model_alias;
+        if(st.loaded && tokenizer) st.vocab_size=tokenizer->vocab_size();
         return st;
     }
 
     void handle_health(int fd, bool keep_alive) {
-        EngineStats st = current_engine_stats();
+        if (starting.load(std::memory_order_acquire)) {
+            auto info=api::object({{"status","loading"},{"loaded",false},{"loading",true},
+                                   {"service","superfast"},{"model",cfg.model_alias}});
+            return send_json(fd,cfg.health_loading,info,keep_alive,cfg.socket_io_timeout_ms);
+        }
+        bool loading=false, held=false, asleep=false;
+        EngineStats st = current_engine_stats(&loading,&held,&asleep);
         json::Value obj = json::Value::object();
-        obj.set("status", st.loaded ? "ok" : "loading");
+        obj.set("status", loading?"loading":(held?"paused":(st.loaded?"ok":(asleep?"asleep":"unloaded"))));
+        obj.set("paused",held);
+        obj.set("is_sleeping",asleep);
+        obj.set("loading",loading);
         obj.set("service", "superfast");
         obj.set("loaded", st.loaded);
-        obj.set("model", cfg.model_alias);
+        obj.set("model", st.model_alias);
         obj.set("architecture", st.architecture);
-        obj.set("vocab_size", static_cast<int64_t>(tokenizer ? tokenizer->vocab_size() : st.vocab_size));
+        obj.set("vocab_size", static_cast<int64_t>(st.vocab_size));
         obj.set("max_context", static_cast<int64_t>(st.max_context));
         obj.set("kv_capacity_tokens", st.kv_capacity_tokens);
         obj.set("kv_pages_total", static_cast<int64_t>(st.kv_pages_total));
         obj.set("max_running", static_cast<int64_t>(st.max_running));
         obj.set("in_flight", static_cast<int64_t>(in_flight.load(std::memory_order_relaxed)));
-        send_json(fd, st.loaded ? 200 : 503, obj, keep_alive, cfg.socket_io_timeout_ms);
+        send_json(fd, loading || (!st.loaded && !held) ? cfg.health_loading : 200, obj, keep_alive, cfg.socket_io_timeout_ms);
     }
 
-    void handle_root_status(int fd, bool keep_alive) {
-        EngineStats st = current_engine_stats();
+    json::Value root_status() {
+        bool loading=false, held=false, asleep=false;
+        int reserve=0;
+        EngineStats st = current_engine_stats(&loading,&held,&asleep,&reserve);
         const double uptime_s = static_cast<double>(steady_ms() - start_steady_ms) / 1000.0;
 
         double cur_live = 0.0, cur_peak = 0.0;
@@ -1830,19 +1904,12 @@ struct HttpServer::Impl {
         tp.set("peak_decode_tok_s", std::round(cur_peak * 100.0) / 100.0);
         tp.set("last_prefill_tok_s", std::round(st.last_prefill_tok_s * 100.0) / 100.0);
 
-        json::Value tot = json::Value::object();
-        tot.set("requests", std::max<uint64_t>(total_requests.load(std::memory_order_relaxed), st.total_requests));
-        tot.set("prompt_tokens", std::max<uint64_t>(total_prompt_tokens.load(std::memory_order_relaxed), st.total_prompt_tokens));
-        tot.set("generated_tokens", std::max<uint64_t>(total_generated_tokens.load(std::memory_order_relaxed), st.total_generated_tokens));
-        tot.set("decode_steps", static_cast<uint64_t>(st.total_decode_steps));
-
         json::Value root = json::Value::object();
         root.set("server", "superfast-blackwell");
-        root.set("status", st.loaded ? "ok" : "loading");
         root.set("loaded", st.loaded);
-        root.set("model", cfg.model_alias);
+        root.set("model", st.model_alias);
         root.set("architecture", st.architecture);
-        root.set("vocab_size", static_cast<int64_t>(tokenizer ? tokenizer->vocab_size() : st.vocab_size));
+        root.set("vocab_size", static_cast<int64_t>(st.vocab_size));
         root.set("max_context", static_cast<int64_t>(st.max_context));
         root.set("max_running", static_cast<int64_t>(st.max_running));
         root.set("load_time_ms", std::round(st.load_time_ms * 100.0) / 100.0);
@@ -1853,9 +1920,24 @@ struct HttpServer::Impl {
         root.set("kv_cache", std::move(kv));
         root.set("speculative", std::move(spec));
         root.set("throughput", std::move(tp));
-        root.set("totals", std::move(tot));
-
-        send_json(fd, 200, root, keep_alive, cfg.socket_io_timeout_ms);
+        auto lifetime=telemetry.totals();
+        lifetime.set("decode_steps",st.total_decode_steps);
+        lifetime.set("generated_tokens",lifetime.get("written"));
+        root.set("totals",lifetime);
+        root.set("busy",in_flight.load()>0);
+        root.set("paused",held);
+        root.set("loading",loading);
+        root.set("status",loading?"loading":(held?"paused":(st.loaded?"ok":(asleep?"asleep":"unloaded"))));
+        auto models=J::array();
+        for(size_t i=0;i<model_count();++i) {
+            const auto& alias=policy(i).model_alias;
+            models.push_back(api::object({{"id",alias},{"loaded",st.loaded && st.model_alias==alias}}));
+        }
+        root.set("models",std::move(models));
+        root.set("runtime",provider_info());
+        root.set("is_sleeping",asleep);
+        root.set("vram_reserve_mib",reserve);
+        return root;
     }
 
     void handle_metrics(int fd, bool keep_alive) {
@@ -1898,22 +1980,26 @@ struct HttpServer::Impl {
 
         json::Value live = json::Value::object();
         live.set("in_flight", static_cast<int64_t>(act));
+        live.set("state", changing?"loading":(unloaded?"unloaded":(paused?"paused":(st.active_decode_slots?"generating":act?"reading":"idle"))));
+        int queued=std::max(0,act-st.max_running);
+        if(cfg.max_queue>0 || cfg.queue_timeout>0 || model_count()>1 || cfg.lazy) {
+            std::lock_guard lock(gate);
+            queued+=int(waiting.size()+transfers.size());
+        }
+        live.set("queued",queued);
+        live.set("slots",api::object({{"total",st.max_running},{"active",st.active_decode_slots},{"queue_depth",queued}}));
+        live.set("kv",api::object({{"used_tokens",st.kv_used_tokens},{"capacity_tokens",st.kv_capacity_tokens}}));
         live.set("tok_s", std::round(cur_live * 100.0) / 100.0);
         live.set("peak_tok_s", std::round(cur_peak * 100.0) / 100.0);
 
         json::Value eng = json::Value::object();
-        eng.set("model", cfg.model_alias);
+        eng.set("model", st.model_alias);
         eng.set("loaded", st.loaded);
         eng.set("max_context", static_cast<int64_t>(st.max_context));
         eng.set("kv_capacity_tokens", st.kv_capacity_tokens);
         eng.set("kv_pages_total", static_cast<int64_t>(st.kv_pages_total));
         eng.set("max_running", static_cast<int64_t>(st.max_running));
         eng.set("mean_accepted_len", std::round(st.mean_accepted_len * 1000.0) / 1000.0);
-
-        json::Value tot = json::Value::object();
-        tot.set("requests", std::max<uint64_t>(total_requests.load(std::memory_order_relaxed), st.total_requests));
-        tot.set("prompt_tokens", std::max<uint64_t>(total_prompt_tokens.load(std::memory_order_relaxed), st.total_prompt_tokens));
-        tot.set("completion_tokens", std::max<uint64_t>(total_generated_tokens.load(std::memory_order_relaxed), st.total_generated_tokens));
 
         json::Value root = json::Value::object();
         root.set("kv_capacity_tokens", st.kv_capacity_tokens);
@@ -1922,7 +2008,11 @@ struct HttpServer::Impl {
         root.set("hardware", std::move(hw));
         root.set("live", std::move(live));
         root.set("engine", std::move(eng));
-        root.set("totals", std::move(tot));
+        root.set("totals",telemetry.totals());
+        root.set("peaks",telemetry.peaks(st,act));
+        root.set("draft_tokens",st.total_draft_offered);
+        root.set("draft_tokens_accepted",st.total_draft_accepted);
+        root.set("kv_used_tokens",st.kv_used_tokens);
 
         send_json(fd, 200, root, keep_alive, cfg.socket_io_timeout_ms);
     }
@@ -1977,7 +2067,9 @@ struct HttpServer::Impl {
 
     void handle_models(int fd, const HttpRequest& req, bool keep_alive) {
         EngineStats st = current_engine_stats();
-        auto make_model_card = [&](const std::string& id) {
+        auto make_model_card = [&](size_t index) {
+            const auto& id=policy(index).model_alias;
+            const auto ctx=cfg.models.empty()?st.max_context:cfg.models[index].engine.max_context;
             json::Value caps = json::Value::object();
             caps.set("reasoning", true);
             caps.set("tools", true);
@@ -1992,28 +2084,30 @@ struct HttpServer::Impl {
             m.set("owned_by", "superfast-blackwell");
             m.set("root", id);
             m.set("parent", nullptr);
-            m.set("context_window", static_cast<int64_t>(st.max_context));
-            m.set("max_model_len", static_cast<int64_t>(st.max_context));
+            m.set("loaded",st.loaded && st.model_alias==id);
+            m.set("context_window", static_cast<int64_t>(ctx));
+            m.set("max_model_len", static_cast<int64_t>(ctx));
             m.set("capabilities", std::move(caps));
+            m.set("reasoning",api::object({{"supported_efforts",api::list({"none","low","medium","high","xhigh"})}}));
             return m;
         };
 
         if (req.path.rfind("/v1/models/", 0) == 0 && req.path.size() > 11) {
             std::string req_id = url_decode(std::string_view(req.path).substr(11));
-            send_json(fd, 200, make_model_card(req_id.empty() ? cfg.model_alias : req_id), keep_alive, cfg.socket_io_timeout_ms);
+            auto index=index_of(req_id);
+            if(index==model_count())
+                return send_openai_error(fd,404,"Model not found","not_found_error",keep_alive,cfg.socket_io_timeout_ms);
+            send_json(fd, 200, make_model_card(index), keep_alive, cfg.socket_io_timeout_ms);
             return;
         }
 
-        json::Value card = make_model_card(cfg.model_alias);
         json::Value data = json::Value::array();
-        data.push_back(card);
-        json::Value models_alias = json::Value::array();
-        models_alias.push_back(std::move(card));
+        for(size_t i=0;i<model_count();++i) data.push_back(make_model_card(i));
 
         json::Value root = json::Value::object();
         root.set("object", "list");
-        root.set("data", std::move(data));
-        root.set("models", std::move(models_alias));
+        root.set("data", data);
+        root.set("models", std::move(data));
         send_json(fd, 200, root, keep_alive, cfg.socket_io_timeout_ms);
     }
 
@@ -2030,7 +2124,7 @@ struct HttpServer::Impl {
         }
         std::string content = body.get("content").is_string()
                                   ? body.get("content").as_string()
-                                  : body.get("text").as_string();
+                                  : (req.path=="/api/extra/tokencount"?body.get("prompt").as_string():body.get("text").as_string());
         bool add_special = body.get("add_special").as_bool(body.get("parse_special").as_bool(false));
         std::vector<int32_t> ids;
         std::string terr;
@@ -2044,6 +2138,10 @@ struct HttpServer::Impl {
         json::Value res = json::Value::object();
         res.set("tokens", std::move(arr));
         res.set("count", static_cast<int64_t>(ids.size()));
+        if(req.path=="/api/extra/tokencount") {
+            res.set("value",uint64_t(ids.size()));
+            res.set("ids",res.get("tokens"));
+        }
         send_json(fd, 200, res, keep_alive, cfg.socket_io_timeout_ms);
     }
 
@@ -2092,6 +2190,10 @@ struct HttpServer::Impl {
         res.set("prompt", fp.text);
         res.set("tokens", std::move(arr));
         res.set("count", static_cast<int64_t>(ids.size()));
+        if(req.path=="/api/extra/tokencount") {
+            res.set("value",uint64_t(ids.size()));
+            res.set("ids",res.get("tokens"));
+        }
         res.set("effective_effort", fp.effective_effort);
         res.set("thinking_enabled", fp.thinking_enabled);
         send_json(fd, 200, res, keep_alive, cfg.socket_io_timeout_ms);
@@ -2107,7 +2209,7 @@ struct HttpServer::Impl {
                       " tokens) exceeds model max_context (" + std::to_string(max_ctx) + ")";
             return false;
         }
-        int64_t requested = cfg.default_max_tokens;
+        int64_t requested = profile().default_max_tokens;
         if (const json::Value* v = req.find("max_completion_tokens"); v && v->is_number()) {
             requested = v->as_int(requested);
         } else if (const json::Value* v2 = req.find("max_output_tokens"); v2 && v2->is_number()) {
@@ -2119,7 +2221,7 @@ struct HttpServer::Impl {
 
         const int32_t avail = max_ctx - prompt_tokens;
         if (requested > avail) {
-            if (cfg.fit_max_tokens) {
+            if (profile().fit_max_tokens) {
                 requested = avail;
             } else {
                 err_msg = "prompt_tokens (" + std::to_string(prompt_tokens) + ") + max_tokens (" +
@@ -2132,6 +2234,45 @@ struct HttpServer::Impl {
     }
 
     // Shared prompt, inference and parser for Chat Completions and Messages.
+    GenerateResult run_generation(GenerateRequest& request) {
+        if(tls_live) {
+            if(tls_live->pinned) request.session_id=tls_live->session;
+            request.on_prefill=[live=tls_live](int slot,int done){
+                live->slot=slot;
+                live->prefilled=done;
+                live->heartbeat=steady_ms();
+            };
+        }
+        if(tls_live && tls_live->phase!=Live::Raw) {
+            tls_live->phase=request.thinking?Live::Prompt:Live::Answering;
+            if(request.thinking) request.answer_now=tls_live->signal;
+        }
+        if (tls_live && request.stream_cb) {
+            auto cb=std::move(request.stream_cb);
+            request.stream_cb=[live=tls_live,cb=std::move(cb),prompt=int(request.prompt_tokens.size())](const TokenEvent& token) {
+                if(live->stalled) return false;
+                live->heartbeat=steady_ms();
+                if(token.is_first_token) live->prefilled=prompt;
+                ++live->tokens;
+                return cb(token);
+            };
+        }
+        auto result=backend.generate(request);
+        if(cfg.debug) debug("model="+profile().model_alias+" prompt_tokens="+std::to_string(result.prompt_tokens)
+                            +" generated="+std::to_string(result.generated_tokens)+" ms="+std::to_string(result.total_ms)
+                            +" finish="+result.finish_reason);
+        if(tls_live) {
+            tls_live->slot=-1;
+            tls_live->heartbeat=0;
+            if(tls_live->stalled) {
+                result.ok=false;
+                result.finish_reason="error";
+                result.error_message="No generation progress within the configured stall limit";
+            }
+        }
+        return result;
+    }
+
     void handle_chat_completions(const std::shared_ptr<ConnState>& cs,
                                  const HttpRequest& http_req,
                                  bool& keep_alive) {
@@ -2170,12 +2311,12 @@ struct HttpServer::Impl {
         bool omit_thinking = false;
         std::shared_ptr<const PreparedChatBody> hit_prepared;
 
-        if (http_req.body.size() >= 4096 && http_req.body.size() <= (4u << 20)) {
+        if (media.empty() && http_req.body.size() >= 4096 && http_req.body.size() <= (4u << 20)) {
             std::lock_guard lock(encoding_mu);
             for (auto it = prepared_bodies.begin(); it != prepared_bodies.end(); ++it) {
                 const auto& entry = *it;
                 if (entry->anthropic == anthropic &&
-                    entry->default_effort == cfg.default_reasoning_effort &&
+                    entry->default_effort == profile().default_reasoning_effort &&
                     entry->raw_body.size() == http_req.body.size() &&
                     entry->raw_body == http_req.body) {
                     hit_prepared = entry;
@@ -2203,17 +2344,25 @@ struct HttpServer::Impl {
                     fail(400, perr);
                     return;
                 }
+                for (auto key : {"grammar","grammar_schema","output_format","output_config","logit_bias","thinking_temperature",
+                                 "dry_multiplier","dry_base","dry_allowed_length","dry_penalty_last_n","dry_sequence_breakers",
+                                 "tfs","typical","top_a","xtc_threshold","xtc_probability","dynatemp_min","dynatemp_max",
+                                 "dynatemp_range","dynatemp_exponent","smoothing_factor","smoothing_curve",
+                                 "reasoning_budget_tokens","thinking_loop_tokens","thinking_max_codeblocks","answer_room",
+                                 "reasoning_wrap_up","force_call_on_reopen"})
+                    if (auto* value=req_storage.find(key)) chat.set(key,*value);
                 req_storage = std::move(chat);
             }
 
-            std::string format_source = anthropic ? req_storage.dump(true) : http_req.body;
-            if (!cfg.default_reasoning_effort.empty() &&
+            const bool hinted=sampling::hint(req_storage,req_storage);
+            std::string format_source = (anthropic || hinted) ? req_storage.dump(true) : http_req.body;
+            if (!profile().default_reasoning_effort.empty() &&
                 !req_storage.contains("reasoning_effort") &&
                 !req_storage.contains("enable_thinking") &&
                 !req_storage.contains("thinking") &&
                 !(req_storage.contains("chat_template_kwargs") && req_storage.get("chat_template_kwargs").contains("enable_thinking"))) {
                 json::Value patched = req_storage;
-                patched.set("reasoning_effort", cfg.default_reasoning_effort);
+                patched.set("reasoning_effort", profile().default_reasoning_effort);
                 format_source = patched.dump(true);
             }
 
@@ -2235,10 +2384,10 @@ struct HttpServer::Impl {
                 has_cached_aux = true;
             }
 
-            if (!count && http_req.body.size() >= 4096 && http_req.body.size() <= (4u << 20) &&
+            if (media.empty() && !count && http_req.body.size() >= 4096 && http_req.body.size() <= (4u << 20) &&
                 prompt_ids.size() <= 1048576) {
                 auto entry = std::make_shared<PreparedChatBody>(PreparedChatBody{
-                    anthropic, cfg.default_reasoning_effort, http_req.body,
+                    anthropic, profile().default_reasoning_effort, http_req.body,
                     std::move(req_storage), std::move(fmt_storage), prompt_ids,
                     cached_doc_end, cached_pred_tokens, omit_thinking});
                 hit_prepared = entry;
@@ -2261,6 +2410,12 @@ struct HttpServer::Impl {
         int32_t max_new_tokens = 0;
         std::string merr;
         if (!resolve_max_new_tokens(req, static_cast<int32_t>(prompt_ids.size()), max_new_tokens, merr)) {
+            if (anthropic) {
+                auto ctx=current_engine_stats().max_context;
+                if (int(prompt_ids.size())>=ctx)
+                    merr="prompt is too long: "+std::to_string(prompt_ids.size())+" tokens > "+std::to_string(ctx-1)+" maximum; "+merr;
+                else merr="input length and `max_tokens` exceed context limit: "+merr;
+            }
             fail(400, merr);
             return;
         }
@@ -2269,7 +2424,13 @@ struct HttpServer::Impl {
         const bool include_usage = req.get("stream_options").is_object() &&
                                    req.get("stream_options").get("include_usage").as_bool(false);
         const bool ignore_eos = req.get("ignore_eos").as_bool(false);
-        const SamplingParams sampling = parse_sampling_params(req, /*is_chat=*/true);
+        const auto options=sampling::options(req,profile().default_sampling_json);
+        auto sampling=parse_sampling_params(options,true);
+        sf::sampling::Guard guard_thought;
+        if (!sf::sampling::configure(sampling,guard_thought,options,&formatted,*tokenizer,max_new_tokens,merr)) {
+            fail(400, merr);
+            return;
+        }
         const bool want_logprobs = sampling.logprobs >= 0;
         std::vector<std::string> stop_strings = parse_stop_strings(req);
 
@@ -2287,12 +2448,15 @@ struct HttpServer::Impl {
                     exp_budget = static_cast<int32_t>(bt->as_int(-1));
                 }
             }
-            thinking_budget = Qwen4ChatFormatter::compute_thinking_budget(max_new_tokens, exp_budget, has_exp_budget);
+            // Explicit guards close thoughts in-place. Preserve legacy two-pass requests.
+            if (!options.contains("reasoning_budget_tokens") &&
+                (!options.contains("answer_room") || options.get("answer_room").as_string()=="auto"))
+                thinking_budget = Qwen4ChatFormatter::compute_thinking_budget(max_new_tokens, exp_budget, has_exp_budget);
         }
 
         const std::string model_name = req.get("model").is_string() && !req.get("model").as_string().empty()
                                            ? req.get("model").as_string()
-                                           : cfg.model_alias;
+                                           : profile().model_alias;
         auto mon = begin_monitor(http_req.path, stream, formatted.effective_effort,
                                  static_cast<int32_t>(prompt_ids.size()));
         const std::string cmpl_id = "chatcmpl-" + mon->id;
@@ -2444,6 +2608,7 @@ struct HttpServer::Impl {
         std::vector<int32_t> pass1_tokens;
 
         GenerateRequest greq{};
+        greq.images = std::move(media);
         greq.session_id = req.get("user").as_string();
         greq.document_end = has_cached_aux ? cached_doc_end : document_boundary(*tokenizer, prompt_ids);
         greq.sam_literals = sam_literals;
@@ -2461,6 +2626,8 @@ struct HttpServer::Impl {
         greq.ignore_eos = ignore_eos;
         greq.emit_stop_token = false;
         greq.sampling = sampling;
+        greq.thinking = formatted.thinking_enabled;
+        greq.guard = std::move(guard_thought);
 
         greq.stream_cb = [&](const TokenEvent& tev) -> bool {
             live_token_ticks.fetch_add(1, std::memory_order_relaxed);
@@ -2495,7 +2662,7 @@ struct HttpServer::Impl {
             greq.release_preparing_on_submit = true;
             prep_guard.active = false;
         }
-        GenerateResult res = backend.generate(greq);
+        GenerateResult res = run_generation(greq);
 
         // If model was still inside <think> when thinking_budget hit, close `\n</think>\n\n`
         // and run pass 2 (prefix-cached!) for the remaining answer budget.
@@ -2511,6 +2678,15 @@ struct HttpServer::Impl {
                     tokenizer->encode("\n</think>\n\n", /*parse_special=*/true, close_ids, cerr);
 
                     GenerateRequest greq2 = greq;
+                    greq2.thinking=false;
+                    greq2.answer_now.reset();
+                    greq2.guard={};
+                    auto second=formatted;
+                    second.thinking_enabled=false;
+                    if (!sf::sampling::configure(greq2.sampling,greq2.guard,options,&second,*tokenizer,rem_tokens,merr)) {
+                        fail(400,merr);
+                        return;
+                    }
                     greq2.prompt_tokens.reserve(prompt_ids.size() + pass1_tokens.size() + close_ids.size());
                     greq2.prompt_tokens = prompt_ids;
                     greq2.prompt_tokens.insert(greq2.prompt_tokens.end(), pass1_tokens.begin(), pass1_tokens.end());
@@ -2589,9 +2765,6 @@ struct HttpServer::Impl {
                             !full_tool_calls.empty() ? "tool_use" : "end_turn";
         }
 
-        total_requests.fetch_add(1, std::memory_order_relaxed);
-        total_prompt_tokens.fetch_add(static_cast<uint64_t>(res.prompt_tokens), std::memory_order_relaxed);
-        total_generated_tokens.fetch_add(static_cast<uint64_t>(res.generated_tokens), std::memory_order_relaxed);
         finish_monitor(mon, res, finish_reason, true, parser.reasoning_tokens());
 
         if (cfg.log_requests) {
@@ -2747,6 +2920,13 @@ struct HttpServer::Impl {
             return;
         }
 
+        const bool kobold=http_req.path.starts_with("/api/");
+        if(kobold) {
+            req.set("stream",http_req.path.ends_with("/stream"));
+            for(auto [a,b]:{std::pair{"max_length","max_tokens"},{"stop_sequence","stop"},
+                            {"rep_pen","repetition_penalty"},{"rep_pen_range","penalty_last_n"},{"sampler_seed","seed"}})
+                if(auto* v=req.find(a)) req.set(b,*v);
+        }
         std::string prompt_str;
         std::vector<int32_t> prompt_ids;
         const json::Value* pv = req.find("prompt");
@@ -2806,13 +2986,19 @@ struct HttpServer::Impl {
         const bool include_usage = req.get("stream_options").is_object() &&
                                    req.get("stream_options").get("include_usage").as_bool(false);
         const bool ignore_eos = req.get("ignore_eos").as_bool(false);
-        const SamplingParams sampling = parse_sampling_params(req, /*is_chat=*/false);
+        const auto options=sampling::options(req,profile().default_sampling_json);
+        auto sampling=parse_sampling_params(options,false);
+        sf::sampling::Guard guard_thought;
+        if (!sf::sampling::configure(sampling,guard_thought,options,nullptr,*tokenizer,max_new_tokens,merr)) {
+            send_openai_error(fd, 400, merr, "invalid_request_error", keep_alive, cfg.socket_io_timeout_ms);
+            return;
+        }
         StopStringMatcher stop_matcher(parse_stop_strings(req));
         Utf8StreamDecoder utf8;
 
         const std::string model_name = req.get("model").is_string() && !req.get("model").as_string().empty()
                                            ? req.get("model").as_string()
-                                           : cfg.model_alias;
+                                           : profile().model_alias;
         auto mon = begin_monitor("/v1/completions", stream, "raw", static_cast<int32_t>(prompt_ids.size()));
         const std::string cmpl_id = "cmpl-" + mon->id;
         const int64_t created_ts = wall_epoch_int();
@@ -2838,6 +3024,7 @@ struct HttpServer::Impl {
         bool client_aborted = false;
 
         auto emit_raw_sse = [&](std::string_view delta_text, const char* finish_rsn) -> bool {
+            if(kobold) return finish_rsn || sse->write_typed_event("message",api::object({{"token",delta_text}}).dump());
             json::Value c0 = json::Value::object();
             c0.set("text", delta_text);
             c0.set("index", 0);
@@ -2873,6 +3060,7 @@ struct HttpServer::Impl {
         if (!ignore_eos) greq.stop_token_ids = {kEndOfTextId, kImEndId};
         greq.ignore_eos = ignore_eos;
         greq.sampling = sampling;
+        greq.guard = std::move(guard_thought);
         greq.stream_cb = [&](const TokenEvent& tev) -> bool {
             live_token_ticks.fetch_add(1, std::memory_order_relaxed);
             if (!tev.is_stop_token) {
@@ -2893,7 +3081,7 @@ struct HttpServer::Impl {
             return !stop_matcher.matched();
         };
 
-        GenerateResult res = backend.generate(greq);
+        GenerateResult res = run_generation(greq);
         if (client_aborted) {
             keep_alive = false;
             finish_monitor(mon, res, "cancelled", false);
@@ -2918,14 +3106,17 @@ struct HttpServer::Impl {
                                         ? "stop"
                                         : ((res.finish_reason == "length" || res.generated_tokens >= max_new_tokens) ? "length" : "stop");
 
-        total_requests.fetch_add(1, std::memory_order_relaxed);
-        total_prompt_tokens.fetch_add(static_cast<uint64_t>(res.prompt_tokens), std::memory_order_relaxed);
-        total_generated_tokens.fetch_add(static_cast<uint64_t>(res.generated_tokens), std::memory_order_relaxed);
         finish_monitor(mon, res, finish_reason, res.ok);
 
         json::Value usage_obj = build_chat_usage_json(res.prompt_tokens, res.cached_prefix_tokens, res.generated_tokens, 0);
         json::Value timings_obj = build_timings_json(res);
 
+        if(kobold) {
+            if(stream) {
+                if(!sse->finish(false)) keep_alive=false;
+            } else send_json(fd,200,api::object({{"results",api::list({api::object({{"text",full_text}})})}}),keep_alive,cfg.socket_io_timeout_ms);
+            return;
+        }
         if (stream) {
             if (!emit_raw_sse("", finish_reason.c_str())) {
                 keep_alive = false;
@@ -2987,7 +3178,7 @@ struct HttpServer::Impl {
 
         ResponsesTranslation tr;
         std::string terr;
-        if (!translate_responses_request(req, cfg, tr, terr)) {
+        if (!translate_responses_request(req, profile(), tr, terr)) {
             send_openai_error(fd, 400, terr, "invalid_request_error", keep_alive, cfg.socket_io_timeout_ms);
             return;
         }
@@ -3022,7 +3213,7 @@ struct HttpServer::Impl {
                         std::make_move_iterator(prior.begin()), std::make_move_iterator(prior.end()));
         }
 
-        const std::string resp_id = new_response_id();
+        const std::string resp_id = tls_live?tls_live->id:new_response_id();
         if (resp_id.empty()) {
             send_openai_error(fd, 500, "Unable to create a response ID", "server_error",
                               keep_alive, cfg.socket_io_timeout_ms);
@@ -3031,7 +3222,9 @@ struct HttpServer::Impl {
 
         FormattedPrompt formatted;
         std::string ferr;
-        if (!Qwen4ChatFormatter::format_request_json(tr.chat_req.dump(true), /*add_generation_prompt=*/true, formatted, ferr)) {
+        auto formatted_chat=tr.chat_req;
+        sampling::hint(formatted_chat,req);
+        if (!Qwen4ChatFormatter::format_request_json(formatted_chat.dump(true), /*add_generation_prompt=*/true, formatted, ferr)) {
             send_openai_error(fd, 400, ferr, "invalid_request_error", keep_alive, cfg.socket_io_timeout_ms);
             return;
         }
@@ -3050,10 +3243,16 @@ struct HttpServer::Impl {
         }
 
         const bool stream = req.get("stream").as_bool(false);
-        const SamplingParams sampling = parse_sampling_params(req, /*is_chat=*/true);
+        const auto options=sampling::options(req,profile().default_sampling_json);
+        auto sampling=parse_sampling_params(options,true);
+        sf::sampling::Guard guard_thought;
+        if (!sf::sampling::configure(sampling,guard_thought,options,&formatted,*tokenizer,max_new_tokens,merr)) {
+            send_openai_error(fd, 400, merr, "invalid_request_error", keep_alive, cfg.socket_io_timeout_ms);
+            return;
+        }
         const std::string model_name = req.get("model").is_string() && !req.get("model").as_string().empty()
                                            ? req.get("model").as_string()
-                                           : cfg.model_alias;
+                                           : profile().model_alias;
         auto mon = begin_monitor("/v1/responses", stream, formatted.effective_effort,
                                  static_cast<int32_t>(prompt_ids.size()));
         const int64_t created_ts = wall_epoch_int();
@@ -3169,6 +3368,13 @@ struct HttpServer::Impl {
             rs_item.set("type", "reasoning");
             rs_item.set("status", "completed");
             rs_item.set("summary", sum_arr);
+            if (!emit_reasoning_summary) {
+                auto part=json::Value::object(), content=json::Value::array();
+                part.set("type","reasoning_text");
+                part.set("text",full_reasoning);
+                content.push_back(std::move(part));
+                rs_item.set("content",std::move(content));
+            }
 
             if (stream) {
                 if (emit_reasoning_summary) {
@@ -3188,6 +3394,13 @@ struct HttpServer::Impl {
                     part.set("text", full_reasoning);
                     pd.set("part", std::move(part));
                     if (!emit_resp_event("response.reasoning_summary_part.done", std::move(pd))) return false;
+                } else {
+                    auto done=json::Value::object();
+                    done.set("item_id",rs_id);
+                    done.set("output_index",reasoning_out_idx);
+                    done.set("content_index",0);
+                    done.set("text",full_reasoning);
+                    if (!emit_resp_event("response.reasoning_text.done",std::move(done))) return false;
                 }
                 json::Value od = json::Value::object();
                 od.set("output_index", reasoning_out_idx);
@@ -3276,13 +3489,14 @@ struct HttpServer::Impl {
                             }
                         }
                         full_reasoning += ev.text;
-                        if (stream && emit_reasoning_summary) {
+                        if (stream) {
                             json::Value d = json::Value::object();
                             d.set("item_id", rs_id);
                             d.set("output_index", reasoning_out_idx);
-                            d.set("summary_index", 0);
+                            d.set(emit_reasoning_summary?"summary_index":"content_index", 0);
                             d.set("delta", ev.text);
-                            if (!emit_resp_event("response.reasoning_summary_text.delta", std::move(d))) return false;
+                            if (!emit_resp_event(emit_reasoning_summary?"response.reasoning_summary_text.delta":
+                                                "response.reasoning_text.delta", std::move(d))) return false;
                         }
                         break;
                     }
@@ -3504,6 +3718,7 @@ struct HttpServer::Impl {
         };
         bool client_aborted = false;
         GenerateRequest greq{};
+        greq.images = std::move(media);
         greq.prompt_tokens = prompt_ids;
         greq.document_end = document_boundary(*tokenizer, prompt_ids);
         greq.sam_literals = sam_literals;
@@ -3511,6 +3726,8 @@ struct HttpServer::Impl {
         greq.max_new_tokens = max_new_tokens;
         greq.stop_token_ids = {kImEndId, kEndOfTextId};
         greq.sampling = sampling;
+        greq.thinking = formatted.thinking_enabled;
+        greq.guard = std::move(guard_thought);
         greq.stream_cb = [&](const TokenEvent& tev) -> bool {
             live_token_ticks.fetch_add(1, std::memory_order_relaxed);
             if (!tev.is_stop_token) {
@@ -3523,7 +3740,7 @@ struct HttpServer::Impl {
             return !should_stop();
         };
 
-        GenerateResult res = backend.generate(greq);
+        GenerateResult res = run_generation(greq);
         if (client_aborted) {
             keep_alive = false;
             finish_monitor(mon, res, "cancelled", false);
@@ -3604,9 +3821,6 @@ struct HttpServer::Impl {
                                               ? "tool_calls"
                                               : (hit_length ? "length" : "stop");
 
-        total_requests.fetch_add(1, std::memory_order_relaxed);
-        total_prompt_tokens.fetch_add(static_cast<uint64_t>(res.prompt_tokens), std::memory_order_relaxed);
-        total_generated_tokens.fetch_add(static_cast<uint64_t>(res.generated_tokens), std::memory_order_relaxed);
         finish_monitor(mon, res, finish_reason, res.ok, parser.reasoning_tokens());
 
         if (cfg.log_requests) {
@@ -3684,101 +3898,7 @@ struct HttpServer::Impl {
         send_json(fd, 200, final_resp, keep_alive, cfg.socket_io_timeout_ms);
     }
 
-    void dispatch_request(const std::shared_ptr<ConnState>& cs, const HttpRequest& req, bool& keep_alive) {
-        const int fd = cs->fd;
-        if (req.method == "OPTIONS") {
-            send_http_response(fd, 204, "text/plain", "", keep_alive, cfg.socket_io_timeout_ms);
-            return;
-        }
-
-        if (req.path == "/health" || req.path == "/api/health") {
-            handle_health(fd, keep_alive);
-            return;
-        }
-
-        const bool anthropic = req.path == "/v1/messages" || req.path == "/v1/messages/count_tokens";
-        if (!check_auth(req)) {
-            if (anthropic) {
-                send_json(fd, 401, anthropic_error("Invalid or missing API key", "authentication_error"),
-                          keep_alive, cfg.socket_io_timeout_ms);
-            } else {
-                send_openai_error(fd, 401, "Invalid or missing API key", "authentication_error",
-                                  keep_alive, cfg.socket_io_timeout_ms);
-            }
-            return;
-        }
-
-        if (req.method == "GET") {
-            if (req.path == "/" || req.path == "/v1/status" || req.path == "/props" || req.path == "/slots") {
-                handle_root_status(fd, keep_alive);
-                return;
-            }
-            if (req.path == "/metrics") {
-                handle_metrics(fd, keep_alive);
-                return;
-            }
-            if (req.path == "/api/monitor") {
-                handle_monitor(fd, req, keep_alive);
-                return;
-            }
-            if (req.path == "/v1/models" || req.path == "/models" || req.path.rfind("/v1/models/", 0) == 0) {
-                handle_models(fd, req, keep_alive);
-                return;
-            }
-            send_openai_error(fd, 404, "Unknown GET endpoint: " + req.path, "not_found_error", keep_alive, cfg.socket_io_timeout_ms);
-            return;
-        }
-
-        if (req.method == "POST") {
-            if (req.path == "/api/event_logging/batch") {
-                send_json(fd, 200, json::Value::object(), keep_alive, cfg.socket_io_timeout_ms);
-                return;
-            }
-            if (anthropic || req.path == "/v1/chat/completions" || req.path == "/chat/completions") {
-                handle_chat_completions(cs, req, keep_alive);
-                return;
-            }
-            if (req.path == "/v1/completions" || req.path == "/completions") {
-                handle_raw_completions(cs, req, keep_alive);
-                return;
-            }
-            if (req.path == "/v1/responses" || req.path == "/responses") {
-                handle_responses_api(cs, req, keep_alive);
-                return;
-            }
-            if (req.path == "/tokenize" || req.path == "/v1/tokenize") {
-                handle_tokenize(fd, req, keep_alive);
-                return;
-            }
-            if (req.path == "/detokenize" || req.path == "/v1/detokenize") {
-                handle_detokenize(fd, req, keep_alive);
-                return;
-            }
-            if (req.path == "/apply-template" || req.path == "/v1/apply-template") {
-                handle_apply_template(fd, req, keep_alive);
-                return;
-            }
-            if (req.path == "/api/monitor/clear") {
-                handle_monitor(fd, req, keep_alive);
-                return;
-            }
-            if (req.path == "/v1/cache/clear" || req.path == "/api/cache/clear") {
-                if (backend.clear_prefix_cache) backend.clear_prefix_cache();
-                {
-                    std::lock_guard lock(encoding_mu);
-                    encodings.clear();
-                }
-                json::Value ok = json::Value::object();
-                ok.set("ok", true);
-                send_json(fd, 200, ok, keep_alive, cfg.socket_io_timeout_ms);
-                return;
-            }
-            send_openai_error(fd, 404, "Unknown POST endpoint: " + req.path, "not_found_error", keep_alive, cfg.socket_io_timeout_ms);
-            return;
-        }
-
-        send_openai_error(fd, 405, "Method not allowed: " + req.method, "invalid_request_error", keep_alive, cfg.socket_io_timeout_ms);
-    }
+#include "http_ops.inc"
 
     void worker_loop() {
         while (true) {
@@ -3793,6 +3913,7 @@ struct HttpServer::Impl {
             if (!cs || cs->closed.load()) continue;
 
             while (!stopping.load() && !cs->closed.load()) {
+                response_headers.clear();
                 HttpRequest req;
                 int err_status = 0;
                 if (!read_http_request(cs, req, err_status)) {
@@ -3805,7 +3926,13 @@ struct HttpServer::Impl {
                 }
 
                 bool keep_alive = req.wants_keep_alive() && !stopping.load();
-                dispatch_request(cs, req, keep_alive);
+                try {
+                    dispatch_request(cs, req, keep_alive);
+                } catch(const std::exception&) {
+                    log("Request failed");
+                    keep_alive=false;
+                    send_openai_error(cs->fd,500,"Request failed","server_error",false,2000);
+                }
 
                 if (!keep_alive || stopping.load()) {
                     close_conn(cs);
@@ -3845,11 +3972,11 @@ struct HttpServer::Impl {
                     continue;
                 }
 
-                if (etag == kEpollTagListen) {
+                if (etag == kEpollTagListen || etag==kEpollTagWeb) {
                     while (!stopping.load()) {
                         struct sockaddr_in caddr{};
                         socklen_t clen = sizeof(caddr);
-                        int cfd = ::accept4(listen_fd, reinterpret_cast<struct sockaddr*>(&caddr),
+                        int cfd = ::accept4(etag==kEpollTagWeb?web_fd:listen_fd, reinterpret_cast<struct sockaddr*>(&caddr),
                                             &clen, SOCK_NONBLOCK | SOCK_CLOEXEC);
                         if (cfd < 0) {
                             if (errno == EINTR || errno == ECONNABORTED) continue;
@@ -3862,6 +3989,7 @@ struct HttpServer::Impl {
                         auto cs = std::make_shared<ConnState>();
                         cs->id = next_conn_id.fetch_add(1, std::memory_order_relaxed);
                         cs->fd = cfd;
+                        cs->web = etag==kEpollTagWeb;
                         cs->last_active_ms.store(steady_ms(), std::memory_order_relaxed);
 
                         bool added = false;
@@ -3942,8 +4070,19 @@ struct HttpServer::Impl {
         while (!stopping.load()) {
             for (int i = 0; i < 10 && !stopping.load(); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                idle_tick();
             }
             if (stopping.load()) break;
+            if(cfg.stall_seconds>0) {
+                auto now=steady_ms();
+                std::lock_guard lock(live_mu);
+                for(auto& r:requests) {
+                    auto last=r->heartbeat.load();
+                    if(last && now-last>cfg.stall_seconds*1000 && !r->stalled.exchange(true))
+                        log(r->id+" stalled, cancelling at the next token");
+                }
+            }
+            telemetry.peaks(current_engine_stats(),in_flight.load());
             auto now_t = Clock::now();
             const double dt = std::max(1e-3, std::chrono::duration<double>(now_t - prev_t).count());
             const uint64_t cur_ticks = live_token_ticks.load(std::memory_order_relaxed);
@@ -3964,6 +4103,28 @@ struct HttpServer::Impl {
 // Public `sf::HttpServer` Methods
 // ============================================================================
 
+HttpServer::HttpServer(const ServerConfig& cfg)
+    : HttpServer(cfg, nullptr, ServerBackend{}) {
+    impl_->starting.store(true);
+}
+
+bool HttpServer::publish(const Tokenizer& tokenizer, ServerBackend backend) {
+    if (!tokenizer.loaded() || !backend.generate) return false;
+    auto literals=build_sam_literals(tokenizer);
+    std::lock_guard lock(impl_->gate);
+    if (!impl_->starting || impl_->stopping) return false;
+    impl_->backend=std::move(backend);
+    impl_->set_resident(0,impl_->backend.reserve_mib);
+    impl_->unloaded=false;
+    impl_->last_used=steady_ms();
+    impl_->tokenizer=&tokenizer;
+    impl_->sam_literals=std::move(literals);
+    impl_->log("Model ready");
+    // Lifecycle hooks keep the published addresses stable across reloads.
+    impl_->starting.store(false,std::memory_order_release);
+    return true;
+}
+
 HttpServer::HttpServer(const ServerConfig& cfg, const Tokenizer* tokenizer, ServerBackend backend)
     : impl_(std::make_unique<Impl>(cfg, tokenizer, std::move(backend))) {}
 
@@ -3973,6 +4134,13 @@ HttpServer::~HttpServer() {
 
 bool HttpServer::start(std::string* err_out) {
     if (impl_->running.load()) return true;
+    for(size_t i=0;i<impl_->model_count();++i) {
+        const auto& id=impl_->policy(i).model_alias;
+        if(id.empty() || impl_->index_of(id)!=i) {
+            if(err_out) *err_out="Model aliases must be nonempty and unique";
+            return false;
+        }
+    }
 
     ::signal(SIGPIPE, SIG_IGN);
     impl_->stopping.store(false);
@@ -4045,14 +4213,46 @@ bool HttpServer::start(std::string* err_out) {
     lev.data.u64 = kEpollTagListen;
     ::epoll_ctl(impl_->epoll_fd, EPOLL_CTL_ADD, impl_->listen_fd, &lev);
 
+    if(impl_->cfg.web_port>0) {
+        impl_->web_fd=::socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+        addr.sin_port=htons(static_cast<uint16_t>(impl_->cfg.web_port));
+        const auto& name=impl_->cfg.web_host;
+        if(name=="*" || name.empty()) addr.sin_addr.s_addr=htonl(INADDR_ANY);
+        else if(::inet_pton(AF_INET,name.c_str(),&addr.sin_addr)!=1) {
+            addrinfo hints{},*resolved=nullptr;
+            hints.ai_family=AF_INET;
+            hints.ai_socktype=SOCK_STREAM;
+            if(::getaddrinfo(name.c_str(),nullptr,&hints,&resolved)!=0 || !resolved) {
+                if(err_out) *err_out="Invalid web bind address";
+                stop();
+                return false;
+            }
+            addr.sin_addr=reinterpret_cast<sockaddr_in*>(resolved->ai_addr)->sin_addr;
+            ::freeaddrinfo(resolved);
+        }
+        lev.data.u64=kEpollTagWeb;
+        if(impl_->web_fd<0 ||
+           ::setsockopt(impl_->web_fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one))!=0 ||
+           ::bind(impl_->web_fd,reinterpret_cast<struct sockaddr*>(&addr),sizeof(addr))!=0 ||
+           ::listen(impl_->web_fd,impl_->cfg.listen_backlog)!=0 ||
+           ::epoll_ctl(impl_->epoll_fd,EPOLL_CTL_ADD,impl_->web_fd,&lev)!=0) {
+            if(err_out) *err_out=std::string("web port: ")+std::strerror(errno);
+            stop();
+            return false;
+        }
+    }
+
     struct epoll_event wev{};
     wev.events = EPOLLIN;
     wev.data.u64 = kEpollTagWake;
     ::epoll_ctl(impl_->epoll_fd, EPOLL_CTL_ADD, impl_->wake_fd, &wev);
 
+    impl_->log("Listening on API port "+std::to_string(impl_->actual_port.load()));
     impl_->running.store(true);
-    impl_->workers.reserve(static_cast<size_t>(impl_->cfg.worker_threads));
-    for (int i = 0; i < impl_->cfg.worker_threads; ++i) {
+    // Leave room for a dashboard, answer-now and lifecycle requests during a full batch.
+    const int workers = impl_->cfg.worker_threads + 4;
+    impl_->workers.reserve(static_cast<size_t>(workers));
+    for (int i = 0; i < workers; ++i) {
         impl_->workers.emplace_back([this]() { impl_->worker_loop(); });
     }
     impl_->metrics_thread = std::thread([this]() { impl_->metrics_loop(); });
@@ -4077,6 +4277,11 @@ void HttpServer::stop() {
     if (was_stopping && !impl_->running.load()) return;
 
     impl_->notify_wake();
+    {
+        // Pair the stop notification with the queue's check-and-wait lock.
+        std::lock_guard lock(impl_->gate);
+        impl_->admit_cv.notify_all();
+    }
     impl_->work_cv.notify_all();
     impl_->wait_cv.notify_all();
 
@@ -4103,6 +4308,10 @@ void HttpServer::stop() {
 
     if (impl_->metrics_thread.joinable()) impl_->metrics_thread.join();
 
+    if(impl_->web_fd>=0) {
+        ::close(impl_->web_fd);
+        impl_->web_fd=-1;
+    }
     if (impl_->listen_fd >= 0) {
         ::close(impl_->listen_fd);
         impl_->listen_fd = -1;

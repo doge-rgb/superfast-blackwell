@@ -260,8 +260,9 @@ def main():
     summary = summarize(RESULTS)
     output = {RESULTS / "summary_vs_m5_max_128g.json":
               json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False) + "\n"}
-    for path in (ROOT / "README.md", ROOT / "README.zh-CN.md", RESULTS / "BENCHMARK_VS_M5_MAX_128G.md"):
-        output[path] = render(path, summary)
+    # The READMEs now use the four-way comparison in round3_report.py.
+    archive = RESULTS / "BENCHMARK_VS_M5_MAX_128G.md"
+    output[archive] = render(archive, summary)
     for path, text in output.items():
         if args.write:
             path.write_text(text)

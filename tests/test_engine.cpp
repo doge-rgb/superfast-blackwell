@@ -313,7 +313,7 @@ int main(int argc, char** argv) {
     cfg.kv_dtype           = "int8";
     cfg.drafter            = sf::DrafterMode::Hybrid;
     cfg.spec_tree_budget   = 32;
-    cfg.spec_max_chain     = 31;
+    cfg.spec_max_chain     = 63;
     cfg.allow_two_block_df = two_block;
     cfg.enable_cuda_graphs = true;
     cfg.warmup_graphs      = true;
@@ -467,7 +467,7 @@ int main(int argc, char** argv) {
                     CHECK_TRUE(corrected.ok && corrected.output_tokens == r_m1.output_tokens,
                                "Bad edit hint changed the verified output");
                     CHECK_TRUE(corrected.suffix_accepted >= 45,
-                               "Expected 31 + 14 verified copy tokens, got %lld",
+                               "Expected at least 45 verified copy tokens, got %lld",
                                static_cast<long long>(corrected.suffix_accepted));
                 }
             }
@@ -807,6 +807,82 @@ int main(int argc, char** argv) {
                     cres.generated_tokens);
     }
 
+    // Use a short window to wrap MTP history even during this small test.
+    // Rejected rows must never affect target tokens, including when the
+    // slot is reused after a completed request.
+    cfg.max_running = 2;
+    cfg.drafter = sf::DrafterMode::Mtp;
+    cfg.mtp_window = 16;
+    cfg.spec_tree_budget = 4;
+    cfg.prefill_chunk_size = 256;
+    err.clear();
+    if (!engine.load(cfg, &err)) {
+        CHECK_TRUE(false, "Native MTP load failed: %s", err.c_str());
+    } else {
+        sf::GenerateRequest req{};
+        req.prompt_tokens = to_vec(kPromptCode);
+        req.max_new_tokens = 48;
+        req.sampling.temperature = 0.0f;
+        const auto result = engine.generate(req);
+        req.session_id = "__spec:none:1";
+        const auto exact = engine.generate(req);
+        CHECK_TRUE(result.ok && exact.ok && result.output_tokens == exact.output_tokens,
+                   "MTP rolling window diverged from target: %s", result.error_message.c_str());
+        CHECK_TRUE(result.mtp_proposed > 0 && result.dflash2_accepted == 0 &&
+                   result.mtp_accepted > 0 && result.draft_accepted == result.mtp_accepted,
+                   "MTP did not contribute accepted tokens");
+        CHECK_TRUE(exact.mtp_proposed == 0, "Target-only run unexpectedly used MTP");
+        std::vector<sf::GenerateRequest> sessions(2, req);
+        for (auto& session : sessions) session.session_id.clear();
+        sessions[1].prompt_tokens = to_vec(kPromptJson);
+        sessions[1].max_new_tokens = 24;
+        const auto both = engine.generate_batch(sessions);
+        CHECK_TRUE(both.size() == 2 && both[0].ok && both[1].ok &&
+                   both[0].output_tokens == exact.output_tokens &&
+                   both[0].mtp_proposed > 0 && both[1].mtp_proposed > 0,
+                   "Concurrent MTP slot reuse failed");
+        std::printf("MTP rolling window: %lld of %lld proposals accepted\n",
+                    static_cast<long long>(result.mtp_accepted), static_cast<long long>(result.mtp_proposed));
+        engine.shutdown();
+    }
+
+    // Reuse the same graph with a different MTP ring allocation on every
+    // request. Check the prompt checkpoint and two full-width copy commits.
+    cfg.drafter = sf::DrafterMode::Hybrid;
+    cfg.hybrid_mtp = true;
+    cfg.spec_tree_budget = 12;
+    setenv("SF_DF_K", "32", 1);
+    setenv("SF_DF_KEEP", "8", 1);
+    setenv("SF_MTP_QUARTERS", "3", 1);
+    err.clear();
+    if (!engine.load(cfg, &err)) {
+        CHECK_TRUE(false, "Hybrid MTP load failed: %s", err.c_str());
+    } else {
+        sf::GenerateRequest req{};
+        req.prompt_tokens = to_vec(kPromptRefactor);
+        req.max_new_tokens = 113;
+        req.ignore_eos = true;
+        req.session_id = "__spec:none:1";
+        const auto exact = engine.generate(req);
+        engine.clear_prefix_cache();
+        req.session_id.clear();
+        const auto cold = engine.generate(req);
+        const auto warm = engine.generate(req);
+        CHECK_TRUE(exact.ok && cold.ok && warm.ok && exact.output_tokens.size() == 113 &&
+                   cold.output_tokens == exact.output_tokens && warm.output_tokens == exact.output_tokens,
+                   "MTP-assisted K32 replay diverged from target-only");
+        CHECK_TRUE(cold.mtp_proposed && cold.mtp_accepted && !cold.cached_prefix_tokens &&
+                   warm.cached_prefix_tokens == int(req.prompt_tokens.size()) &&
+                   warm.mtp_proposed && engine.stats().captured_dflash2_graphs >= 4,
+                   "Missing steered graph, MTP proposals or prompt snapshot");
+        req.prediction_tokens = exact.output_tokens;
+        const auto copy = engine.generate(req);
+        CHECK_TRUE(copy.ok && copy.decode_steps == 2 && copy.suffix_accepted == 110 &&
+                   copy.output_tokens == exact.output_tokens, "M64 + M48 copy parity failed, steps=%d hits=%lld",
+                   int(copy.decode_steps), static_cast<long long>(copy.suffix_accepted));
+        std::printf("Captured MTP + K32, cold / warm and M64 + M48 checked against M1\n");
+        engine.shutdown();
+    }
     if (g_failures == 0) {
         std::printf("\nALL %d END-TO-END ENGINE CHECKS PASSED (0 failures)!\n", g_checks);
         return 0;

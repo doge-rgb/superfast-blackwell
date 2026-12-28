@@ -737,16 +737,13 @@ static_assert(kNumExpertsUsed >= 2); // f16_row_scale holds both X and lo scales
 constexpr int kHcLines = kHcLowRank * kHcDim / 128;
 constexpr int kHcReadAheadBlocks = 8;
 
-// One block per (stream, token). Keep the original pair of dot4 squares
-// per thread, XOR warp tree, and ordered sum of the eight warp results.
-__global__ __launch_bounds__(256)
-void hc_narrow_write_norm_kernel(
-        float* __restrict__ residual, const float* __restrict__ prev,
-        const float* __restrict__ gates, const float* __restrict__ norm,
-        HcNarrowRow* __restrict__ stats, float* __restrict__ xn) {
-    __shared__ float squares[8], peaks[8];
-    const int c = blockIdx.x, m = blockIdx.y;
-    const int t = threadIdx.x, w = t >> 5, lane = t & 31;
+// Both launch shapes keep the two dot4 squares per lane, XOR warp
+// reduction and ordered sum of the eight warps within a stream.
+template<bool FusePack>
+__device__ __forceinline__ HcEight hc_normalize_stream(
+        float* residual, const float* prev, const float* gates, const float* norm,
+        int m, int c, float* squares, float& r) {
+    const int t = threadIdx.x & 255, w = threadIdx.x >> 5, lane = t & 31;
     const int off = c * kHiddenSize + t * 8;
     const int idx = m * kHcDim + off;
     // Each lane owns a full sector. Keep the float4 fallback for views
@@ -758,7 +755,7 @@ void hc_narrow_write_norm_kernel(
     };
     const auto weights = load8(norm + off);
     pdl_wait();
-    pdl_launch_dependents();
+    if constexpr (!FusePack) pdl_launch_dependents();
     const auto x = load8(residual + idx);
     float4 a = x.a, b = x.b;
     if (prev && gates) {
@@ -768,7 +765,15 @@ void hc_narrow_write_norm_kernel(
         b.x += s*p.b.x; b.y += s*p.b.y; b.z += s*p.b.z; b.w += s*p.b.w;
         hc_store8(residual + idx, a, b);
     }
-    auto sq = [](float4 x) {return x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;};
+    // Match the original 256-thread kernel. With implicit contraction,
+    // ptxas rounded y*y first in the 1024-thread variant and x*x first in
+    // the 256-thread variant. One RMS bit can cross an FP16 rounding boundary.
+    auto sq = [](float4 x) {
+        float sum = __fmul_rn(x.x, x.x);
+        sum = __fmaf_rn(x.y, x.y, sum);
+        sum = __fmaf_rn(x.z, x.z, sum);
+        return __fmaf_rn(x.w, x.w, sum);
+    };
     const float sum = warp_reduce_sum(sq(a) + sq(b));
     if (!lane) squares[w] = sum;
     __syncthreads();
@@ -776,11 +781,27 @@ void hc_narrow_write_norm_kernel(
     // second barrier for the inverse RMS.
     float total = 0.0f;
     #pragma unroll
-    for (int j = 0; j < 8; ++j) total += squares[j];
-    const float r = rsqrtf(total * (1.0f / kHiddenSize) + kRmsEps);
+    for (int j = 0; j < 8; ++j) total += squares[8 * (w >> 3) + j];
+    r = rsqrtf(total * (1.0f / kHiddenSize) + kRmsEps);
     const float4 u = weights.a, v = weights.b;
     a.x=(a.x*r)*u.x; a.y=(a.y*r)*u.y; a.z=(a.z*r)*u.z; a.w=(a.w*r)*u.w;
     b.x=(b.x*r)*v.x; b.y=(b.y*r)*v.y; b.z=(b.z*r)*v.z; b.w=(b.w*r)*v.w;
+    return {a, b};
+}
+
+// One CTA per stream and token on the unfused path.
+__global__ __launch_bounds__(256)
+void hc_narrow_write_norm_kernel(
+        float* __restrict__ residual, const float* __restrict__ prev,
+        const float* __restrict__ gates, const float* __restrict__ norm,
+        HcNarrowRow* __restrict__ stats, float* __restrict__ xn) {
+    __shared__ float squares[8], peaks[8];
+    const int c = blockIdx.x, m = blockIdx.y;
+    const int t = threadIdx.x, w = t >> 5, lane = t & 31;
+    const int idx = m * kHcDim + c * kHiddenSize + t * 8;
+    float r;
+    const auto row = hc_normalize_stream<false>(residual, prev, gates, norm, m, c, squares, r);
+    const float4 a = row.a, b = row.b;
     if (xn) hc_store8(xn + idx, a, b);
     auto mag = [](float4 x) {return fmaxf(fmaxf(fabsf(x.x),fabsf(x.y)),fmaxf(fabsf(x.z),fabsf(x.w)));};
     const float mx = warp_reduce_max(fmaxf(mag(a),mag(b)));
@@ -798,6 +819,73 @@ void hc_narrow_write_norm_kernel(
     }
 }
 
+template<int Stride>
+__device__ __forceinline__ void hc_inject_dot(const uint2 (&weights)[8], const float4* tile,
+                                               HcNarrowRow* stats, int c, int t) {
+    float dot = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint2 p = weights[i];
+        const float4 x = tile[i * Stride];
+        // The standalone injection dot rounds its y product first.
+        float v = __fmul_rn(bf16_bits_to_f32(p.x >> 16), x.y);
+        v = __fmaf_rn(bf16_bits_to_f32(p.x & 65535), x.x, v);
+        v = __fmaf_rn(bf16_bits_to_f32(p.y & 65535), x.z, v);
+        dot += __fmaf_rn(bf16_bits_to_f32(p.y >> 16), x.w, v);
+    }
+    dot = warp_reduce_sum(dot);
+    if (!(t & 31)) stats->dot[t >> 5][c] = dot;
+}
+
+// One CTA owns the full 8192-value row so the FP16 scale covers all
+// four streams. The 32 KiB transpose preserves the original injection
+// strip order. Other CTAs bring down-projection lines into L2 in parallel.
+__global__ __launch_bounds__(1024)
+void hc_narrow_fused_kernel(
+        float* __restrict__ residual, const float* __restrict__ prev,
+        const float* __restrict__ gates, const float* __restrict__ norm,
+        HcNarrowRow* __restrict__ stats, uint4* __restrict__ packed,
+        float* __restrict__ scales, const uint16_t* __restrict__ inj,
+        const int8_t* __restrict__ down_codes, int rows) {
+    static_assert(kHcDim == 1024 * 8 && kHcCount == 4 && kHiddenSize == 256 * 8);
+    __shared__ float squares[32], peaks[32];
+    __shared__ float4 tile[kHcDim / 4];
+    const int m = blockIdx.x, tid = threadIdx.x;
+    if (m >= rows) {
+        const int i = (m - rows) * 1024 + tid;
+        if (i < kHcLines) asm volatile("prefetch.global.L2 [%0];" :: "l"(down_codes + i * 128));
+        pdl_wait();
+        pdl_launch_dependents();
+        return;
+    }
+    const int t = tid & 255, c = tid >> 8, w = tid >> 5, lane = tid & 31;
+    uint2 weights[8];
+    if (inj) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            weights[i] = *reinterpret_cast<const uint2*>(inj + c*kHcDim + (t + i*256)*4);
+    }
+    float r;
+    const auto row = hc_normalize_stream<true>(residual, prev, gates, norm, m, c, squares, r);
+    const float4 a = row.a, b = row.b;
+    tile[tid*2] = a;
+    tile[tid*2+1] = b;
+    auto mag = [](float4 x) {return fmaxf(fmaxf(fabsf(x.x),fabsf(x.y)),fmaxf(fabsf(x.z),fabsf(x.w)));};
+    float mx = warp_reduce_max(fmaxf(mag(a),mag(b)));
+    if (!lane) peaks[w] = mx;
+    __syncthreads();
+    mx = warp_reduce_max(peaks[lane]);
+    const float inv = mx > 0 ? 2048.0f / mx : 0.0f;
+    if (!tid) scales[m] = mx > 0 ? mx * (1.0f / 2048.0f) : 1.0f;
+    pdl_launch_dependents();
+    auto pack = [inv](float x, float y) {
+        const __half2_raw p = __floats2half2_rn(x*inv, y*inv);
+        return unsigned(p.x) | (unsigned(p.y) << 16);
+    };
+    packed[m*1024 + tid] = make_uint4(pack(a.x,a.y), pack(a.z,a.w), pack(b.x,b.y), pack(b.z,b.w));
+    if (inj) hc_inject_dot<256>(weights, tile + t, stats + m, c, t);
+}
+
 // Each of four CTAs takes 64 consecutive dot4 lanes from all eight
 // 1024-element strips. Transpose just this quarter of the row (8 KiB)
 // so every injection dot still visits strips 0..7 in the original order.
@@ -807,7 +895,7 @@ void hc_narrow_pack_inject_kernel(
         HcNarrowRow* __restrict__ stats, uint2* __restrict__ packed,
         float* __restrict__ scales, const uint16_t* __restrict__ inj,
         const int8_t* __restrict__ down_codes, int rows) {
-    __shared__ float4 tile[8][64];
+    __shared__ float4 tile[8 * 64];
     const int block = blockIdx.x, tid = threadIdx.x;
     if (block >= rows * 4) {
         const int first = (block - rows * 4) * 256 + tid;
@@ -850,19 +938,10 @@ void hc_narrow_pack_inject_kernel(
     packed[idx/4] = make_uint2(pack(a.x,a.y), pack(a.z,a.w));
     packed[idx/4 + 256] = make_uint2(pack(b.x,b.y), pack(b.z,b.w));
     if (!inj) return;
-    tile[2*c][lane] = a;
-    tile[2*c+1][lane] = b;
+    tile[(2*c)*64 + lane] = a;
+    tile[(2*c+1)*64 + lane] = b;
     __syncthreads();
-    float dot = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const uint2 p = weights[i];
-        const float4 x = tile[i][lane];
-        dot += bf16_bits_to_f32(p.x & 65535) * x.x + bf16_bits_to_f32(p.x >> 16) * x.y
-             + bf16_bits_to_f32(p.y & 65535) * x.z + bf16_bits_to_f32(p.y >> 16) * x.w;
-    }
-    dot = warp_reduce_sum(dot);
-    if (!(lane & 31)) stats[m].dot[t >> 5][c] = dot;
+    hc_inject_dot<64>(weights, tile + lane, stats + m, c, t);
 }
 
 // Long prefill uses the space vacated by the PLE output. A block owns one
@@ -1231,7 +1310,7 @@ struct alignas(16) HcWeightStrip {
 // Split each 1024-column K slice across four warps. The FP32
 // reductions retain the same order for every compatible request shape.
 template<int MTile, bool StageCodes, bool Cached = false>
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128, MTile == 1 ? 3 : 2)
 void hc8_down_tc_splitk8_kernel(const int8_t* __restrict__ down_codes,
                                 const uint16_t* __restrict__ down_scales,
                                 int srow,
@@ -1367,6 +1446,47 @@ void hc8_down_tc_splitk8_kernel(const int8_t* __restrict__ down_codes,
     }
 }
 
+__device__ __forceinline__ HcEight hc_reduce_lo(const float* base, int M) {
+    HcEight v;
+    HcEight p[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) p[k] = HcEight::values(base + k * M * kHcLowRank);
+    auto add = [](float4 a, float4 b) {
+        return make_float4(a.x+b.x, a.y+b.y, a.z+b.z, a.w+b.w);
+    };
+    auto reduce = [add](float4 a, float4 b, float4 c, float4 d,
+                        float4 e, float4 f, float4 g, float4 h) {
+        const float4 x = add(add(add(a,b),add(c,d)),add(add(e,f),add(g,h)));
+        return make_float4(fast_silu(x.x * 0.25f), fast_silu(x.y * 0.25f),
+                           fast_silu(x.z * 0.25f), fast_silu(x.w * 0.25f));
+    };
+    v.a = reduce(p[0].a, p[1].a, p[2].a, p[3].a, p[4].a, p[5].a, p[6].a, p[7].a);
+    v.b = reduce(p[0].b, p[1].b, p[2].b, p[3].b, p[4].b, p[5].b, p[6].b, p[7].b);
+    return v;
+}
+
+__device__ __forceinline__ uint4 hc_encode_lo(HcEight v, float* scale) {
+    auto mag = [](float4 a) {
+        return fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
+    };
+    const float amax = warp_reduce_max(fmaxf(mag(v.a), mag(v.b)));
+    const float inv = amax > 0.0f ? (2048.0f / amax) : 0.0f;
+    if (!(threadIdx.x & 31)) *scale = amax > 0.0f ? (amax * (1.0f / 2048.0f)) : 1.0f;
+    auto pack = [inv](float a, float b) {
+        const __half2_raw h = __floats2half2_rn(a * inv, b * inv);
+        return static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);
+    };
+    return make_uint4(pack(v.a.x, v.a.y), pack(v.a.z, v.a.w),
+                          pack(v.b.x, v.b.y), pack(v.b.z, v.b.w));
+}
+
+__device__ __forceinline__ float hc_inject_sum(const HcNarrowRow* stats, int i) {
+    float total = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) total += stats[i / kHcCount].dot[w][i % kHcCount];
+    return total;
+}
+
 // One warp owns a 256-element row. Load full sectors and keep both the
 // split-K tree and the row maximum in registers. Extra warps finish the
 // injection dots independently of the lo reduction, without another launch.
@@ -1392,12 +1512,7 @@ void hc_pack_lo_kernel(float* __restrict__ lo, int M,
         pdl_wait();
         pdl_launch_dependents();
         const int i = (extra - (up ? kHcPackPrefetchBlocks : 0)) * 32 + t;
-        if (i < M * kHcCount) {
-            float total = 0.0f;
-            #pragma unroll
-            for (int w = 0; w < 8; ++w) total += stats[i / kHcCount].dot[w][i % kHcCount];
-            out_inj[i] = total;
-        }
+        if (i < M * kHcCount) out_inj[i] = hc_inject_sum(stats, i);
         return;
     }
     pdl_wait();
@@ -1406,20 +1521,7 @@ void hc_pack_lo_kernel(float* __restrict__ lo, int M,
     float* base = lo + idx * 8;
     HcEight v;
     if constexpr (SplitK) {
-        HcEight p[8];
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) p[k] = HcEight::values(base + k * M * kHcLowRank);
-        auto add = [](float4 a, float4 b) {
-            return make_float4(a.x+b.x, a.y+b.y, a.z+b.z, a.w+b.w);
-        };
-        auto reduce = [add](float4 a, float4 b, float4 c, float4 d,
-                            float4 e, float4 f, float4 g, float4 h) {
-            const float4 x = add(add(add(a,b),add(c,d)),add(add(e,f),add(g,h)));
-            return make_float4(fast_silu(x.x * 0.25f), fast_silu(x.y * 0.25f),
-                               fast_silu(x.z * 0.25f), fast_silu(x.w * 0.25f));
-        };
-        v.a = reduce(p[0].a, p[1].a, p[2].a, p[3].a, p[4].a, p[5].a, p[6].a, p[7].a);
-        v.b = reduce(p[0].b, p[1].b, p[2].b, p[3].b, p[4].b, p[5].b, p[6].b, p[7].b);
+        v = hc_reduce_lo(base, M);
         if (!out) {
             hc_store8(base, v.a, v.b);
             return;
@@ -1427,18 +1529,7 @@ void hc_pack_lo_kernel(float* __restrict__ lo, int M,
     } else {
         v = HcEight::values(base);
     }
-    auto mag = [](float4 a) {
-        return fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
-    };
-    const float amax = warp_reduce_max(fmaxf(mag(v.a), mag(v.b)));
-    const float inv = amax > 0.0f ? (2048.0f / amax) : 0.0f;
-    if (t == 0) scales[m] = amax > 0.0f ? (amax * (1.0f / 2048.0f)) : 1.0f;
-    auto pack = [inv](float a, float b) {
-        const __half2_raw h = __floats2half2_rn(a * inv, b * inv);
-        return static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);
-    };
-    out[idx] = make_uint4(pack(v.a.x, v.a.y), pack(v.a.z, v.a.w),
-                          pack(v.b.x, v.b.y), pack(v.b.z, v.b.w));
+    out[idx] = hc_encode_lo(v, scales + m);
 }
 
 // Wide HC8 projection. Each warp owns sixteen independent weight rows
@@ -1548,49 +1639,67 @@ void hc8_prefill_kernel(
     }
 }
 
-// Fused HC8 Up-Projection [8192, 256] + Sigmoid + 4-Stream Mix on Blackwell sm_121a FP16 Tensor Cores!
-// Grid: (2048 / 16 = 128, ceil(M / (8 * MTile))), Block: 128 threads (4 warps = 1 warp per stream c=0..3!)
-// Zero [M, 8192] intermediate buffer in DRAM; stages all K=256 of lo [8*MTile, 256] in smem ONCE!
-template<int MTile, bool StageCodes = (MTile < 4), bool Cached = false, bool ReusePacked = false>
-__global__ __launch_bounds__(128)
-void hc_fused_up_mix_hc8_tc_kernel(const int8_t* __restrict__ up_codes,
-                                   const uint16_t* __restrict__ up_scales,
-                                   int srow,
-                                   const uint4* __restrict__ lo_f16,
-                                   const float* __restrict__ lo_scale,
-                                   const float* __restrict__ xn,
-                                   const float* __restrict__ residual,
-                                   const float* __restrict__ norm,
-                                   float* __restrict__ out_mixed,
-                                   float* __restrict__ df2_tap_out,
-                                   int df2_tap_stride,
-                                   int M, const uint16_t* __restrict__ packed_xn) {
+// Fused HC8 up projection, sigmoid and four-stream mix. Each group of
+// four warps owns 16 output channels and stages the same low-rank tile.
+template<int MTile, bool StageCodes, bool Cached, bool ReusePacked, bool FuseLo>
+__device__ __forceinline__
+void hc_up_tile(const int8_t* __restrict__ up_codes, const uint16_t* __restrict__ up_scales,
+                int srow, const uint4* __restrict__ lo_f16, const float* __restrict__ lo_scale,
+                const float* __restrict__ xn, const float* __restrict__ residual,
+                const float* __restrict__ norm, float* __restrict__ out_mixed,
+                float* __restrict__ df2_tap_out, int df2_tap_stride, int M,
+                const uint16_t* __restrict__ packed_xn, const float* __restrict__ split,
+                const HcNarrowRow* __restrict__ stats, float* __restrict__ out_inj) {
+    constexpr int Groups = FuseLo ? 2 : 1;
     constexpr int kMCols = 8 * MTile; // 8, 16, or 32 tokens per CTA
 
     __shared__ union {
         struct {
             alignas(16) uint32_t lo_f16x2[kMCols][StageCodes ? 128 : 136];
-            HcWeightStrip<StageCodes> codes[4];
+            HcWeightStrip<StageCodes> codes[Groups * 4];
         } tile;
-        float2 gate[4][MTile][4][16];  // 4 streams x 16 channels x kMCols <= 8.0 KiB
+        float2 gate[Groups * 4][MTile][4][16];
     } smem;
     __shared__ float smem_lo_scale[kMCols];
 
-    const int tid      = static_cast<int>(threadIdx.x); // 0..127
+    const int warp     = threadIdx.x >> 5;
+    const int group    = FuseLo ? warp >> 2 : 0;
+    const int tid      = threadIdx.x & 127;
     const int stream_c = tid >> 5;                      // 0..3 (1 warp per Hyper-Connection stream!)
     const int lane     = tid & 31;
     const int g        = lane >> 2;                     // 0..7
     const int c        = lane & 3;                      // 0..3
 
-    // L2 band swizzling so all 128 blocks of up_hc8 (2.125 MB, fits 11x in 24 MiB L2!) stay hot across M-tiles!
-    const int d_base = static_cast<int>(blockIdx.x) * 16;
+    const int d_base = (static_cast<int>(blockIdx.x) * Groups + group) * 16;
     const int m_base = static_cast<int>(blockIdx.y) * kMCols;
 
     const int r0 = stream_c * kHiddenSize + d_base + g;
     const int r1 = r0 + 8;
     const auto* weights = up_codes + (r0 - g) * kHcLowRank;
-    auto* strip = smem.tile.codes + (StageCodes ? stream_c : 0);
-    if constexpr (StageCodes) {
+    auto* strip = smem.tile.codes + (StageCodes ? warp : 0);
+    if constexpr (FuseLo) {
+        static_assert(StageCodes && !Cached && ReusePacked && MTile <= 2);
+        // Eight warps share the split-K reduction across two 16-channel
+        // groups. Issue the weight loads before waiting for down.
+        strip->template stage<kHcLowRank>(weights, lane);
+        cp_async_commit();
+        pdl_wait();
+        #pragma unroll 1
+        for (int mc = warp; mc < kMCols; mc += 8) {
+            const int m = m_base + mc;
+            uint4 value{};
+            if (m < M) {
+                const auto v = hc_reduce_lo(split + (m * 32 + lane) * 8, M);
+                value = hc_encode_lo(v, smem_lo_scale + mc);
+            } else if (!lane) {
+                smem_lo_scale[mc] = 0.0f;
+            }
+            *reinterpret_cast<uint4*>(&smem.tile.lo_f16x2[mc][(lane * 4) ^ ((mc & 3) * 8)]) = value;
+        }
+        if (!blockIdx.x && out_inj && threadIdx.x < M * kHcCount)
+            out_inj[threadIdx.x] = hc_inject_sum(stats, threadIdx.x);
+        cp_async_wait<0>();
+    } else if constexpr (StageCodes) {
         strip->template stage<kHcLowRank>(weights, lane);
         pdl_wait();
         #pragma unroll
@@ -1669,7 +1778,7 @@ void hc_fused_up_mix_hc8_tc_kernel(const int8_t* __restrict__ up_codes,
     // and the final 16 contiguous channels read from distinct banks.
     #pragma unroll
     for (int mt = 0; mt < MTile; ++mt) {
-        auto* out = smem.gate[stream_c][mt][c];
+        auto* out = smem.gate[warp][mt][c];
         out[g ^ (c << 2)] = make_float2(fast_sigmoid(acc[mt][0] * sc_m0[mt]),
                                         fast_sigmoid(acc[mt][1] * sc_m1[mt]));
         out[(g + 8) ^ (c << 2)] = make_float2(fast_sigmoid(acc[mt][2] * sc_m0[mt]),
@@ -1693,7 +1802,7 @@ void hc_fused_up_mix_hc8_tc_kernel(const int8_t* __restrict__ up_codes,
                 // either four inverse RMS values or the normalized FP32 row.
                 const float x = ReusePacked ? fp16_bits_to_f32(packed_xn[j]) * xn[m] :
                     residual ? (residual[j] * xn[m * kHcCount + i]) * norm[r] : xn[j];
-                const float2 f = smem.gate[i][mt][pair][(tid & 15) ^ (pair << 2)];
+                const float2 f = smem.gate[4 * group + i][mt][pair][(tid & 15) ^ (pair << 2)];
                 const float term = __fmul_rn(x, (mc & 1) ? f.y : f.x);
                 sum = (i == 0) ? term : sum + term;
             }
@@ -1701,6 +1810,36 @@ void hc_fused_up_mix_hc8_tc_kernel(const int8_t* __restrict__ up_codes,
             if (df2_tap_out) df2_tap_out[static_cast<size_t>(m) * tap_stride + d] = 0.25f * sum;
         }
     }
+}
+
+template<int MTile, bool StageCodes = (MTile < 4), bool Cached = false, bool ReusePacked = false>
+__global__ __launch_bounds__(128)
+void hc_fused_up_mix_hc8_tc_kernel(const int8_t* __restrict__ up_codes,
+                                   const uint16_t* __restrict__ up_scales,
+                                   int srow,
+                                   const uint4* __restrict__ lo_f16,
+                                   const float* __restrict__ lo_scale,
+                                   const float* __restrict__ xn,
+                                   const float* __restrict__ residual,
+                                   const float* __restrict__ norm,
+                                   float* __restrict__ out_mixed,
+                                   float* __restrict__ df2_tap_out,
+                                   int df2_tap_stride,
+                                   int M, const uint16_t* __restrict__ packed_xn) {
+    hc_up_tile<MTile, StageCodes, Cached, ReusePacked, false>(
+        up_codes, up_scales, srow, lo_f16, lo_scale, xn, residual, norm, out_mixed,
+        df2_tap_out, df2_tap_stride, M, packed_xn, nullptr, nullptr, nullptr);
+}
+
+template<int MTile>
+__global__ __launch_bounds__(256, 2)
+void hc_up_from_split_kernel(const int8_t* up_codes, const uint16_t* up_scales, int srow,
+                             const float* split, const float* scales, float* out_mixed,
+                             float* tap, int tap_stride, int M, const uint16_t* packed_xn,
+                             const HcNarrowRow* stats, float* out_inj) {
+    hc_up_tile<MTile, true, false, true, true>(
+        up_codes, up_scales, srow, nullptr, nullptr, scales, nullptr, nullptr, out_mixed,
+        tap, tap_stride, M, packed_xn, split, stats, out_inj);
 }
 
 template<bool ReusePacked>
@@ -1859,6 +1998,16 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
     const bool use_bf16_inj = (hc.inj_bf16.data != nullptr);
     // Opt in for models requiring the full FP32 exponent range. Use
     // the same rounding at every decode width, including the root.
+    const auto hc_opt = [](const char* key) {
+        if (const char* v = std::getenv(key)) return *v == '1';
+#ifdef SF_DIRECT
+        return true;
+#else
+        return false;
+#endif
+    };
+    static const bool fuse_norm = hc_opt("SF_HC_FUSE_NORM");
+    static const bool fuse_lo = hc_opt("SF_HC_FUSE_LO");
     static const bool tf32 = [] {
         const char* value = std::getenv("SF_HC_TF32");
         return value && value[0] == '1' && !value[1];
@@ -1887,6 +2036,8 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
         const bool use_splitk_down = use_tc_down && shape <= 128 && cur_m <= kWorkspaceChunkM / 8;
         const bool reuse_packed = use_tc_down && use_tc_up && shape < 48;
         const bool narrow_inj = reuse_packed && use_bf16_inj && out_inj_chk;
+        const bool narrow = reuse_packed && use_splitk_down && cur_m <= 12 &&
+                            (!out_inj_chk || use_bf16_inj);
         auto* stats = reinterpret_cast<HcNarrowRow*>(ws.f16_act + cur_m * (kHcDim + kHcLowRank));
         uint32_t* d_xn_f16         = reinterpret_cast<uint32_t*>(ws.f16_act);
         const bool save_rms_only = shape >= 512 && use_tc_down && use_tc_up &&
@@ -1955,6 +2106,11 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
                 previous = start;
                 start += rows;
             }
+        } else if (narrow && fuse_norm) {
+            launch_pdl(cur_m + (kHcLines + 1023) / 1024, 1024, stream, hc_narrow_fused_kernel,
+                r_chunk, bo_chk, inj_chk, hc.norm_f32, stats, reinterpret_cast<uint4*>(d_xn_f16),
+                ws.f16_row_scale, narrow_inj ? static_cast<const uint16_t*>(hc.inj_bf16.data) : nullptr,
+                down_w, cur_m);
         } else if (shape < 48 && use_tc_down) {
             // A BF16 up projection or a separate HC8 injection still needs X in FP32.
             const bool need_xn = !reuse_packed || (out_inj_chk && !use_bf16_inj && hc.inj_hc8.data);
@@ -2049,6 +2205,14 @@ void launch_hc_read(const HcWeights& hc, float* d_R_inout,
         }
 
         // Step 5: Fused Up projection + Sigmoid + 4-Stream Gated Average -> mixed[cur_m, 2048] (+ optional DFlash2 tap!)
+        if (narrow && fuse_lo) {
+            const auto up = cur_m <= 8 ? hc_up_from_split_kernel<1> : hc_up_from_split_kernel<2>;
+            launch_pdl(kHiddenSize / 32, 256, stream, up,
+                up_w, hc.up_hc8.hc8_scale, hc.up_hc8.srow, ws.hc_lo, ws.f16_row_scale,
+                mix_chunk, tap_chunk, eff_tap_stride, cur_m, ws.f16_act,
+                stats, narrow_inj ? out_inj_chk : nullptr);
+            continue;
+        }
         auto* packed = reinterpret_cast<uint4*>(ws.f16_act + (reuse_packed ? cur_m * kHcDim : 0));
         auto* lo_scale = ws.f16_row_scale + (reuse_packed ? cur_m : 0);
         if (use_splitk_down || use_tc_up) {

@@ -3,11 +3,15 @@
 
 #include "sf_kernels.cuh"
 
+#ifdef SF_DIRECT
+#include "sf_gpu.hpp"
+#else
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <cmath>
 #include <cstddef>
@@ -101,6 +105,19 @@ inline constexpr float kDraftWeightScale = 256.0f;
 struct DraftNvfp4Head {
     const uint4* frags = nullptr;      // [rows/16, 32, 32] MMA A fragments
     const uint32_t* scales = nullptr;  // [rows/16, 32, 8, 2] UE4M3x4
+    const int32_t* ids = nullptr;      // optional compact row -> physical token ID
+    int base_rows = 0;                 // excludes MMA padding
+    int frequent_rows = 0;             // optional prefix, also unpadded
+};
+
+// Experimental Q6_K -> NVFP4 cache. The group is contiguous along N,
+// in the same order as the output pointers of the pair/triple launch.
+inline constexpr float kDenseFp4WeightScale = 256.0f;
+struct DenseFp4Group {
+    const uint4* fragments;
+    const uint32_t* scales;
+    const void* source[3];
+    int rows[3];
 };
 
 // ---------------------------------------------------------------------------
@@ -189,6 +206,7 @@ struct GemmWeightCache {
     std::unordered_map<const void*, gemm_internal::SwizzledQ6_K> q6k_map;
     std::unordered_map<const void*, gemm_internal::SwizzledQ8_0> q80_map;
     std::unordered_map<const void*, gemm_internal::DraftNvfp4Head> draft_head_map;
+    std::unordered_map<const void*, gemm_internal::DenseFp4Group> dense_fp4_groups;
     gemm_internal::GemmWorkspaceView ws_host{};
 
     // HC uses the same FP16 values as the native HC8 HMMA kernel.
@@ -315,6 +333,7 @@ inline GemmWorkspaceView make_workspace_view(void* base_ptr, size_t* out_total_b
 // ---------------------------------------------------------------------------
 // 5. Device Math, Conversion, Cache-Streaming & Blackwell Tensor Core Helpers
 // ---------------------------------------------------------------------------
+#ifndef SF_DIRECT
 __device__ __forceinline__ float fp16_bits_to_f32(uint16_t bits) {
     __half_raw hr;
     hr.x = bits;
@@ -645,11 +664,16 @@ __device__ __forceinline__ void quantize_block32_subwarp8(const float* __restric
     }
 }
 
+#endif // !SF_DIRECT
+
 // Dense projection and activation quantization launchers (sf_dense_linear.cu)
 void launch_bf16_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
                         cudaStream_t stream, int reference_rows = 0);
 
 void launch_quantize_q8_1(const float* d_x, SfQ8_1* d_q8, int M, int cols, cudaStream_t stream);
+
+void launch_shared_pair_from_slabs(const SwizzledQ6_K& gate, const SwizzledQ6_K& up, float* y0,
+                                   float* y1, const SfQ8_1* scratch, int rows, cudaStream_t stream);
 
 // Cross-TU declarations for cached/direct Q8_0 & Q6_K GEMMs (defined in sf_dense_linear.cu)
 void launch_q8_0_with_prequant(const LinearWeight& W, const SwizzledQ8_0* swiz,

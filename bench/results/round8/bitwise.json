@@ -1,0 +1,42 @@
+{
+  "base": {
+    "q6": {
+      "elements": 329728,
+      "sha256": "166074064ac8096285e7db021b9bfec6fa10130f04f1ede9f999c890bcfaa747"
+    },
+    "hc": {
+      "elements": 116736,
+      "sha256": "93a2d34061ae479e612f0489b3146d3d3673b94c61866aef5a3639376ba3629b"
+    }
+  },
+  "q6": {
+    "q6": {
+      "elements": 329728,
+      "sha256": "166074064ac8096285e7db021b9bfec6fa10130f04f1ede9f999c890bcfaa747"
+    },
+    "hc": {
+      "elements": 116736,
+      "sha256": "93a2d34061ae479e612f0489b3146d3d3673b94c61866aef5a3639376ba3629b"
+    }
+  },
+  "hc": {
+    "q6": {
+      "elements": 329728,
+      "sha256": "166074064ac8096285e7db021b9bfec6fa10130f04f1ede9f999c890bcfaa747"
+    },
+    "hc": {
+      "elements": 116736,
+      "sha256": "93a2d34061ae479e612f0489b3146d3d3673b94c61866aef5a3639376ba3629b"
+    }
+  },
+  "evict": {
+    "q6": {
+      "elements": 329728,
+      "sha256": "166074064ac8096285e7db021b9bfec6fa10130f04f1ede9f999c890bcfaa747"
+    },
+    "hc": {
+      "elements": 116736,
+      "sha256": "93a2d34061ae479e612f0489b3146d3d3673b94c61866aef5a3639376ba3629b"
+    }
+  }
+}

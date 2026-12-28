@@ -1,5 +1,5 @@
 #pragma once
-#include <cuda_runtime.h>
+#include "sf_gpu.hpp"
 #include <cstdlib>
 
 namespace sf::kernels {
@@ -28,6 +28,10 @@ public:
 template<class Kernel, class... Args>
 inline void launch_pdl(dim3 grid, dim3 block, cudaStream_t stream, Kernel kernel, Args... args) {
     auto* scope = PdlScope::current();
+#ifdef SF_DIRECT
+    const auto rc = kernel(grid, block, 0, stream, scope != nullptr, args...);
+    if (scope) scope->record(rc);
+#else
     if (!scope) {
         kernel<<<grid, block, 0, stream>>>(args...);
         return;
@@ -42,8 +46,10 @@ inline void launch_pdl(dim3 grid, dim3 block, cudaStream_t stream, Kernel kernel
     cfg.attrs = &attr;
     cfg.numAttrs = 1;
     scope->record(cudaLaunchKernelEx(&cfg, kernel, args...));
+#endif
 }
 
+#ifndef SF_DIRECT
 __device__ __forceinline__ void pdl_wait() {
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -56,4 +62,5 @@ __device__ __forceinline__ void pdl_launch_dependents() {
 #endif
 }
 
+#endif
 } // namespace sf::kernels

@@ -2,8 +2,12 @@
 
 #include "sf_model.hpp"
 
-#include <cuda_runtime.h>
+#include "sf_gpu.hpp"
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <cstring>
 #include <vector>
 
 namespace sf {
@@ -157,7 +161,82 @@ const uint16_t* bind_df_bf16(const BasaltPack& pack, const std::string& name, in
     return reinterpret_cast<const uint16_t*>(ptr);
 }
 
+// The first descending ID separates two frequency tiers, each sorted by
+// physical token ID. The frequent head is a prefix of the extended head.
+// Legacy packs or an invalid optional section keep the original screen.
+void bind_draft_vocab(const BasaltPack& pack, DraftVocab& vocab) {
+    const char* mode = std::getenv("SF_DRAFT_VOCAB");
+    const char* exact = std::getenv("SF_EXACT_DRAFT_HEAD");
+    if ((mode && std::strcmp(mode, "0") == 0) || (exact && std::strcmp(exact, "1") == 0) ||
+        std::getenv("SF_DFLASH_FULL_HEAD")) return;
+    const auto* section = pack.find_section("mtp/draft_vocab");
+    if (!section || !section->host_ptr || !section->bytes ||
+        section->bytes % sizeof(int32_t) || section->bytes > kVocabSize * sizeof(int32_t)) return;
+    std::vector<int32_t> ids(section->bytes / sizeof(int32_t));
+    std::memcpy(ids.data(), section->host_ptr, section->bytes);
+    if (const char* path = std::getenv("SF_DRAFT_VOCAB_FILE")) {
+        std::ifstream f(path, std::ios::ate | std::ios::binary);
+        auto n = static_cast<std::streamoff>(f.tellg());
+        if (n <= 0 || n > 4*kVocabSize || n%4) return;
+        ids.resize(size_t(n)/4);
+        if (!f.seekg(0).read(reinterpret_cast<char*>(ids.data()),n)) return;
+    }
+    std::vector<uint64_t> seen((kVocabSize + 63) / 64);
+    size_t split = ids.size();
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const auto id = static_cast<uint32_t>(ids[i]);
+        if (id >= kVocabSize) return;
+        const uint64_t bit = uint64_t{1} << (id & 63);
+        if (seen[id >> 6] & bit) return;
+        seen[id >> 6] |= bit;
+        if (i && ids[i] < ids[i - 1]) {
+            if (split != ids.size()) return;
+            split = i;
+        }
+    }
+    // The two-pass shortlist needs a full stripe of valid rows and room
+    // for one session's dynamic tail in its second stripe.
+    if (split < 32768 || split + kDraftContextRows > 65536) return;
+    vocab.base.assign(ids.begin(), ids.begin() + split);
+    vocab.membership.assign(seen.size(), 0);
+    for (const int32_t id : vocab.base)
+        vocab.membership[id >> 6] |= uint64_t{1} << (id & 63);
+    vocab.frequent_rows = static_cast<int>(split);
+    if (ids.size() > split && ids.size() + kDraftContextRows <= 131072 &&
+        !(mode && std::strcmp(mode, "1") == 0)) {
+        vocab.base = std::move(ids);
+        vocab.extended = std::move(seen);
+    }
+}
+
 } // namespace
+
+void DraftContext::fill(const DraftVocab& vocab, const std::vector<int32_t>& committed,
+                        int32_t anchor, int32_t* output) {
+    if (!vocab.enabled()) return;
+    auto append = [&](int32_t id) {
+        if (static_cast<uint32_t>(id) >= kVocabSize) return;
+        const uint64_t bit = uint64_t{1} << (id & 63);
+        if (scored[id >> 6] & bit) return;
+        int32_t& old = ring[cursor++ % kDraftContextRows];
+        if (old >= 0) scored[old >> 6] &= ~(uint64_t{1} << (old & 63));
+        old = id;
+        scored[id >> 6] |= bit;
+    };
+    if (scored.empty() || seen > committed.size()) {
+        scored = vocab.membership;
+        cursor = 0;
+        std::fill_n(ring, kDraftContextRows, -1);
+        // Seed from the latest distinct prompt tokens, evict oldest first.
+        for (auto it = committed.rbegin(); it != committed.rend() && cursor < 768; ++it)
+            append(*it);
+        std::reverse(ring, ring + cursor);
+        seen = committed.size();
+    }
+    while (seen < committed.size()) append(committed[seen++]);
+    append(anchor);
+    std::memcpy(output, ring, sizeof(ring));
+}
 
 void ModelWeights::release() {
     if (d_nvfp4_scales != nullptr) {
@@ -345,6 +424,11 @@ bool ModelWeights::bind(const BasaltPack& pack, std::string& err) {
             for (size_t i = 0; i < scale_targets.size(); ++i) {
                 scale_targets[i]->d_scale = d_nvfp4_scales + i;
             }
+        }
+        bind_draft_vocab(pack, draft_vocab);
+        if (std::getenv("SF_DRAFT_VOCAB_FILE") && !draft_vocab.enabled()) {
+            err = "invalid or unsupported draft vocabulary";
+            return false;
         }
         dflash2.loaded = true;
     }

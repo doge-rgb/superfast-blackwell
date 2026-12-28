@@ -10,6 +10,7 @@
 //   - Continuous Multi-Stream Batching Scheduler (C = 1..64 concurrent requests)
 // ============================================================================
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -26,10 +27,10 @@ enum class DrafterMode : uint8_t {
     DFlash2 = 1, // DFlash2 neural multi-branch lattice tree only (--drafter dflash2)
     Suffix  = 2, // O(1) Suffix Automaton / N-gram drafter only (--drafter suffix)
     Hybrid  = 3, // Default: DFlash2 Multi-Branch Tree + O(1) Suffix Automaton grafting
-    Mtp     = 4, // MTP / DFlash2 compatibility alias (--drafter mtp)
+    Mtp     = 4, // Native single-layer MTP with its own rolling KV history
 };
 
-inline DrafterMode parse_drafter_mode(const std::string& s, int32_t spec_width = 24) noexcept {
+inline DrafterMode parse_drafter_mode(const std::string& s, int32_t spec_width = 12) noexcept {
     if (spec_width <= 0 || s == "none" || s == "off" || s == "0") return DrafterMode::None;
     if (s == "dflash2" || s == "df2") return DrafterMode::DFlash2;
     if (s == "suffix" || s == "ngram") return DrafterMode::Suffix;
@@ -39,6 +40,8 @@ inline DrafterMode parse_drafter_mode(const std::string& s, int32_t spec_width =
 
 // Engine initialization & runtime configuration
 struct EngineConfig {
+    bool vision_dynamic = false;
+    int32_t prompt_cache_root = 2048; // Minimum first-turn length, zero disables the extra checkpoint.
     std::string model_path;
     std::string model_alias        = "qwen4-35b-a3b";
 
@@ -46,11 +49,13 @@ struct EngineConfig {
     int32_t     max_running        = 32;      // Concurrent active slots (C = 1..64)
     int32_t     kv_pool_tokens     = 0;       // Shared physical tokens (0 = max_context)
     int32_t     page_size          = 64;      // KV page / prefix-cache block granularity (tokens)
-    std::string kv_dtype           = "int8";  // "int8" (default), "fp8", or "bf16"
+    std::string kv_dtype           = "int8";  // "int8" (default), "fp8", "nvfp4", or "bf16"
 
     DrafterMode drafter            = DrafterMode::Hybrid;
-    int32_t     spec_tree_budget   = 24;      // Verify tree M-budget per C=1 step (0=off, 8, 16, 24, 32)
-    int32_t     spec_max_chain     = 24;      // Max speculative tree depth (DFlash2 + Suffix / 2-block chain)
+    int32_t     mtp_window         = 32768;   // Last N cells, zero means the entire context
+    bool        hybrid_mtp         = true;    // Steer the first DFlash2 row with the native MTP head
+    int32_t     spec_tree_budget   = 12;      // Neural tree budget, 0 disables all speculation
+    int32_t     spec_max_chain     = 63;      // Max speculative tree depth (DFlash2 + Suffix / 2-block chain)
     bool        scalar_order       = false;    // Preserve the original M=1 reductions across decode widths
     bool        allow_two_block_df = false;    // Optional 2-block DFlash2 chaining on high-confidence chains
 
@@ -77,6 +82,11 @@ struct SamplingParams {
     float    presence_penalty   = 0.0f;  // 0.0f = disabled
     int32_t  penalty_last_n     = 64;    // Window for repetition/frequency/presence penalties
 
+    // Optional host transform before GPU sampling. History excludes the prompt
+    // and includes exactly the proposed ancestors on the current tree path.
+    using Transform = std::function<bool(std::vector<float>&, const std::vector<int32_t>&,
+                                         const std::vector<int32_t>&, float&, uint64_t)>;
+    Transform transform;
     int32_t  logprobs           = -1;    // -1 = disabled; 0..20 = return chosen logprob + top-K logprobs
 };
 
@@ -90,6 +100,7 @@ enum class TokenSource : uint8_t {
     Target = 0, // Root / bonus token directly from target model
     DFlash = 1, // Accepted from DFlash2 neural multi-branch tree
     Suffix = 2, // Accepted from O(1) Grace-CPU Suffix Automaton branch
+    Mtp    = 3, // Accepted from the native MTP layer
 };
 
 // Streaming token event delivered in exact generation order.
@@ -111,7 +122,10 @@ using StreamCallback = std::function<bool(const TokenEvent&)>;
 using SimpleTokenCallback = std::function<bool(int32_t token_id)>;
 
 // Single generation request submitted to sf::Engine
+struct VisionFrame { int w=0, h=0, start=-1; std::vector<float> patches; };
+
 struct GenerateRequest {
+    std::vector<VisionFrame> images;
     uint64_t              request_id      = 0;     // Optional caller ID (0 = auto-assigned)
     std::string           session_id;              // Optional conversation/session affinity ID
     std::vector<int32_t>  prompt_tokens;           // Tokenized prompt IDs (must be non-empty)
@@ -120,6 +134,12 @@ struct GenerateRequest {
     bool                  ignore_eos      = false; // Benchmark mode: generate exact max_new_tokens
     bool                  emit_stop_token = false; // Whether to include matched stop token in output_tokens
     SamplingParams        sampling{};
+    bool                  thinking = false;
+    std::shared_ptr<std::atomic<bool>> answer_now;
+    // Reports the actual scheduler slot and prompt progress to the HTTP layer.
+    std::function<void(int,int)> on_prefill;
+    // Optional live thought guard. Negative keeps the sampled token.
+    std::function<int32_t(const std::vector<int32_t>&, int32_t)> guard;
     StreamCallback        stream_cb       = nullptr; // Full TokenEvent callback (if set)
     SimpleTokenCallback   on_token        = nullptr; // Lightweight bool(int32_t token_id) callback (if set)
 
@@ -155,6 +175,8 @@ struct GenerateResult {
     int64_t                   draft_tree_nodes_verified = 0;        // Total speculative tree nodes verified (excl. root)
     int64_t                   draft_accepted            = 0;        // Total drafted tokens accepted (draft_n_accepted)
     int64_t                   dflash2_accepted          = 0;        // Accepted tokens from DFlash2 branches
+    int64_t                   mtp_proposed              = 0;        // MTP forward rows, including duplicate hybrid picks
+    int64_t                   mtp_accepted              = 0;        // Accepted MTP proposals, including jointly steered DFlash2 roots
     int64_t                   suffix_accepted           = 0;        // Accepted tokens from Suffix Automaton branches
 
     // High-resolution wall-clock timings (milliseconds)
@@ -185,8 +207,15 @@ struct RequestMonitorEntry {
     std::string finish_reason;
 };
 
+struct DecodeTrace {
+    int64_t monotonic_us;
+    int running, outstanding, rows, bucket, committed;
+    double elapsed_ms; // host interval through asynchronous commit submission
+};
+
 // Live engine telemetry for `/health`, `/`, `/metrics`, `/api/monitor`, and CLI benchmarks
 struct EngineStats {
+    std::vector<DecodeTrace>          decode_trace;
     bool        loaded                    = false;
     std::string model_alias;
     std::string architecture              = "qwen4exp";

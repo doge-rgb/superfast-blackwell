@@ -1,0 +1,1502 @@
+{
+  "vocab": 248320,
+  "metric": "KL(P_two_term || P_variant), natural log, raw softmax T=1",
+  "probe_sha256": "3672f32f61f84f8f664c5b98cff9ddf186d1584ea4a87cabd0753b42c1fca8d1",
+  "prompts": "bench/prompts_1m.json",
+  "decoder": "teacher-forced M=1, no prefix cache",
+  "steps_per_prompt": 24,
+  "modes": {
+    "duo": {
+      "decode": {
+        "n": 192,
+        "mean_kl_nats": 0.0,
+        "max_kl_nats": 0.0,
+        "argmax_equal": 192,
+        "bitwise_equal": 192
+      },
+      "prefill": {
+        "n": 8,
+        "mean_kl_nats": 0.0,
+        "max_kl_nats": 0.0,
+        "argmax_equal": 8,
+        "bitwise_equal": 8
+      },
+      "per_case": {
+        "story": {
+          "n": 24,
+          "mean_kl_nats": 0.0,
+          "max_kl_nats": 0.0,
+          "argmax_equal": 24,
+          "bitwise_equal": 24
+        },
+        "short_chat": {
+          "n": 24,
+          "mean_kl_nats": 0.0,
+          "max_kl_nats": 0.0,
+          "argmax_equal": 24,
+          "bitwise_equal": 24
+        },
+        "rename": {
+          "n": 24,
+          "mean_kl_nats": 0.0,
+          "max_kl_nats": 0.0,
+          "argmax_equal": 24,
+          "bitwise_equal": 24
+        },
+        "refactor": {
+          "n": 24,
+          "mean_kl_nats": 0.0,
+          "max_kl_nats": 0.0,
+          "argmax_equal": 24,
+          "bitwise_equal": 24
+        },
+        "python": {
+          "n": 24,
+          "mean_kl_nats": 0.0,
+          "max_kl_nats": 0.0,
+          "argmax_equal": 24,
+          "bitwise_equal": 24
+        },
+        "long_code": {
+          "n": 24,
+          "mean_kl_nats": 0.0,
+          "max_kl_nats": 0.0,
+          "argmax_equal": 24,
+          "bitwise_equal": 24
+        },
+        "structured_json_sql": {
+          "n": 24,
+          "mean_kl_nats": 0.0,
+          "max_kl_nats": 0.0,
+          "argmax_equal": 24,
+          "bitwise_equal": 24
+        },
+        "reasoning": {
+          "n": 24,
+          "mean_kl_nats": 0.0,
+          "max_kl_nats": 0.0,
+          "argmax_equal": 24,
+          "bitwise_equal": 24
+        }
+      },
+      "rows": {
+        "story": [
+          {
+            "step": 0,
+            "teacher": 2,
+            "argmax": 2,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 1,
+            "teacher": 561,
+            "argmax": 561,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 2,
+            "teacher": 78812,
+            "argmax": 78812,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 3,
+            "teacher": 271,
+            "argmax": 271,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 4,
+            "teacher": 44,
+            "argmax": 44,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 5,
+            "teacher": 1506,
+            "argmax": 1506,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 6,
+            "teacher": 995,
+            "argmax": 995,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 7,
+            "teacher": 874,
+            "argmax": 874,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 8,
+            "teacher": 259,
+            "argmax": 259,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 9,
+            "teacher": 3232,
+            "argmax": 3232,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 10,
+            "teacher": 11,
+            "argmax": 11,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 11,
+            "teacher": 694,
+            "argmax": 694,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 12,
+            "teacher": 783,
+            "argmax": 783,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 13,
+            "teacher": 4897,
+            "argmax": 4897,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 14,
+            "teacher": 23720,
+            "argmax": 23720,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 15,
+            "teacher": 5617,
+            "argmax": 5617,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 16,
+            "teacher": 279,
+            "argmax": 279,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 17,
+            "teacher": 324,
+            "argmax": 324,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 18,
+            "teacher": 55965,
+            "argmax": 55965,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 19,
+            "teacher": 13264,
+            "argmax": 13264,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 20,
+            "teacher": 13,
+            "argmax": 13,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 21,
+            "teacher": 271,
+            "argmax": 271,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 22,
+            "teacher": 760,
+            "argmax": 760,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 23,
+            "teacher": 11779,
+            "argmax": 11779,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 24,
+            "teacher": 3571,
+            "argmax": 3571,
+            "kl_nats": 0.0,
+            "identical": true
+          }
+        ],
+        "short_chat": [
+          {
+            "step": 0,
+            "teacher": 2,
+            "argmax": 2,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 1,
+            "teacher": 69976,
+            "argmax": 69976,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 2,
+            "teacher": 16599,
+            "argmax": 16599,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 3,
+            "teacher": 68376,
+            "argmax": 68376,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 4,
+            "teacher": 20,
+            "argmax": 20,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 5,
+            "teacher": 55,
+            "argmax": 55,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 6,
+            "teacher": 383,
+            "argmax": 383,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 7,
+            "teacher": 30053,
+            "argmax": 30053,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 8,
+            "teacher": 12,
+            "argmax": 12,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 9,
+            "teacher": 14004,
+            "argmax": 14004,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 10,
+            "teacher": 8884,
+            "argmax": 8884,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 11,
+            "teacher": 25,
+            "argmax": 25,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 12,
+            "teacher": 40914,
+            "argmax": 40914,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 13,
+            "teacher": 15405,
+            "argmax": 15405,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 14,
+            "teacher": 5861,
+            "argmax": 5861,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 15,
+            "teacher": 36,
+            "argmax": 36,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 16,
+            "teacher": 3978,
+            "argmax": 3978,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 17,
+            "teacher": 1043,
+            "argmax": 1043,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 18,
+            "teacher": 35032,
+            "argmax": 35032,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 19,
+            "teacher": 33059,
+            "argmax": 33059,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 20,
+            "teacher": 14134,
+            "argmax": 14134,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 21,
+            "teacher": 271,
+            "argmax": 271,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 22,
+            "teacher": 550,
+            "argmax": 550,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 23,
+            "teacher": 561,
+            "argmax": 561,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 24,
+            "teacher": 9237,
+            "argmax": 9237,
+            "kl_nats": 0.0,
+            "identical": true
+          }
+        ],
+        "rename": [
+          {
+            "step": 0,
+            "teacher": 71093,
+            "argmax": 71093,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 1,
+            "teacher": 12305,
+            "argmax": 12305,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 2,
+            "teacher": 198,
+            "argmax": 198,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 3,
+            "teacher": 464,
+            "argmax": 464,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 4,
+            "teacher": 12765,
+            "argmax": 12765,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 5,
+            "teacher": 198,
+            "argmax": 198,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 6,
+            "teacher": 464,
+            "argmax": 464,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 7,
+            "teacher": 2857,
+            "argmax": 2857,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 8,
+            "teacher": 198,
+            "argmax": 198,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 9,
+            "teacher": 1445,
+            "argmax": 1445,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 10,
+            "teacher": 795,
+            "argmax": 795,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 11,
+            "teacher": 8588,
+            "argmax": 8588,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 12,
+            "teacher": 1120,
+            "argmax": 1120,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 13,
+            "teacher": 795,
+            "argmax": 795,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 14,
+            "teacher": 1005,
+            "argmax": 1005,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 15,
+            "teacher": 11,
+            "argmax": 11,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 16,
+            "teacher": 2002,
+            "argmax": 2002,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 17,
+            "teacher": 1358,
+            "argmax": 1358,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 18,
+            "teacher": 31,
+            "argmax": 31,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 19,
+            "teacher": 673,
+            "argmax": 673,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 20,
+            "teacher": 1005,
+            "argmax": 1005,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 21,
+            "teacher": 198,
+            "argmax": 198,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 22,
+            "teacher": 1005,
+            "argmax": 1005,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 23,
+            "teacher": 13190,
+            "argmax": 13190,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 24,
+            "teacher": 25,
+            "argmax": 25,
+            "kl_nats": 0.0,
+            "identical": true
+          }
+        ],
+        "refactor": [
+          {
+            "step": 0,
+            "teacher": 71093,
+            "argmax": 71093,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 1,
+            "teacher": 10504,
+            "argmax": 10504,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 2,
+            "teacher": 198,
+            "argmax": 198,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 3,
+            "teacher": 1032,
+            "argmax": 1032,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 4,
+            "teacher": 361,
+            "argmax": 361,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 5,
+            "teacher": 93631,
+            "argmax": 93631,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 6,
+            "teacher": 29,
+            "argmax": 29,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 7,
+            "teacher": 198,
+            "argmax": 198,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 8,
+            "teacher": 1032,
+            "argmax": 1032,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 9,
+            "teacher": 361,
+            "argmax": 361,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 10,
+            "teacher": 3112,
+            "argmax": 3112,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 11,
+            "teacher": 29,
+            "argmax": 29,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 12,
+            "teacher": 198,
+            "argmax": 198,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 13,
+            "teacher": 1032,
+            "argmax": 1032,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 14,
+            "teacher": 361,
+            "argmax": 361,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 15,
+            "teacher": 889,
+            "argmax": 889,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 16,
+            "teacher": 29,
+            "argmax": 29,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 17,
+            "teacher": 271,
+            "argmax": 271,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 18,
+            "teacher": 2159,
+            "argmax": 2159,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 19,
+            "teacher": 5638,
+            "argmax": 5638,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 20,
+            "teacher": 24038,
+            "argmax": 24038,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 21,
+            "teacher": 313,
+            "argmax": 313,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 22,
+            "teacher": 271,
+            "argmax": 271,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 23,
+            "teacher": 1193,
+            "argmax": 1193,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 24,
+            "teacher": 92071,
+            "argmax": 92071,
+            "kl_nats": 0.0,
+            "identical": true
+          }
+        ],
+        "python": [
+          {
+            "step": 0,
+            "teacher": 71093,
+            "argmax": 71093,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 1,
+            "teacher": 12305,
+            "argmax": 12305,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 2,
+            "teacher": 198,
+            "argmax": 198,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 3,
+            "teacher": 12237,
+            "argmax": 12237,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 4,
+            "teacher": 198,
+            "argmax": 198,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 5,
+            "teacher": 75,
+            "argmax": 75,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 6,
+            "teacher": 2585,
+            "argmax": 2585,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 7,
+            "teacher": 84150,
+            "argmax": 84150,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 8,
+            "teacher": 11198,
+            "argmax": 11198,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 9,
+            "teacher": 6971,
+            "argmax": 6971,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 10,
+            "teacher": 1892,
+            "argmax": 1892,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 11,
+            "teacher": 8487,
+            "argmax": 8487,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 12,
+            "teacher": 53269,
+            "argmax": 53269,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 13,
+            "teacher": 436,
+            "argmax": 436,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 14,
+            "teacher": 34810,
+            "argmax": 34810,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 15,
+            "teacher": 6297,
+            "argmax": 6297,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 16,
+            "teacher": 440,
+            "argmax": 440,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 17,
+            "teacher": 75843,
+            "argmax": 75843,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 18,
+            "teacher": 48241,
+            "argmax": 48241,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 19,
+            "teacher": 321,
+            "argmax": 321,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 20,
+            "teacher": 12760,
+            "argmax": 12760,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 21,
+            "teacher": 13,
+            "argmax": 13,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 22,
+            "teacher": 271,
+            "argmax": 271,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 23,
+            "teacher": 20680,
+            "argmax": 20680,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 24,
+            "teacher": 198,
+            "argmax": 198,
+            "kl_nats": 0.0,
+            "identical": true
+          }
+        ],
+        "long_code": [
+          {
+            "step": 0,
+            "teacher": 71093,
+            "argmax": 71093,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 1,
+            "teacher": 10504,
+            "argmax": 10504,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 2,
+            "teacher": 198,
+            "argmax": 198,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 3,
+            "teacher": 320,
+            "argmax": 320,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 4,
+            "teacher": 947,
+            "argmax": 947,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 5,
+            "teacher": 2311,
+            "argmax": 2311,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 6,
+            "teacher": 38445,
+            "argmax": 38445,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 7,
+            "teacher": 911,
+            "argmax": 911,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 8,
+            "teacher": 6251,
+            "argmax": 6251,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 9,
+            "teacher": 1892,
+            "argmax": 1892,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 10,
+            "teacher": 23288,
+            "argmax": 23288,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 11,
+            "teacher": 21408,
+            "argmax": 21408,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 12,
+            "teacher": 8982,
+            "argmax": 8982,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 13,
+            "teacher": 3423,
+            "argmax": 3423,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 14,
+            "teacher": 9761,
+            "argmax": 9761,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 15,
+            "teacher": 4011,
+            "argmax": 4011,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 16,
+            "teacher": 11,
+            "argmax": 11,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 17,
+            "teacher": 220,
+            "argmax": 220,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 18,
+            "teacher": 23,
+            "argmax": 23,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 19,
+            "teacher": 14813,
+            "argmax": 14813,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 20,
+            "teacher": 68658,
+            "argmax": 68658,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 21,
+            "teacher": 73074,
+            "argmax": 73074,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 22,
+            "teacher": 3269,
+            "argmax": 3269,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 23,
+            "teacher": 11,
+            "argmax": 11,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 24,
+            "teacher": 321,
+            "argmax": 321,
+            "kl_nats": 0.0,
+            "identical": true
+          }
+        ],
+        "structured_json_sql": [
+          {
+            "step": 0,
+            "teacher": 71093,
+            "argmax": 71093,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 1,
+            "teacher": 2164,
+            "argmax": 2164,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 2,
+            "teacher": 198,
+            "argmax": 198,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 3,
+            "teacher": 90,
+            "argmax": 90,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 4,
+            "teacher": 198,
+            "argmax": 198,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 5,
+            "teacher": 220,
+            "argmax": 220,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 6,
+            "teacher": 328,
+            "argmax": 328,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 7,
+            "teacher": 16838,
+            "argmax": 16838,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 8,
+            "teacher": 41750,
+            "argmax": 41750,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 9,
+            "teacher": 75,
+            "argmax": 75,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 10,
+            "teacher": 763,
+            "argmax": 763,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 11,
+            "teacher": 498,
+            "argmax": 498,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 12,
+            "teacher": 198,
+            "argmax": 198,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 13,
+            "teacher": 262,
+            "argmax": 262,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 14,
+            "teacher": 328,
+            "argmax": 328,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 15,
+            "teacher": 21898,
+            "argmax": 21898,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 16,
+            "teacher": 13951,
+            "argmax": 13951,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 17,
+            "teacher": 26104,
+            "argmax": 26104,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 18,
+            "teacher": 19185,
+            "argmax": 19185,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 19,
+            "teacher": 77,
+            "argmax": 77,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 20,
+            "teacher": 262,
+            "argmax": 262,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 21,
+            "teacher": 10337,
+            "argmax": 10337,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 22,
+            "teacher": 816,
+            "argmax": 816,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 23,
+            "teacher": 285,
+            "argmax": 285,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 24,
+            "teacher": 68324,
+            "argmax": 68324,
+            "kl_nats": 0.0,
+            "identical": true
+          }
+        ],
+        "reasoning": [
+          {
+            "step": 0,
+            "teacher": 1596,
+            "argmax": 1596,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 1,
+            "teacher": 1144,
+            "argmax": 1144,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 2,
+            "teacher": 310,
+            "argmax": 310,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 3,
+            "teacher": 1698,
+            "argmax": 1698,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 4,
+            "teacher": 24959,
+            "argmax": 24959,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 5,
+            "teacher": 303,
+            "argmax": 303,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 6,
+            "teacher": 313,
+            "argmax": 313,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 7,
+            "teacher": 16,
+            "argmax": 16,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 8,
+            "teacher": 27736,
+            "argmax": 27736,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 9,
+            "teacher": 11,
+            "argmax": 11,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 10,
+            "teacher": 16,
+            "argmax": 16,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 11,
+            "teacher": 15,
+            "argmax": 15,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 12,
+            "teacher": 15,
+            "argmax": 15,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 13,
+            "teacher": 15,
+            "argmax": 15,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 14,
+            "teacher": 15,
+            "argmax": 15,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 15,
+            "teacher": 92,
+            "argmax": 92,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 16,
+            "teacher": 72364,
+            "argmax": 72364,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 17,
+            "teacher": 539,
+            "argmax": 539,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 18,
+            "teacher": 6643,
+            "argmax": 6643,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 19,
+            "teacher": 314,
+            "argmax": 314,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 20,
+            "teacher": 220,
+            "argmax": 220,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 21,
+            "teacher": 17,
+            "argmax": 17,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 22,
+            "teacher": 11,
+            "argmax": 11,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 23,
+            "teacher": 220,
+            "argmax": 220,
+            "kl_nats": 0.0,
+            "identical": true
+          },
+          {
+            "step": 24,
+            "teacher": 18,
+            "argmax": 18,
+            "kl_nats": 0.0,
+            "identical": true
+          }
+        ]
+      }
+    }
+  }
+}

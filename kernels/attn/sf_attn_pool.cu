@@ -55,10 +55,10 @@ __global__ void copy_phys_page_kernel(AttnPoolDeviceView pv, int dst_phys, int s
         copy_plane(pv.d_kv_k_bf16, elements * sizeof(uint16_t));
         copy_plane(pv.d_kv_v_bf16, elements * sizeof(uint16_t));
     } else {
-        copy_plane(pv.d_kv_k_codes, elements);
-        copy_plane(pv.d_kv_v_codes, elements);
-        copy_plane(pv.d_kv_k_scales, rows * kKvScaleGroups * sizeof(uint16_t));
-        copy_plane(pv.d_kv_v_scales, rows * kKvScaleGroups * sizeof(uint16_t));
+        copy_plane(pv.d_kv_k_codes, rows * kv_codes(pv.kv_precision));
+        copy_plane(pv.d_kv_v_codes, rows * kv_codes(pv.kv_precision));
+        copy_plane(pv.d_kv_k_scales, rows * kv_scales(pv.kv_precision) * sizeof(uint16_t));
+        copy_plane(pv.d_kv_v_scales, rows * kv_scales(pv.kv_precision) * sizeof(uint16_t));
     }
 }
 
@@ -72,10 +72,15 @@ __global__ void set_slot_seq_len_kernel(int32_t* d_slot_seq_len, int slot, int v
 // O(1) Speculative Tree Commit Kernels (GDN + QSA KV + QSA Block-4 Indexer)
 // ============================================================================
 
+__device__ __forceinline__ bool valid_commit_slice(const CommitSlice& s, int slots, int rows) {
+    return s.n_rows > 0 && s.slot >= 0 && s.slot < slots &&
+           s.row_off >= 0 && s.row_off <= rows - s.n_rows;
+}
+
 // 1. GDN Recurrent State Commit across all 30 layers x 32 value heads x 4 col-blocks (3,840 CTAs!)
 //    Each CTA (128 threads = 4 row-groups x 32 cols) updates 32 columns of one (layer, v_head)
 //    strictly along `d_accepted_indices[0 .. n_acc - 1]` in registers and writes `S` once!
-__global__ void __launch_bounds__(128, 8) commit_gdn_state_kernel(
+__device__ __forceinline__ void commit_gdn_state_one(
     AttnPoolDeviceView pv,
     int slot,
     const int32_t* __restrict__ d_accepted_indices,
@@ -83,8 +88,6 @@ __global__ void __launch_bounds__(128, 8) commit_gdn_state_kernel(
     int n_accepted_host,
     int start
 ) {
-    pdl_wait();
-    pdl_launch_dependents();
     const int n_acc = (n_accepted_host >= 0) ? n_accepted_host : (d_n_accepted ? *d_n_accepted : 0);
     const int clamp_n = min(n_acc, pv.max_tree_nodes);
     if (clamp_n <= start) return;
@@ -159,16 +162,38 @@ __global__ void __launch_bounds__(128, 8) commit_gdn_state_kernel(
     }
 }
 
+__global__ void __launch_bounds__(128, 8) commit_gdn_state_kernel(
+    AttnPoolDeviceView pv,
+    int slot,
+    const int32_t* __restrict__ d_accepted_indices,
+    const int32_t* __restrict__ d_n_accepted,
+    int n_accepted_host,
+    int start
+) {
+    pdl_wait();
+    pdl_launch_dependents();
+    commit_gdn_state_one(pv, slot, d_accepted_indices, d_n_accepted, n_accepted_host, start);
+}
+
+__global__ void __launch_bounds__(128, 8) commit_gdn_state_batch_kernel(
+    AttnPoolDeviceView pv, const int32_t* __restrict__ d_accepted, const CommitSlice* __restrict__ d_slices,
+    int start
+) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const CommitSlice s = d_slices[blockIdx.y];
+    if (!valid_commit_slice(s, pv.max_slots, pv.max_tree_nodes)) return;
+    commit_gdn_state_one(pv, s.slot, d_accepted + s.row_off, nullptr, s.n_rows, start);
+}
+
 // 2. GDN Conv1D 3-Tap Ring Commit across all 30 layers x 8192 channels
-__global__ void __launch_bounds__(256) commit_gdn_conv_kernel(
+__device__ __forceinline__ void commit_gdn_conv_one(
     AttnPoolDeviceView pv,
     int slot,
     const int32_t* __restrict__ d_accepted_indices,
     const int32_t* __restrict__ d_n_accepted,
     int n_accepted_host
 ) {
-    pdl_wait();
-    pdl_launch_dependents();
     const int n_acc = (n_accepted_host >= 0) ? n_accepted_host : (d_n_accepted ? *d_n_accepted : 0);
     if (n_acc <= 0) return;
     const int clamp_n = min(n_acc, pv.max_tree_nodes);
@@ -202,12 +227,34 @@ __global__ void __launch_bounds__(256) commit_gdn_conv_kernel(
     hist[2 * kGdnConvChannels + ch] = next_h[2];
 }
 
+__global__ void __launch_bounds__(256) commit_gdn_conv_kernel(
+    AttnPoolDeviceView pv,
+    int slot,
+    const int32_t* __restrict__ d_accepted_indices,
+    const int32_t* __restrict__ d_n_accepted,
+    int n_accepted_host
+) {
+    pdl_wait();
+    pdl_launch_dependents();
+    commit_gdn_conv_one(pv, slot, d_accepted_indices, d_n_accepted, n_accepted_host);
+}
+
+__global__ void __launch_bounds__(256) commit_gdn_conv_batch_kernel(
+    AttnPoolDeviceView pv, const int32_t* __restrict__ d_accepted, const CommitSlice* __restrict__ d_slices
+) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const CommitSlice s = d_slices[blockIdx.z];
+    if (!valid_commit_slice(s, pv.max_slots, pv.max_tree_nodes)) return;
+    commit_gdn_conv_one(pv, s.slot, d_accepted + s.row_off, nullptr, s.n_rows);
+}
+
 // 3. QSA Paged KV + Block-4 Indexer Commit + Sequence Length Update across all 10 QSA layers
 //    Grid = (10 QSA layers), Block = 256 threads:
 //      - Copies `n_acc` staged quantized KV rows `spec_k/v` -> `paged_kv[slot, past_len + step]`
 //      - Advances `idx_tail`, `idx_dead`, and finalized `page_idx_pooled` along the accepted path!
 //      - Layer 0 thread 0 updates `d_slot_seq_len[slot] = past_len + clamp_n`!
-__global__ void __launch_bounds__(256) commit_qsa_kv_and_indexer_kernel(
+__device__ __forceinline__ void commit_qsa_kv_and_indexer_one(
     AttnPoolDeviceView pv,
     int slot,
     int past_len_arg,
@@ -215,8 +262,6 @@ __global__ void __launch_bounds__(256) commit_qsa_kv_and_indexer_kernel(
     const int32_t* __restrict__ d_n_accepted,
     int n_accepted_host
 ) {
-    pdl_wait();
-    pdl_launch_dependents();
     const int n_acc = (n_accepted_host >= 0) ? n_accepted_host : (d_n_accepted ? *d_n_accepted : 0);
     const int past_len = (past_len_arg >= 0) ? past_len_arg : pv.d_slot_seq_len[slot];
     if (n_acc <= 0) return;
@@ -254,11 +299,15 @@ __global__ void __launch_bounds__(256) commit_qsa_kv_and_indexer_kernel(
                     pv.d_kv_k_bf16[dst_row * kQsaHeadDim + tid] = pv.d_spec_qsa_k_bf16[src_row * kQsaHeadDim + tid];
                     pv.d_kv_v_bf16[dst_row * kQsaHeadDim + tid] = pv.d_spec_qsa_v_bf16[src_row * kQsaHeadDim + tid];
                 } else {
-                    pv.d_kv_k_codes[dst_row * kQsaHeadDim + tid] = pv.d_spec_qsa_k_codes[src_row * kQsaHeadDim + tid];
-                    pv.d_kv_v_codes[dst_row * kQsaHeadDim + tid] = pv.d_spec_qsa_v_codes[src_row * kQsaHeadDim + tid];
-                    if (tid < kKvScaleGroups) {
-                        pv.d_kv_k_scales[dst_row * kKvScaleGroups + tid] = pv.d_spec_qsa_k_scales[src_row * kKvScaleGroups + tid];
-                        pv.d_kv_v_scales[dst_row * kKvScaleGroups + tid] = pv.d_spec_qsa_v_scales[src_row * kKvScaleGroups + tid];
+                    const int bytes = kv_codes(pv.kv_precision);
+                    const int words = kv_scales(pv.kv_precision);
+                    if (tid < bytes) {
+                        pv.d_kv_k_codes[dst_row * bytes + tid] = pv.d_spec_qsa_k_codes[src_row * bytes + tid];
+                        pv.d_kv_v_codes[dst_row * bytes + tid] = pv.d_spec_qsa_v_codes[src_row * bytes + tid];
+                    }
+                    if (tid < words) {
+                        pv.d_kv_k_scales[dst_row * words + tid] = pv.d_spec_qsa_k_scales[src_row * words + tid];
+                        pv.d_kv_v_scales[dst_row * words + tid] = pv.d_spec_qsa_v_scales[src_row * words + tid];
                     }
                 }
             }
@@ -304,7 +353,7 @@ __global__ void __launch_bounds__(256) commit_qsa_kv_and_indexer_kernel(
                     const int pair = (tid < half) ? tid : (tid - half);
                     float cs = 1.0f, sn = 0.0f;
                     if (rope_pos != 0) {
-                        rope_sincos_exact(rope_pos, pv.d_inv_freq64[pair], cs, sn);
+                        rope_sincos_exact(image_pos(pv,slot,rope_pos,pair), pv.d_inv_freq64[pair], cs, sn);
                     }
                     const float a = sm_mean[pair];
                     const float z = sm_mean[pair + half];
@@ -325,6 +374,71 @@ __global__ void __launch_bounds__(256) commit_qsa_kv_and_indexer_kernel(
     if (qsa_l == 0 && tid == 0) {
         pv.d_slot_seq_len[slot] = past_len + clamp_n;
     }
+}
+
+__global__ void __launch_bounds__(256) commit_qsa_kv_and_indexer_kernel(
+    AttnPoolDeviceView pv,
+    int slot,
+    int past_len_arg,
+    const int32_t* __restrict__ d_accepted_indices,
+    const int32_t* __restrict__ d_n_accepted,
+    int n_accepted_host
+) {
+    pdl_wait();
+    pdl_launch_dependents();
+    commit_qsa_kv_and_indexer_one(pv, slot, past_len_arg, d_accepted_indices, d_n_accepted, n_accepted_host);
+}
+
+__global__ void __launch_bounds__(256) commit_qsa_kv_and_indexer_batch_kernel(
+    AttnPoolDeviceView pv, const int32_t* __restrict__ d_accepted, const CommitSlice* __restrict__ d_slices
+) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const CommitSlice s = d_slices[blockIdx.y];
+    if (!valid_commit_slice(s, pv.max_slots, pv.max_tree_nodes)) return;
+    commit_qsa_kv_and_indexer_one(pv, s.slot, s.pos0, d_accepted + s.row_off, nullptr, s.n_rows);
+}
+
+// Preserve the channel-major [slot, 8192, 9] layout used by PLE. The block
+// stages its contiguous range using 16-byte transactions. The odd row stride
+// lets neighboring lanes update separate banks while rotating history.
+__global__ void __launch_bounds__(256) commit_ple_batch_kernel(
+    float* __restrict__ d_hist, const float* __restrict__ d_norm,
+    const int32_t* __restrict__ d_accepted, const CommitSlice* __restrict__ d_slices,
+    int slots, int rows
+) {
+    pdl_wait();
+    pdl_launch_dependents();
+    constexpr int channels = 256;
+    constexpr int vectors = channels * kPleHistoryRows / 4;
+    static_assert(kHcDim % channels == 0 && kPleHistoryRows == 9);
+    const CommitSlice s = d_slices[blockIdx.y];
+    if (!valid_commit_slice(s, slots, rows)) return;
+    const int tid = threadIdx.x;
+    const int c0 = blockIdx.x * channels;
+    auto* global = reinterpret_cast<float4*>(
+        d_hist + (static_cast<size_t>(s.slot) * kHcDim + c0) * kPleHistoryRows);
+    __shared__ float4 history[vectors];
+    if (s.n_rows < kPleHistoryRows) {
+        #pragma unroll
+        for (int i = tid; i < vectors; i += channels) history[i] = global[i];
+        __syncthreads();
+    }
+    float* row = reinterpret_cast<float*>(history) + tid * kPleHistoryRows;
+    #pragma unroll
+    for (int i = 0; i < kPleHistoryRows; ++i) {
+        const int src = i + s.n_rows;
+        if (src < kPleHistoryRows) {
+            row[i] = row[src];
+        } else {
+            const int node = d_accepted[s.row_off + src - kPleHistoryRows];
+            row[i] = (node >= 0 && node < rows)
+                ? d_norm[static_cast<size_t>(node) * kHcDim + c0 + tid] : 0.0f;
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = tid; i < vectors; i += channels) global[i] = history[i];
 }
 
 } // namespace
@@ -439,13 +553,21 @@ bool attn_pool_create(const AttnPoolConfig& cfg, AttnStatePool** out_pool, std::
     pv.num_phys_pages = static_cast<int>(std::min(want_all_pages, target_pages));
 
     // Allocate core per-slot & paged buffers
+    if(cfg.vision) {
+        const size_t n = size_t(cfg.max_slots)*kMaxImages*4*sizeof(int32_t);
+        pv.image_grids = static_cast<int32_t*>(pool_alloc(pool,n,err,"image_grids"));
+        if(pv.image_grids) cudaMemset(pv.image_grids,0,n);
+    }
     pv.d_slot_seq_len = static_cast<int32_t*>(
         pool_alloc(pool, static_cast<size_t>(cfg.max_slots) * sizeof(int32_t), err, "d_slot_seq_len"));
     pv.d_page_table = static_cast<int32_t*>(
         pool_alloc(pool, static_cast<size_t>(cfg.max_slots) * pv.max_pages_per_slot * sizeof(int32_t), err, "d_page_table"));
 
-    const size_t total_kv_elems = static_cast<size_t>(pv.num_phys_pages) * page_rows * kQsaHeadDim;
-    const size_t total_sc_elems = static_cast<size_t>(pv.num_phys_pages) * page_rows * kKvScaleGroups;
+    const bool packed4 = cfg.kv_precision == KvPrecision::NVFP4;
+    const int code_bytes = packed4 ? kQsaHeadDim / 2 : kQsaHeadDim;
+    const int scale_words = packed4 ? kQsaHeadDim / 32 : kKvScaleGroups;
+    const size_t total_kv_elems = static_cast<size_t>(pv.num_phys_pages) * page_rows * code_bytes;
+    const size_t total_sc_elems = static_cast<size_t>(pv.num_phys_pages) * page_rows * scale_words;
     if (cfg.kv_precision == KvPrecision::BF16) {
         pv.d_kv_k_bf16 = static_cast<uint16_t*>(
             pool_alloc(pool, total_kv_elems * sizeof(uint16_t), err, "d_kv_k_bf16"));
@@ -544,10 +666,10 @@ bool attn_pool_create(const AttnPoolConfig& cfg, AttnStatePool** out_pool, std::
         pv.d_spec_qsa_k_bf16 = static_cast<uint16_t*>(pool_alloc(pool, kNumQsaLayers * mt * kQsaKvHeads * kQsaHeadDim * sizeof(uint16_t), err, "d_spec_qsa_k_bf16"));
         pv.d_spec_qsa_v_bf16 = static_cast<uint16_t*>(pool_alloc(pool, kNumQsaLayers * mt * kQsaKvHeads * kQsaHeadDim * sizeof(uint16_t), err, "d_spec_qsa_v_bf16"));
     } else {
-        pv.d_spec_qsa_k_codes  = static_cast<uint8_t*>(pool_alloc(pool, kNumQsaLayers * mt * kQsaKvHeads * kQsaHeadDim * sizeof(uint8_t), err, "d_spec_qsa_k_codes"));
-        pv.d_spec_qsa_v_codes  = static_cast<uint8_t*>(pool_alloc(pool, kNumQsaLayers * mt * kQsaKvHeads * kQsaHeadDim * sizeof(uint8_t), err, "d_spec_qsa_v_codes"));
-        pv.d_spec_qsa_k_scales = static_cast<uint16_t*>(pool_alloc(pool, kNumQsaLayers * mt * kQsaKvHeads * kKvScaleGroups * sizeof(uint16_t), err, "d_spec_qsa_k_scales"));
-        pv.d_spec_qsa_v_scales = static_cast<uint16_t*>(pool_alloc(pool, kNumQsaLayers * mt * kQsaKvHeads * kKvScaleGroups * sizeof(uint16_t), err, "d_spec_qsa_v_scales"));
+        pv.d_spec_qsa_k_codes  = static_cast<uint8_t*>(pool_alloc(pool, kNumQsaLayers * mt * kQsaKvHeads * code_bytes * sizeof(uint8_t), err, "d_spec_qsa_k_codes"));
+        pv.d_spec_qsa_v_codes  = static_cast<uint8_t*>(pool_alloc(pool, kNumQsaLayers * mt * kQsaKvHeads * code_bytes * sizeof(uint8_t), err, "d_spec_qsa_v_codes"));
+        pv.d_spec_qsa_k_scales = static_cast<uint16_t*>(pool_alloc(pool, kNumQsaLayers * mt * kQsaKvHeads * scale_words * sizeof(uint16_t), err, "d_spec_qsa_k_scales"));
+        pv.d_spec_qsa_v_scales = static_cast<uint16_t*>(pool_alloc(pool, kNumQsaLayers * mt * kQsaKvHeads * scale_words * sizeof(uint16_t), err, "d_spec_qsa_v_scales"));
     }
     pv.d_spec_qsa_idx_raw = static_cast<float*>(pool_alloc(pool, kNumQsaLayers * mt * kQsaIdxKeyDim * sizeof(float), err, "d_spec_qsa_idx_raw"));
 
@@ -623,10 +745,17 @@ void attn_pool_destroy(AttnStatePool* pool) {
     delete pool;
 }
 
+bool attn_image_grids(AttnStatePool* pool, int slot, const int32_t* grids, cudaStream_t stream) {
+    if(!pool || !pool->view.image_grids || slot<0 || slot>=pool->cfg.max_slots) return false;
+    return cudaMemcpyAsync(pool->view.image_grids + slot*kMaxImages*4, grids,
+                           kMaxImages*4*sizeof(int32_t),cudaMemcpyHostToDevice,stream)==cudaSuccess;
+}
+
 void attn_slot_reset(AttnStatePool* pool, int slot, cudaStream_t stream) {
     if (!pool || slot < 0 || slot >= pool->cfg.max_slots) return;
     AttnPoolDeviceView& pv = pool->view;
 
+    if(pv.image_grids) cudaMemsetAsync(pv.image_grids+slot*kMaxImages*4,0,kMaxImages*4*sizeof(int32_t),stream);
     // Zero slot's GDN recurrent state, GDN conv ring, QSA Indexer tail/dead, DFlash2 KV rings, and seq_len
     const size_t gdn_state_b = static_cast<size_t>(kNumGdnLayers) * kGdnVHeads * kGdnStateSize * kGdnStateSize * sizeof(float);
     const size_t gdn_conv_b  = static_cast<size_t>(kNumGdnLayers) * 3 * kGdnConvChannels * sizeof(float);
@@ -839,6 +968,26 @@ void launch_attn_commit_accepted(
     // 3. Commit all 10 QSA paged KV cells + Block-4 Indexer + slot sequence length
     launch_pdl(kNumQsaLayers, 256, stream, commit_qsa_kv_and_indexer_kernel,
         pv, slot, past_len_before_verify, d_accepted_indices, d_n_accepted, n_accepted_host);
+}
+
+void launch_commit_batch(AttnStatePool* pool, float* d_ple_hist, const float* d_ple_norm_out,
+                         const int32_t* d_accepted, const CommitSlice* d_slices, int count,
+                         bool independent_roots, bool any_multirow, cudaStream_t stream, bool replay_root) {
+    if (!pool || !d_ple_hist || !d_ple_norm_out || !d_accepted || !d_slices ||
+        count <= 0 || count > kMaxBatchRunning) return;
+    const auto& pv = pool->view;
+    if (!independent_roots) {
+        if (any_multirow || replay_root) {
+            launch_pdl(dim3(kNumGdnLayers * kGdnVHeads * 4, count), 128, stream,
+                       commit_gdn_state_batch_kernel, pv, d_accepted, d_slices, replay_root ? 0 : 1);
+        }
+        launch_pdl(dim3((kGdnConvChannels + 255) / 256, kNumGdnLayers, count), 256, stream,
+                   commit_gdn_conv_batch_kernel, pv, d_accepted, d_slices);
+    }
+    launch_pdl(dim3(kNumQsaLayers, count), 256, stream, commit_qsa_kv_and_indexer_batch_kernel,
+               pv, d_accepted, d_slices);
+    launch_pdl(dim3(kHcDim / 256, count), 256, stream, commit_ple_batch_kernel,
+               d_ple_hist, d_ple_norm_out, d_accepted, d_slices, pv.max_slots, pv.max_tree_nodes);
 }
 
 } // namespace sf::kernels

@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <atomic>
 #include <barrier>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -452,13 +453,15 @@ void print_usage(const char* prog) {
         "  --concurrent-tokens <n>     Tokens generated per stream in concurrent suite (default: 256)\n"
         "  --decode-scale <factor>     Scale max_tokens of single-stream fixtures (default: 1.0)\n"
         "  --drafter <mode>            hybrid|dflash2|suffix|mtp|none (default: hybrid)\n"
-        "  --spec <nodes>              Speculative tree M-budget (default: 24)\n"
+        "  --mtp-window <N>            Native MTP history (default 32768, 0 = entire context)\n"
+        "  --hybrid-mtp                Steer hybrid root scores with native MTP (default)\n"
+        "  --spec <nodes>              Neural tree budget (0=off, default: 12)\n"
         "  --scalar-order              Use the original single-row FP32 decode reductions\n"
         "  --two-block-df              Try a second block on confident greedy drafts\n"
         "  --no-two-block-df           Use one DFlash2 block (default)\n"
-        "  --spec-chain <depth>        Max speculative chain depth (default: 24)\n"
+        "  --spec-chain <depth>        Max chain depth including edits (default: 63)\n"
         "  --max-running <slots>       Engine max_running slots (default: 64)\n"
-        "  --kv <int8|fp8|bf16>        KV cache dtype (default: int8)\n"
+        "  --kv <int8|fp8|bf16|fp16|nvfp4>        KV cache dtype (default: int8)\n"
         "  --kv-pool-tokens <tokens>   KV pool capacity in tokens (default: max-context)\n"
         "  --max-context <tokens>      Max sequence length (default: 1048576)\n"
         "  --json-out <file>           Save structured JSON report to file\n"
@@ -528,6 +531,16 @@ int main(int argc, char** argv) {
             ecfg.spec_max_chain = std::max(1, std::atoi(require_arg(i, "--spec-chain")));
         } else if (arg == "--max-running") {
             ecfg.max_running = std::clamp(std::atoi(require_arg(i, "--max-running")), 1, 64);
+        } else if (arg == "--mtp-window") {
+            const std::string_view v(require_arg(i, "--mtp-window"));
+            const auto parsed = std::from_chars(v.data(), v.data() + v.size(), ecfg.mtp_window);
+            if (parsed.ec != std::errc{} || parsed.ptr != v.data() + v.size() ||
+                ecfg.mtp_window < 0 || ecfg.mtp_window > 1048576) {
+                std::fprintf(stderr, "Expected --mtp-window between 0 and 1048576\n");
+                return 1;
+            }
+        } else if (arg == "--hybrid-mtp") {
+            ecfg.hybrid_mtp = true;
         } else if (arg == "--kv") {
             ecfg.kv_dtype = require_arg(i, "--kv");
         } else if (arg == "--kv-pool-tokens") {
@@ -797,6 +810,8 @@ int main(int argc, char** argv) {
     report.set("mode", "bare_metal_in_process");
     report.set("model_path", pack_name);
     report.set("drafter", drafter_str);
+    report.set("mtp_window", static_cast<int64_t>(ecfg.mtp_window));
+    report.set("hybrid_mtp", engine.config().hybrid_mtp);
     report.set("allow_two_block_df", ecfg.allow_two_block_df);
     report.set("scalar_order", ecfg.scalar_order);
     report.set("spec_tree_budget", static_cast<int64_t>(ecfg.spec_tree_budget));
@@ -944,6 +959,8 @@ int main(int argc, char** argv) {
             row.set("acceptance_rate", std::round(res.acceptance_rate * 10000.0) / 10000.0);
             row.set("mean_accepted_len", std::round(res.mean_accepted_len * 1000.0) / 1000.0);
             row.set("dflash2_accepted", static_cast<int64_t>(res.dflash2_accepted));
+            row.set("mtp_proposed", static_cast<int64_t>(res.mtp_proposed));
+            row.set("mtp_accepted", static_cast<int64_t>(res.mtp_accepted));
             row.set("suffix_accepted", static_cast<int64_t>(res.suffix_accepted));
             row.set("finish_reason", res.finish_reason);
             if (check_parity) {

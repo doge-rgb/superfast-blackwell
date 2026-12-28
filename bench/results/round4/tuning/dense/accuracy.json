@@ -1,0 +1,32 @@
+[
+  {
+    "check": "arithmetic_sanity_17_plus_25",
+    "passed": true,
+    "prompt_tokens": 39,
+    "completion_tokens": 2
+  },
+  {
+    "check": "arithmetic_multistep",
+    "passed": true,
+    "prompt_tokens": 61,
+    "completion_tokens": 142
+  },
+  {
+    "check": "coding_python_algorithm",
+    "passed": true,
+    "prompt_tokens": 63,
+    "completion_tokens": 102
+  },
+  {
+    "check": "logic_seating_deduction",
+    "passed": true,
+    "prompt_tokens": 136,
+    "completion_tokens": 512
+  },
+  {
+    "check": "needle_in_haystack_16k",
+    "passed": true,
+    "prompt_tokens": 16537,
+    "completion_tokens": 15
+  }
+]

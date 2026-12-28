@@ -31,7 +31,7 @@
 namespace sf {
 
 struct SuffixBranchProposal {
-    static constexpr int kMaxTokens = 31;
+    static constexpr int kMaxTokens = 63;
     int32_t tokens[kMaxTokens]{};
     int     length       = 0;    // Number of proposed tokens (1..kMaxTokens)
     int     match_len    = 0;    // Matched context suffix length (>= min_match)
@@ -288,8 +288,10 @@ public:
         int max_k,
         int32_t* out_tokens,
         int* out_match_len = nullptr,
-        float* out_step_prob = nullptr
+        float* out_step_prob = nullptr,
+        bool* unique_short = nullptr, bool allow_three = false
     ) const noexcept {
+        if (unique_short) *unique_short = false;
         if (out_match_len) *out_match_len = 0;
         if (out_step_prob) *out_step_prob = 0.0f;
         const size_t base_n = hist_.size();
@@ -315,7 +317,7 @@ public:
                        at(pos - 1 - static_cast<size_t>(len)) == at(cur - static_cast<size_t>(len))) {
                     ++len;
                 }
-                if (len >= min_match_) {
+                if (len >= min_match_ && (len > 4 || !unique_short)) {
                     if (out_match_len) *out_match_len = len;
                     if (out_step_prob) *out_step_prob = calibrated_step_prob(len, 2, 2, true);
                     int k = 0;
@@ -372,8 +374,23 @@ public:
             }
         }
 
-        // Require match_len >= 4 for hypothetical lookahead grafting so we never graft noisy trigrams
-        if (best_len < std::max(4, min_match_)) return 0;
+        if (best_len < std::max(allow_three ? 3 : 4, min_match_)) return 0;
+        // Vote only once per observed trigram. The same occurrence can
+        // also be in the order-6 and order-12 tables. Count after choosing
+        // the longest match so a late, longer hit cannot reset the vote.
+        if (unique_short && best_len <= 4 && slots[2]) {
+            support = total_hits = 0;
+            const auto vote = [&](size_t p) {
+                if (p >= cur || p < 2 || at(p) != at(cur) || at(p-1) != at(cur-1) ||
+                    at(p-2) != at(cur-2)) return;
+                ++total_hits;
+                support += at(p+1) == at(best_end+1);
+            };
+            for (int i = 0; i < slots[2]->n; ++i) vote(slots[2]->pos[i]);
+            const int observed = total_hits;
+            for (size_t p = base_n; p < cur; ++p) vote(p);
+            *unique_short = observed > 0 && support == total_hits;
+        }
         if (out_match_len) *out_match_len = best_len;
         if (out_step_prob) *out_step_prob = calibrated_step_prob(best_len, support, std::max(total_hits, support), false);
 
