@@ -94,6 +94,26 @@ We reran [portable](bench/results/round10/m5/direct-portable.json), [C=16](bench
 
 <!-- /round10-m5 -->
 
+## Physical Roofline Analysis (Hardware Ceiling vs Achieved & Bottlenecks)
+
+Single-stream decode (`C=1`) is strictly bound by **GB10B 256-bit LPDDR5X unified memory bandwidth** (**`250 GB/s`** sustained measured, **`273 GB/s`** pin theoretical peak). Accounting for exact cold per-step traffic on Qwen4-35B-A3B NVFP4 + DFlash2 (`2,389–2,456 MB/step` non-routed baseline covering `1,049 MB` dense/attention projections, 3-pass HC8, shared experts, Layer-1 PLE, `60 MiB` GDN state and draft/commit ≈ `9.56–9.82 ms`, plus `70.78 MB` = `0.283 ms` across 40 layers for each additional unique routed expert activated per layer), Round 10 Zero-CUDA Direct compares to the hardware floor as follows (full derivations and ablations in [docs/round10.md](docs/round10.md)):
+
+| Regime / Traffic | Physical Floor (`250 GB/s` sustained / `273 GB/s` peak) | Measured (Round 10 Direct) | Bandwidth Utilization (sustained / peak) |
+| :--- | ---: | ---: | ---: |
+| Non-routed baseline (`2.39–2.46 GB/step`) | `9.56–9.82 ms` / `8.75–9.00 ms` | Fused packing + full PDL | — |
+| `M=8` (`U ≈ 24–28` unique experts/layer, `4.1–4.4 GB/step`) | **`16.4–17.6 ms/step`** / `15.0–16.1 ms/step` | `Story` / `sf/C1` **`18.8–19.1 ms/step`** | **`~88%–92%`** / `~81%–85%` |
+| `M=12` (`U ≈ 34` unique experts/layer, `4.8–4.9 GB/step`) | **`19.2–19.6 ms/step`** / `17.6–17.9 ms/step` | `Python` / `Long code` `21.8–22.1 ms`; `Reasoning` `23.7 ms` | **`~82%–89%`** / `~75%–81%` |
+| Single-stream E2E (`accepted_toks ÷ step_ms`) | Open-ended lossless cannot reach `500 tok/s` (needs `M≈20` @ `≥95%` accept) | Cold C1 geomean **`206.81`**; open-ended `99.3–212.2`; code edits **`565–831 tok/s`** | Entropy-limited on prose; edits exceed `500` |
+
+**Why the remaining `~8%–12%` (`~1.5–2.5 ms/step`) is uncaptured, and why open-ended `C=1` cannot hit `500 tok/s`:**
+
+1. **LPDDR5X Bandwidth Wall (hard step-time floor)**: Every verify step must stream `4.1–4.9 GB` of weights and recurrent state over a 256-bit bus, imposing a hard `16.4–19.6 ms/step` floor at `250 GB/s` (and `15.0–17.9 ms/step` even at an idealized zero-overhead `273 GB/s` pin ceiling).
+2. **Remaining `~1.5–2.5 ms/step` Microarchitectural & Control Tail**:
+   - **40-layer serial tail bubbles**: Direct `M=8` MoE PDL latching is already `858/858 (100%)`, yet tiny per-layer drain and dependency edges still accumulate across 40 serial layers.
+   - **Sparse MoE DRAM row misses & L2 contention**: Irregular expert routing causes scattered row activations and L2 pressure — Round 10 ablations confirmed that pushing prefetching harder or enabling `MoE Down EarlyTransfer` at `M=12` evicts working sets and slows steps by `+0.71` to `+0.76 ms`.
+   - **Fixed non-weight overhead**: `60 MiB` GDN state read/write, DFlash2 draft forward + tree scoring, commit/KV updates, and GPFIFO/MMIO doorbell round-trips.
+3. **Lossless Speculative Acceptance Ceiling (open-ended `tok/s` limit)**: Under exact 0-drift verification (`137/137` token-identical), `tok/s = E[τ] ÷ step_time`. Open-ended tasks are bounded by target entropy at `1.95` (`Story`) to `5.15 tok/step` (`Reasoning`); widening the tree `M` activates more unique experts and inflates `step_time`. Only high-predictability code edits (`55.9–59.6 tok/step`) break past `565–831 tok/s`.
+
 ## Core Optimizations over Basalt
 
 1. **Shared 1M KV pool**
