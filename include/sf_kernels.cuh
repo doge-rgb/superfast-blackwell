@@ -52,13 +52,13 @@ bool use_bf16_hc_prefill(const ModelWeights& weights, const GemmWeightCache* cac
 //    - Computes per-stream RMSNorm (width 2048, eps=1e-6, * norm_f32), low-rank down (via `hc8` INT8 or `bf16`),
 //      `lo = silu((down . xn) / 4.0f)`, `mixed[d] = mean_c(xn[c,d] * sigmoid(up[c,d] . lo))`,
 //      and (if `hc.has_inject`) `d_out_inject[m, c] = inj[c] . xn`.
-void launch_hc_read(const HcWeights& hc, float* d_R_inout,
+bool launch_hc_read(const HcWeights& hc, float* d_R_inout,
                     const float* d_prev_block_out, const float* d_prev_inject,
                     float* d_out_mixed, float* d_out_inject,
                     int M, void* workspace, cudaStream_t stream,
                     float* d_df2_tap_out = nullptr, int df2_tap_stride = 0,
                     int reference_rows = 0, const GemmWeightCache* cache = nullptr,
-                    HcPrefillResidual compact = {});
+                    HcPrefillResidual compact = {}, bool emit_q8 = false);
 
 // Standalone Hyper-Connection Write (`R[m, c, d] += block_out[m, d] * 2 * sigmoid(inject[m, c] / 4)`)
 void launch_hc_write(float* d_R_inout, const float* d_block_out, const float* d_inject,
@@ -94,13 +94,15 @@ void launch_linear(const LinearWeight& W, const float* d_x, float* d_y, int M,
 void launch_linear_pair(const LinearWeight& W0, float* d_y0,
                         const LinearWeight& W1, float* d_y1,
                         const float* d_x, int M,
-                        const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool use_int8 = true);
+                        const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
+                        bool use_int8 = true, bool prequant_q8 = false);
 
 void launch_linear_triple(const LinearWeight& W0, float* d_y0,
                           const LinearWeight& W1, float* d_y1,
                           const LinearWeight& W2, float* d_y2,
                           const float* d_x, int M,
-                          const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool use_int8 = true);
+                          const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
+                          bool use_int8 = true, bool prequant_q8 = false);
 
 // 5. Fused GPU-Resident MoE Sublayer (Router BF16 + Softmax-256 + Top-8 + Renorm + NVFP4 Grouped Gate/Up/SwiGLU/Down + Gated Shared Expert!)
 //    100% GPU-resident, zero host sync, 100% CUDA-Graph capturable for M=1, M=8..64 tree verify, and large-M prefill!
@@ -139,7 +141,8 @@ void launch_lm_head_logits(const LinearWeight& lm_head, const float* d_mixed, fl
 void launch_lm_head_argmax(const LinearWeight& lm_head, const float* d_mixed, int32_t* d_out_tokens, int M,
                            const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
                            const uint8_t* active_row = nullptr, const int32_t* parent_idx = nullptr,
-                           const int32_t* token_ids = nullptr, int seed_children = 3);
+                           const int32_t* token_ids = nullptr, int seed_children = 3,
+                           bool prequant_q8 = false);
 
 //    - Fused LM-Head Log-Softmax Top-K (K <= 32) for DFlash2. The proxy keeps 4 or 8 tokens per stripe.
 //      For a single 7- or 15-step draft, mtp_mixed appends one MTP row in both [M+1,K] outputs.
@@ -242,15 +245,17 @@ static_assert(offsetof(VerifyTreeMeta, independent_roots) == 58);
 //      conv1d(4) + SiLU -> split q[16,128], k[16,128], v[32,128] -> L2-norm(q, k) -> alpha/dt/a gate & beta ->
 //      recurrent delta update (`qh = head % 16`, `* 1/sqrt(128)`) along `VerifyTreeMeta` tree/chain/prefill ->
 //      per-head RMSNorm(`ssm_norm`) * `sigmoid(z)` -> writes `d_y_out [M, 4096]` FP32 (ready for `ssm_out` GEMM!).
-void launch_gdn_recurrent(const GdnLayerWeights& w, int gdn_layer_idx, AttnStatePool* pool,
-                           const float* d_mixed, const float* d_qkv, const float* d_z,
-                           float* d_y_out, const VerifyTreeMeta& meta, cudaStream_t stream);
+bool launch_gdn_recurrent(const GdnLayerWeights& w, int gdn_layer_idx, AttnStatePool* pool,
+                          const float* d_mixed, const float* d_qkv, const float* d_z,
+                          float* d_y_out, const VerifyTreeMeta& meta, cudaStream_t stream,
+                          void* d_q6_slabs = nullptr);
 
 // Alias without space (clean primary entry point):
-inline void launch_gdn_sequence(const GdnLayerWeights& w, int gdn_layer_idx, AttnStatePool* pool,
+inline bool launch_gdn_sequence(const GdnLayerWeights& w, int gdn_layer_idx, AttnStatePool* pool,
                                 const float* d_mixed, const float* d_qkv, const float* d_z,
-                                float* d_y_out, const VerifyTreeMeta& meta, cudaStream_t stream) {
-    launch_gdn_recurrent(w, gdn_layer_idx, pool, d_mixed, d_qkv, d_z, d_y_out, meta, stream);
+                                float* d_y_out, const VerifyTreeMeta& meta, cudaStream_t stream,
+                                void* d_q6_slabs = nullptr) {
+    return launch_gdn_recurrent(w, gdn_layer_idx, pool, d_mixed, d_qkv, d_z, d_y_out, meta, stream, d_q6_slabs);
 }
 
 namespace gemm_internal {
@@ -286,6 +291,10 @@ static_assert(offsetof(GdnQ6Projection, scales) == 40);
 GdnQ6Projection prepare_gdn_q6_projection(const LinearWeight& w, int M,
                                           const GemmWeightCache* cache, void* workspace, bool use_int8 = true);
 void launch_gdn_q6_projection(GdnQ6Projection input, float* y, int M, cudaStream_t stream);
+void* prepare_gdn_decode_q6_slabs(const LinearWeight& w, int M,
+                                  const GemmWeightCache* cache, void* workspace);
+void launch_gdn_decode_q6_projection(const LinearWeight& w, const GemmWeightCache* cache,
+                                     void* workspace, float* y, int M, cudaStream_t stream);
 
 // With slabs or i8 supplied, d_y_out is recurrence scratch and the normalized,
 // gated result is quantized directly into that destination.

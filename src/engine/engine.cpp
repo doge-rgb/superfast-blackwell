@@ -17,6 +17,9 @@
 #include "tree_planner.hpp"
 
 #include "sf_gpu.hpp"
+#ifdef SF_DIRECT
+#include "sf_pdl.cuh"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -220,6 +223,8 @@ struct Engine::Impl {
     uint64_t retired_[4]{};
     unsigned step_ = 0;
     std::unordered_map<unsigned, cudaGraphExec_t> commits_;
+    std::unordered_map<unsigned, cudaGraphExec_t> commits_prereq_;
+    std::unordered_map<unsigned, cudaGraphExec_t> commits_async_;
     struct Binding {
         Impl& engine;
         EngineGpuBuffers saved;
@@ -250,6 +255,7 @@ struct Engine::Impl {
     bool                                target_graph_tried_[kBanks * kCaptureCount][4]{};
     std::vector<cudaGraphExec_t>        df2_graphs_;
     std::vector<uint8_t>                df2_graph_tried_;
+    std::unordered_map<uint64_t, cudaGraphExec_t> df2_fused_graphs_;
     std::atomic<int32_t>                captured_target_cnt_{0};
     std::atomic<int32_t>                captured_df2_cnt_{0};
 
@@ -537,12 +543,20 @@ struct Engine::Impl {
         }
         df2_graphs_.clear();
         df2_graph_tried_.clear();
+        for (auto& [key, g] : df2_fused_graphs_) {
+            if (g != nullptr) cudaGraphExecDestroy(g);
+        }
+        df2_fused_graphs_.clear();
         captured_target_cnt_.store(0);
         captured_df2_cnt_.store(0);
 
 #ifdef SF_DIRECT
         for (auto& [key, graph] : commits_) cudaGraphExecDestroy(graph);
         commits_.clear();
+        for (auto& [key, graph] : commits_prereq_) cudaGraphExecDestroy(graph);
+        commits_prereq_.clear();
+        for (auto& [key, graph] : commits_async_) cudaGraphExecDestroy(graph);
+        commits_async_.clear();
         if (controls_) cudaFreeHost(controls_);
         controls_ = device_controls_ = nullptr;
 #endif
@@ -666,13 +680,21 @@ struct Engine::Impl {
             idx >= df2_graphs_.size()) {
             return nullptr;
         }
-        if (df2_graphs_[idx] != nullptr) {
-            return df2_graphs_[idx];
+        const bool fused_mtp = (shape.mtp_pending > 0);
+        const uint64_t fkey = (uint64_t(idx) << 8) | uint64_t(shape.mtp_pending & 0xFF);
+        if (fused_mtp) {
+            auto it = df2_fused_graphs_.find(fkey);
+            if (it != df2_fused_graphs_.end()) return it->second;
+            df2_fused_graphs_.emplace(fkey, nullptr);
+        } else {
+            if (df2_graphs_[idx] != nullptr) {
+                return df2_graphs_[idx];
+            }
+            if (df2_graph_tried_[idx] != 0u) {
+                return nullptr;
+            }
+            df2_graph_tried_[idx] = 1u;
         }
-        if (df2_graph_tried_[idx] != 0u) {
-            return nullptr;
-        }
-        df2_graph_tried_[idx] = 1u;
 
         cudaGraph_t graph = nullptr;
         if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
@@ -696,7 +718,8 @@ struct Engine::Impl {
             return nullptr;
         }
         (void)cudaGraphUpload(exec, stream_);
-        df2_graphs_[idx] = exec;
+        if (fused_mtp) df2_fused_graphs_[fkey] = exec;
+        else           df2_graphs_[idx] = exec;
         captured_df2_cnt_.fetch_add(1, std::memory_order_relaxed);
         return exec;
     }
@@ -787,7 +810,11 @@ struct Engine::Impl {
         auto rc = cudaMemcpyAsync(gpu_buf_.d_draft, gpu_buf_.h_draft, bytes,
                                   cudaMemcpyHostToDevice, stream_);
 #endif
+#ifdef SF_DIRECT
+        if (rc == cudaSuccess && (!graph || gpu::launch_draft(graph) != cudaSuccess)) {
+#else
         if (rc == cudaSuccess && (!graph || cudaGraphLaunch(graph, stream_) != cudaSuccess)) {
+#endif
             (void)cudaGetLastError();
             rc = emit_dflash2_draft_forward(weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_, shape, stream_);
         }
@@ -1972,6 +1999,20 @@ struct Engine::Impl {
             }
         }
         const auto& recycler = st.edits->recycler;
+        static const bool r10_rec3 = [] {
+            const char* v = std::getenv("SF_R10_RECYCLER3");
+            return !(v && *v == '0');
+        }();
+        if (r10_rec3 && n >= 4 && pl.reach_prob[n - 1] >= 0.35f) {
+            int32_t next3 = recycler.lookup3(pl.tokens[n - 3], pl.tokens[n - 2], pl.tokens[n - 1]);
+            if (next3 >= 0 && next3 != pl.tokens[n - 1]) {
+                for (int j = n; j <= std::min(cap, n + 3); ++j) {
+                    int32_t nxt = recycler.lookup3(pl.tokens[j - 3], pl.tokens[j - 2], pl.tokens[j - 1]);
+                    if (nxt < 0 || nxt == pl.tokens[j - 1] || !TreePlanner::extend_chain(pl, nxt)) break;
+                }
+                if (pl.num_nodes > n) return;
+            }
+        }
         if (n == pl.bucket_m && (pl.reach_prob[n - 1] < 0.30f ||
             recycler.lookup(pl.tokens[n - 4], pl.tokens[n - 3]) != pl.tokens[n - 2])) return;
         if (recycler.lookup(pl.tokens[n - 3], pl.tokens[n - 2]) != pl.tokens[n - 1]) return;
@@ -2171,7 +2212,14 @@ struct Engine::Impl {
                 if (plan.neural) {
                     if (C == 1 && slot_mode == DrafterMode::Hybrid) {
                         plan.steer = steering_ && shape.width == kDfBlockSize;
-                        if (long_mode_ && (long_mode_ == 2 || st.try_long) && rem_gen >= kDfMaxBlockSize &&
+                        static const int r10_long = [] {
+                            const char* v = std::getenv("SF_R10_LONG");
+                            return v ? std::atoi(v) : 0;
+                        }();
+                        const bool eff_long = long_mode_
+                            ? (long_mode_ == 2 || st.try_long)
+                            : (r10_long >= 2 || (r10_long >= 1 && st.try_long));
+                        if (eff_long && rem_gen >= kDfMaxBlockSize &&
                             slot_b > kDfBlockSize && cfg_.spec_max_chain >= kDfMaxBlockSize - 1 &&
                             cfg_.max_context - st.committed_len >= kDfMaxBlockSize + 3 &&
                             st.req.sampling.temperature <= 0.f) {
@@ -2189,6 +2237,11 @@ struct Engine::Impl {
         const auto draft_start = mark();
         if (shape.count) {
             shape = draft_shape(shape.count, shape.width, shape.compact, C == 1 && proposals[0].steer);
+            if (shape.mtp_quarters) {
+                const int pend = mtp_.pending_for(batch[0]->slot_id);
+                if (mtp_.has_pending() && pend == 0) (void)mtp_.flush_pending();
+                shape.mtp_pending = pend;
+            }
             // Cluster by vocabulary coverage without reordering the verifier.
             // Each slot's convolution starts at a fresh anchor.
             auto& in = *gpu_buf_.h_draft;
@@ -2215,8 +2268,9 @@ struct Engine::Impl {
             // Never feed the planner a previous batch's mapped output.
             if (!run_df2_batch(shape)) {
                 for (int i = 0; i < C; ++i) proposals[i].neural = proposals[i].steer = false;
-            } else if (shape.mtp_quarters) {
-                ++batch[0]->res.mtp_proposed;
+            } else {
+                if (shape.mtp_pending > 0) mtp_.clear_pending();
+                if (shape.mtp_quarters) ++batch[0]->res.mtp_proposed;
             }
         }
 
@@ -2495,6 +2549,8 @@ struct Engine::Impl {
                     const int g = st.batch_row0 + m;
                     st.edits->recycler.record(hm.prev2_ids[2 * g + 1], pl.tokens[m],
                                               gpu_buf_.h_out_tokens[g]);
+                    st.edits->recycler.record3(hm.prev2_ids[2 * g], hm.prev2_ids[2 * g + 1],
+                                               pl.tokens[m], gpu_buf_.h_out_tokens[g]);
                 }
             }
             if (neural_offered[i]) {
@@ -2597,13 +2653,23 @@ struct Engine::Impl {
             }
             const bool tape_mtp = cfg_.hybrid_mtp;
             const bool root_appended = tape_mtp && proposals[0].steer;
+            static const bool enable_mtp_fuse = [] {
+                const char* v = std::getenv("SF_DISABLE_MTP_FUSE");
+                return !(v && *v == '1');
+            }();
+            const int mtp_rows = total_keep - int(root_appended);
+            const bool defer_mtp = enable_mtp_fuse && tape_mtp && C == 1 && cinfo[0].slot_alive &&
+                                   mtp_rows > 0 && mtp_rows <= 15;
+            if (tape_mtp && mtp_.has_pending()) (void)mtp_.flush_pending();
             bool recorded = true;
-            auto emit = [&] {
+            auto emit_async = [&] {
                 kernels::launch_commit_batch(attn_pool_, gpu_buf_.d_ple_hist, gpu_buf_.d_ple_norm_out,
                     gpu_buf_.d_accepted_idx, device_controls_[slot].slices, C, independent_roots, multi, stream_, replay_root);
+            };
+            auto emit_prereq = [&] {
                 if (tape_mtp) {
                     recorded = mtp_.emit_commit(device_controls_[slot].slices, gpu_buf_.d_R,
-                        gpu_buf_.d_accepted_idx, gpu_buf_.d_meta->token_ids, total_keep, root_appended);
+                        gpu_buf_.d_accepted_idx, gpu_buf_.d_meta->token_ids, total_keep, root_appended, defer_mtp);
                 }
                 if (draft_count) {
                     launch_gather_df2_commit_taps(gpu_buf_.d_df2_taps, gpu_buf_.d_accepted_idx,
@@ -2612,40 +2678,75 @@ struct Engine::Impl {
                         parts, draft_count, total_keep, gpu_buf_.d_df2_commit_taps, stream_, draft_count == C);
                 }
             };
-            // When only some slots keep DF history the scalar slice arguments
-            // are dynamic, so those commits must use the eager path.
-            cudaGraphExec_t tape = nullptr;
-            static const bool combine = [] {
-                const char* v = std::getenv("SF_DIRECT_MERGE_COMMIT");
-                return v && std::strcmp(v, "1") == 0;
+            auto emit = [&] {
+                emit_async();
+                emit_prereq();
+            };
+            // Commit scheduling mode: 1=merge (serial Commit -> Draft via DEPENDENT_QMD0, default),
+            // 2=fork (DEPENDENT_QMD0/1 Commit_Async || Draft), 0=split (separate PCAS).
+            static const int commit_mode = [] {
+                if (const char* v = std::getenv("SF_DIRECT_COMMIT_MODE")) {
+                    if (std::strcmp(v, "split") == 0 || std::strcmp(v, "0") == 0) return 0;
+                    if (std::strcmp(v, "merge") == 0 || std::strcmp(v, "1") == 0) return 1;
+                    if (std::strcmp(v, "fork")  == 0 || std::strcmp(v, "2") == 0) return 2;
+                }
+                if (const char* v = std::getenv("SF_DIRECT_MERGE_COMMIT")) {
+                    return std::strcmp(v, "1") == 0 ? 1 : 0;
+                }
+                return 1;
             }();
-            if (cfg_.enable_cuda_graphs && (!draft_count || draft_count == C)) {
-                unsigned key = slot | (unsigned(C) << 2) | (unsigned(total_keep) << 9) |
-                    (unsigned(independent_roots) << 16) | (unsigned(multi) << 17) |
-                    (unsigned(bool(draft_count)) << 18) | (unsigned(root_appended) << 19) |
-                    (unsigned(replay_root) << 20);
-                auto [it, insert] = commits_.try_emplace(key, nullptr);
+            auto capture_pdl = [&](std::unordered_map<unsigned, cudaGraphExec_t>& cache, unsigned key, auto&& fn, bool use_pdl) -> cudaGraphExec_t {
+                auto [it, insert] = cache.try_emplace(key, nullptr);
                 if (insert && cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
-                    emit();
+                    kernels::PdlScope pdl(use_pdl);
+                    fn();
+                    const bool pdl_ok = (pdl.status() == cudaSuccess);
                     cudaGraph_t graph = nullptr;
                     if (cudaStreamEndCapture(stream_, &graph) == cudaSuccess && graph) {
-                        if (recorded) cudaGraphInstantiateWithFlags(&it->second, graph, 0);
+                        if (recorded && pdl_ok) cudaGraphInstantiateWithFlags(&it->second, graph, 0);
                         cudaGraphDestroy(graph);
                     }
                     if (!it->second) (void)cudaGetLastError();
                 }
-                tape = it->second;
-            }
-            cudaError_t submitted;
-            if (tape) {
-                submitted = gpu::launch_commit(tape, combine && C == 1 && draft_count, &retired_[slot]);
+                return it->second;
+            };
+            const bool can_fork = (commit_mode == 2) && cfg_.enable_cuda_graphs &&
+                                  C == 1 && draft_count == 1 && cinfo[0].slot_alive && !profile;
+            cudaError_t submitted = cudaSuccess;
+            if (can_fork) {
+                const unsigned akey = slot | (unsigned(C) << 2) | (unsigned(independent_roots) << 16) |
+                    (unsigned(multi) << 17) | (unsigned(replay_root) << 20);
+                const unsigned pkey = slot | (unsigned(C) << 2) | (unsigned(total_keep) << 9) |
+                    (unsigned(bool(draft_count)) << 18) | (unsigned(root_appended) << 19) |
+                    (unsigned(defer_mtp) << 21);
+                cudaGraphExec_t async_tape  = capture_pdl(commits_async_,  akey, emit_async, true);
+                cudaGraphExec_t prereq_tape = capture_pdl(commits_prereq_, pkey, emit_prereq, true);
+                if (async_tape && prereq_tape) {
+                    submitted = gpu::launch_commit_fork(prereq_tape, async_tape, &retired_[slot]);
+                } else {
+                    emit();
+                    submitted = recorded ? gpu::kick(&retired_[slot]) : cudaErrorInvalidValue;
+                }
             } else {
-                emit();
-                submitted = recorded ? gpu::kick(&retired_[slot]) : cudaErrorInvalidValue;
+                cudaGraphExec_t tape = nullptr;
+                if (cfg_.enable_cuda_graphs && (!draft_count || draft_count == C)) {
+                    unsigned key = slot | (unsigned(C) << 2) | (unsigned(total_keep) << 9) |
+                        (unsigned(independent_roots) << 16) | (unsigned(multi) << 17) |
+                        (unsigned(bool(draft_count)) << 18) | (unsigned(root_appended) << 19) |
+                        (unsigned(replay_root) << 20) | (unsigned(defer_mtp) << 21);
+                    tape = capture_pdl(commits_, key, emit, C == 1);
+                }
+                if (tape) {
+                    submitted = gpu::launch_commit(tape, commit_mode == 1 && C == 1 && draft_count && cinfo[0].slot_alive, &retired_[slot]);
+                } else {
+                    emit();
+                    submitted = recorded ? gpu::kick(&retired_[slot]) : cudaErrorInvalidValue;
+                }
             }
             if (submitted == cudaSuccess && tape_mtp) {
                 for (int i = 0; i < C; ++i)
                     mtp_.mark_committed(cinfo[i].st->slot_id, cinfo[i].st->committed_len);
+                if (defer_mtp) mtp_.set_pending(cinfo[0].st->slot_id, mtp_rows);
             }
             if (submitted != cudaSuccess) {
                 for (int i=0; i<C; ++i) {

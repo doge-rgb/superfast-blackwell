@@ -328,11 +328,33 @@ cudaError_t launch_commit(GraphExec *x, bool defer, std::uint64_t *out) {
         q.kick();
         if (defer && !q.immediate) {
             q.deferred = x;
+            q.deferred_fork = nullptr;
             *out = q.ticket + 1;
         } else {
             q.replay(*x);
             *out = q.ticket;
         }
+    });
+}
+cudaError_t launch_commit_fork(GraphExec *prereq, GraphExec *async_branch, std::uint64_t *out) {
+    return invoke([&](Queue &q) {
+        require(prereq && async_branch && out);
+        q.kick();
+        if (!q.immediate) {
+            q.deferred = prereq;
+            q.deferred_fork = async_branch;
+            *out = q.ticket + 1;
+        } else {
+            q.replay(*prereq);
+            q.replay(*async_branch);
+            *out = q.ticket;
+        }
+    });
+}
+cudaError_t launch_draft(GraphExec *draft) {
+    return invoke([&](Queue &q) {
+        require(draft);
+        q.replay(*draft, true);
     });
 }
 cudaError_t cudaDeviceSynchronize() {
@@ -455,8 +477,7 @@ cudaError_t cudaGraphExecDestroy(GraphExec *x) {
     return invoke([&](Queue &q) {
         std::unique_ptr<GraphExec> owner(x);
         q.flush();
-        q.release(x->tail);
-        q.release(x->base);
+        q.release_exec(*x);
     });
 }
 cudaError_t cudaGraphUpload(GraphExec *x, Stream *) {

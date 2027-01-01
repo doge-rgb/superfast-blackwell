@@ -39,6 +39,7 @@ static_assert(sizeof(Qmd) == 384);
 #define MW(x) (1?x),(0?x)
 #define FIELD(q, k, v) (q).put(NVCEC0_QMDV05_00_##k, (v))
 static constexpr u64 shared_base = 0x520000000000, local_base = shared_base - (1ull << 32);
+static constexpr u64 fork_sem_va = Device::arenaVA + 0x40;
 static void setup(PB &p) {
     p.method(1, NVCEC0_SET_OBJECT, {BLACKWELL_COMPUTE_B});
     p.addr(NVCEC0_SET_SHADER_SHARED_MEMORY_WINDOW_A, shared_base);
@@ -63,6 +64,14 @@ static inline void chain(Qmd &q, u64 next, bool device_barrier = true) {
     if (device_barrier)
         FIELD(q, CWD_MEMBAR_TYPE, 3);
 }
+static inline void chain1(Qmd &q, u64 next) {
+    if (next % 256 || next >> 40)
+        die("chain1 VA");
+    FIELD(q, DEPENDENT_QMD1_ENABLE, 1);
+    FIELD(q, DEPENDENT_QMD1_ACTION, 1);
+    FIELD(q, DEPENDENT_QMD1_PREFETCH, 1);
+    FIELD(q, DEPENDENT_QMD1_POINTER, next >> 8);
+}
 // L1_MEMBAR=3 internally and L1_SYSMEMBAR=1 on the tail. The 512-node
 // traces keep texture/data invalidation. The root invalidates reused VAs.
 static void immutable_constants(Qmd &q) {
@@ -74,6 +83,11 @@ static void link_tail(Qmd &q, u64 next) {
     FIELD(q, RELEASE_ENABLE(0), 0);
     chain(q, next);
 }
+static void link_tail_fork(Qmd &q, u64 next0, u64 next1) {
+    FIELD(q, RELEASE_ENABLE(0), 0);
+    chain(q, next0);
+    chain1(q, next1);
+}
 static inline void arrive_wait(Qmd &a, Qmd &b, u32 id) {
     FIELD(a, ENABLE_PROGRAM_PRE_EXIT, 1);
     FIELD(a, ARRIVE_AT_LATCH_VALID, 1);
@@ -83,14 +97,17 @@ static inline void arrive_wait(Qmd &a, Qmd &b, u32 id) {
     FIELD(b, LATCH_ACQUIRE_INVALIDATE_SHADER_DATA_CACHE, 1);
     FIELD(b, LATCH_ACQUIRE_INVALIDATE_TEXTURE_DATA_CACHE, 1);
 }
-static u32 *release64(Qmd &end) {
+static u32 *release64_at(Qmd &end, u64 sem_va) {
     FIELD(end, RELEASE_ENABLE(0), 1);
     FIELD(end, RELEASE_STRUCTURE_SIZE(0), 2);
     FIELD(end, RELEASE_MEMBAR_TYPE(0), 1);
     FIELD(end, RELEASE_PAYLOAD64B(0), 1);
-    FIELD(end, RELEASE_SEMAPHORE0_ADDR_LOWER, u32(Device::arenaVA));
-    FIELD(end, RELEASE_SEMAPHORE0_ADDR_UPPER, u32(Device::arenaVA >> 32));
+    FIELD(end, RELEASE_SEMAPHORE0_ADDR_LOWER, u32(sem_va));
+    FIELD(end, RELEASE_SEMAPHORE0_ADDR_UPPER, u32(sem_va >> 32));
     return end.words + 17;
+}
+static u32 *release64(Qmd &end) {
+    return release64_at(end, Device::arenaVA);
 }
 struct Launch {
     const direct::Kernel *kernel;

@@ -1894,7 +1894,7 @@ void launch_lm_head_logits(const LinearWeight& lm_head, const float* d_mixed, fl
 void launch_lm_head_argmax(const LinearWeight& lm_head, const float* d_mixed, int32_t* d_out_tokens, int M,
                            const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
                            const uint8_t* active_row, const int32_t* parent_idx, const int32_t* token_ids,
-                           int seed_children) {
+                           int seed_children, bool prequant_q8) {
     using namespace gemm_internal;
     if (M <= 0 || !lm_head.data || !d_mixed || !d_out_tokens || !workspace) return;
 
@@ -1914,7 +1914,9 @@ void launch_lm_head_argmax(const LinearWeight& lm_head, const float* d_mixed, in
         const int num_rt = lm_head.rows >> 4;
         if (swiz && (lm_head.rows % 16) == 0 && (lm_head.cols % 32) == 0 && num_rt <= kHeadMaxTiles) {
             const int num_kb = lm_head.cols >> 5;
-            launch_quantize_q8_1(x_chunk, ws.q8_act, cur_m, lm_head.cols, stream);
+            if (!(prequant_q8 && m0 == 0 && cur_m == M)) {
+                launch_quantize_q8_1(x_chunk, ws.q8_act, cur_m, lm_head.cols, stream);
+            }
             auto* tiles = reinterpret_cast<HeadInputTile*>(ws.f16_act);
             const bool can_bound = cur_m <= kBoundedHeadMaxM && bounded;
             auto run = [&](auto tile_count) {

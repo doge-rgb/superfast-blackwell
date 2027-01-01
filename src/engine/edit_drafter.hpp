@@ -429,10 +429,18 @@ private:
 // well as the accepted path. A collision evicts a hint and never aliases it.
 class TargetLogitRecycler {
     struct Hint { int32_t prev = -1, token = -1, next = -1; };
+    struct Hint3 { int32_t prev2 = -1, prev1 = -1, token = -1, next = -1; };
     std::array<std::array<Hint, 2>, 8192> hints_{};
+    std::array<std::array<Hint3, 2>, 8192> hints3_{};
 
     static size_t slot(int32_t prev, int32_t token) noexcept {
         const uint32_t h = uint32_t(prev) * 0x9e3779b9u ^ uint32_t(token) * 0x85ebca6bu;
+        return h >> 19;
+    }
+
+    static size_t slot3(int32_t prev2, int32_t prev1, int32_t token) noexcept {
+        const uint32_t h = uint32_t(prev2) * 0x27d4eb2du ^ uint32_t(prev1) * 0x9e3779b9u ^
+                           uint32_t(token) * 0x85ebca6bu;
         return h >> 19;
     }
 
@@ -444,9 +452,23 @@ public:
         ways[0] = {prev, token, next};
     }
 
+    void record3(int32_t prev2, int32_t prev1, int32_t token, int32_t next) noexcept {
+        if (prev2 < 0 || prev1 < 0 || static_cast<uint32_t>(next) >= kVocabSize) return;
+        auto& ways = hints3_[slot3(prev2, prev1, token)];
+        if (ways[0].prev2 != prev2 || ways[0].prev1 != prev1 || ways[0].token != token) ways[1] = ways[0];
+        ways[0] = {prev2, prev1, token, next};
+    }
+
     int32_t lookup(int32_t prev, int32_t token) const noexcept {
         for (const Hint& h : hints_[slot(prev, token)])
             if (h.prev == prev && h.token == token) return h.next;
+        return -1;
+    }
+
+    int32_t lookup3(int32_t prev2, int32_t prev1, int32_t token) const noexcept {
+        if (prev2 < 0 || prev1 < 0) return -1;
+        for (const Hint3& h : hints3_[slot3(prev2, prev1, token)])
+            if (h.prev2 == prev2 && h.prev1 == prev1 && h.token == token) return h.next;
         return -1;
     }
 };
@@ -457,12 +479,14 @@ struct NeuralAcceptance {
     float rate = 0.0f;
     float obs_accepted = 0.0f;
     float obs_predicted = 0.0f;
+    int   obs_count = 0;
 
     void observe(int accepted, int offered, float predicted_draft_ev = -1.0f) noexcept {
         if (offered < 4) return;
         const float acc_clamped = float(std::min(accepted, offered));
         const float fraction = acc_clamped / float(offered);
         rate = 0.65f * rate + 0.35f * fraction;
+        ++obs_count;
         if (predicted_draft_ev > 0.05f) {
             obs_accepted = 0.85f * obs_accepted + acc_clamped;
             obs_predicted = 0.85f * obs_predicted + predicted_draft_ev;

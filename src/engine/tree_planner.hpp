@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -210,7 +211,23 @@ struct AdaptiveBucketCosts {
         const double trials = 1.0 + 0.65 * (live - 1 - forks) + 0.90 * forks;
         return 256.0 * (1.0 - std::pow(1.0 - 8.0 / 256.0, trials));
     }
+    static bool r10_cost_enabled() noexcept {
+#ifdef __CUDA_ARCH__
+        return false;
+#else
+        static const bool on = [] {
+            const char* v = std::getenv("SF_R10_COST");
+            return v && *v == '1';
+        }();
+        return on;
+#endif
+    }
     static double prior_ms(int bucket, int live, int forks) noexcept {
+        if (r10_cost_enabled()) {
+            return 13.6 + (bucket > 1 ? 1.0 : 0.0)
+                        + 0.18 * (expected_experts(live, forks) - 8.0)
+                        + 0.12 * (bucket - 1) + 0.70 * ((bucket - 1) / 8);
+        }
         return 13.8 + 0.21 * (expected_experts(live, forks) - 8.0)
                     + 0.06 * (bucket - 1) + 1.25 * ((bucket - 1) / 8);
     }
@@ -627,11 +644,22 @@ public:
         // Fixed-width chain mode keeps all seven proposals. Adaptive budgets
         // may spend a late, unlikely row on a much stronger early alternative.
         constexpr int two_horizons = 2 * (kDfBlockSize - 1);
-        // The second lattice is generated only for a reliable first block.
-        // Preserve the conditioned path across the join, then spend any
-        // remaining rows on alternatives.
+        // Distinguish single-pass 16-width DFlash2 (15 positions, prunable!) from
+        // two-block 14-position DFlash2 (forced 2-block join).
         const int horizon = full_block ? df2->num_positions : 0;
-        const bool extended = horizon >= two_horizons && budget > horizon && max_depth_allowed >= horizon;
+        static const bool r10_long_prune = [] {
+            const char* v = std::getenv("SF_R10_LONG");
+            return !(v && *v == '0');
+        }();
+        static const bool r10_neural_tree = [] {
+            const char* v = std::getenv("SF_R10_NEURAL_TREE");
+            return !(v && *v == '0');
+        }();
+        const bool allow_neural_tree = r10_neural_tree && conditioned;
+        const bool single_long = r10_long_prune && horizon == kDfMaxBlockSize - 1 &&
+                                 budget > kDfBlockSize && max_depth_allowed >= kDfBlockSize;
+        const bool extended = !single_long && horizon >= two_horizons && budget > horizon &&
+                              max_depth_allowed >= horizon;
         const bool pin_chain = full_block && (budget == kDfBlockSize || extended);
 
         // Early alternatives can exhaust all twelve slots before a weak
@@ -671,17 +699,22 @@ public:
                     best_i = i;
                 }
             }
-            // Reserve rows above eight for a contiguous copy extension.
+            // Reserve rows above eight for a contiguous copy extension (or single-pass
+            // 16-width neural spine continuation) first; only expand neural forks above 8
+            // when conditioned multi-branch neural trees are enabled and no copy exists.
             if (calibrated && !extended && plan.num_nodes >= kDfBlockSize) {
-                int copy = -1;
+                int cand = -1;
                 for (int i = 0; i < frontier_n; ++i) {
-                    if (frontier[i].parent_node == plan.num_nodes - 1 &&
-                        frontier[i].depth == plan.num_nodes && frontier[i].sfx_br >= 0 &&
-                        (copy < 0 || frontier[i].reach_prob > frontier[copy].reach_prob))
-                        copy = i;
+                    const bool is_copy = frontier[i].parent_node == plan.num_nodes - 1 &&
+                                         frontier[i].depth == plan.num_nodes && frontier[i].sfx_br >= 0;
+                    const bool is_long_spine = single_long && frontier[i].spine &&
+                                               frontier[i].df_pos >= kDfBlockSize - 1;
+                    if ((is_copy || is_long_spine) &&
+                        (cand < 0 || frontier[i].reach_prob > frontier[cand].reach_prob))
+                        cand = i;
                 }
-                if (copy < 0) break;
-                best_i = copy;
+                if (cand >= 0) best_i = cand;
+                else if (!allow_neural_tree) break;
             }
             const FrontierCand pick = frontier[best_i];
             frontier[best_i] = frontier[--frontier_n];
@@ -848,10 +881,14 @@ public:
             const double ev_toks = cum_ev[n_take];
             double v_cost = calibrated ? costs.prefix_ms(b, n_take, cum_forks[n_take])
                                        : costs.legacy_ms(b);
-            // Never subsidize neural forks. Extra rows beyond a
-            // single block require an actual suffix continuation.
-            if (calibrated && !extended && n_take > kDfBlockSize &&
-                (cum_forks[n_take] || plan.source[n_take-1] != TokenSource::Suffix)) continue;
+            // Never subsidize neural forks beyond 8 rows unless conditioned multi-branch
+            // trees are enabled. Extra rows beyond 8 otherwise require a suffix continuation
+            // or a single-pass width=16 neural spine continuation.
+            if (calibrated && !extended && !allow_neural_tree && n_take > kDfBlockSize) {
+                const bool ok_suffix = !cum_forks[n_take] && plan.source[n_take - 1] == TokenSource::Suffix;
+                const bool ok_long_spine = single_long && plan.depth[n_take - 1] >= kDfBlockSize;
+                if (!ok_suffix && !ok_long_spine) continue;
+            }
             if (!calibrated && b > 8) {
                 const double base8      = costs.legacy_ms(8);
                 const double raw_delta  = std::max(0.0, v_cost - base8);

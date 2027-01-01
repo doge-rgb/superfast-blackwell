@@ -32,6 +32,8 @@ __global__ void gather_df2_taps_kernel(
     float* __restrict__ dst_taps,           // [n_keep, kDfTapDim]
     int n_keep
 ) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int row = static_cast<int>(blockIdx.y);
     if (row >= n_keep) return;
     const int src_row = accept_idx[row];
@@ -332,7 +334,7 @@ void launch_gather_df2_commit_taps(
     if (n_keep <= 0 || !d_src_taps || !d_accepted_idx || !d_dst_taps) return;
     constexpr int kVecCols = kDfTapDim / 4; // 2560
     const dim3 grid((kVecCols + 255) / 256, static_cast<unsigned>(n_keep));
-    gather_df2_taps_kernel<<<grid, 256, 0, stream>>>(d_src_taps, d_accepted_idx, d_dst_taps, n_keep);
+    kernels::launch_pdl(grid, 256, stream, gather_df2_taps_kernel, d_src_taps, d_accepted_idx, d_dst_taps, n_keep);
 }
 
 // ============================================================================
@@ -406,7 +408,7 @@ cudaError_t emit_target_decode_forward(
         float* tap_dst  = (tap_k >= 0) ? (buf.d_df2_taps + tap_k * kHiddenSize) : nullptr;
 
         // Pre-Attn Hyper-Connection Read (fusing previous layer's FFN write when pending!)
-        kernels::launch_hc_read(
+        const bool attn_q8 = kernels::launch_hc_read(
             lw.hc_attn,
             buf.d_R,
             pending_ffn_write ? buf.d_block_out : nullptr,
@@ -414,7 +416,7 @@ cudaError_t emit_target_decode_forward(
             buf.d_mixed,
             buf.d_inj_attn,
             M, gemm_ws, stream,
-            tap_dst, (tap_k >= 0) ? kDfTapDim : 0, hc_reference_rows, gemm_cache);
+            tap_dst, (tap_k >= 0) ? kDfTapDim : 0, hc_reference_rows, gemm_cache, {}, !use_int8);
         pending_ffn_write = false;
 
         // Sequence-Mixing Sublayer (GDN vs QSA)
@@ -422,22 +424,29 @@ cudaError_t emit_target_decode_forward(
             kernels::launch_linear_pair(
                 lw.gdn.attn_qkv,  buf.d_qkv_or_qfull,
                 lw.gdn.attn_gate, buf.d_z_or_gated,
-                buf.d_mixed, M, gemm_cache, gemm_ws, stream, use_int8);
+                buf.d_mixed, M, gemm_cache, gemm_ws, stream, use_int8, attn_q8);
 
-            kernels::launch_gdn_sequence(
+            void* gdn_slabs = kernels::prepare_gdn_decode_q6_slabs(
+                lw.gdn.ssm_out, M, gemm_cache, gemm_ws);
+            const bool fused_q6 = kernels::launch_gdn_sequence(
                 lw.gdn, gdn_ord++, attn_pool,
                 buf.d_mixed, buf.d_qkv_or_qfull, buf.d_z_or_gated,
-                buf.d_gdn_y, tree_meta, stream);
+                buf.d_gdn_y, tree_meta, stream, gdn_slabs);
 
-            kernels::launch_linear(
-                lw.gdn.ssm_out, buf.d_gdn_y, buf.d_block_out,
-                M, gemm_cache, gemm_ws, stream, use_int8);
+            if (fused_q6) {
+                kernels::launch_gdn_decode_q6_projection(
+                    lw.gdn.ssm_out, gemm_cache, gemm_ws, buf.d_block_out, M, stream);
+            } else {
+                kernels::launch_linear(
+                    lw.gdn.ssm_out, buf.d_gdn_y, buf.d_block_out,
+                    M, gemm_cache, gemm_ws, stream, use_int8);
+            }
         } else {
             kernels::launch_linear_triple(
                 lw.qsa.attn_q, buf.d_qkv_or_qfull,
                 lw.qsa.attn_k, buf.d_qsa_k,
                 lw.qsa.attn_v, buf.d_qsa_v,
-                buf.d_mixed, M, gemm_cache, gemm_ws, stream, use_int8);
+                buf.d_mixed, M, gemm_cache, gemm_ws, stream, use_int8, attn_q8);
 
             kernels::launch_qsa_attention(
                 lw.qsa, qsa_ord++, attn_pool,
@@ -467,14 +476,14 @@ cudaError_t emit_target_decode_forward(
     }
 
     // 3. Output Hyper-Connection Read (fusing Layer 39's FFN `gr_write`!) + LM Head
-    kernels::launch_hc_read(
+    const bool head_q8 = kernels::launch_hc_read(
         weights.output_hc,
         buf.d_R,
         pending_ffn_write ? buf.d_block_out : nullptr,
         pending_ffn_write ? buf.d_inj_ffn   : nullptr,
         buf.d_head_mixed,
         /*d_out_inject=*/nullptr,
-        M, gemm_ws, stream, nullptr, 0, hc_reference_rows, gemm_cache);
+        M, gemm_ws, stream, nullptr, 0, hc_reference_rows, gemm_cache, {}, !full_logits);
 
     if (full_logits) {
         kernels::launch_lm_head_logits(
@@ -484,7 +493,7 @@ cudaError_t emit_target_decode_forward(
         kernels::launch_lm_head_argmax(
             weights.lm_head, buf.d_head_mixed, buf.d_out_tokens,
             M, gemm_cache, gemm_ws, stream, buf.d_meta->active_row,
-            buf.d_meta->parent_idx, buf.d_meta->token_ids);
+            buf.d_meta->parent_idx, buf.d_meta->token_ids, 3, head_q8);
     }
     return pdl.status();
 }
@@ -1116,7 +1125,7 @@ cudaError_t emit_dflash2_draft_forward(
         mtp_row = buf.d_df2_final_norm + D1 * kHiddenSize;
         if (shape.count != 1 || !buf.mtp ||
             !buf.mtp->emit_root(buf.d_draft->slots, buf.d_draft->positions,
-                                buf.d_draft->tokens, mtp_row)) return cudaErrorInvalidValue;
+                                buf.d_draft->tokens, mtp_row, shape.mtp_pending)) return cudaErrorInvalidValue;
     }
     const int K = shape.top_k;
     for (int group = 0; group < 2; ++group) {

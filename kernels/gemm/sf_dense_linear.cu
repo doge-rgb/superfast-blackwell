@@ -57,6 +57,8 @@ void swizzled_q8_0_mma_kernel(const uint4* __restrict__ frags,
     constexpr int kMCols   = 8 * MTile;
     constexpr int kStageKb = (64 / MTile >= 8) ? (64 / MTile) : 8; // Always ~18 KiB smem -> 1-shot K=2048 at MTile=1!
 
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ uint32_t smem_qs[kMCols][kStageKb][8];
     __shared__ float    smem_d[kMCols][kStageKb + 1];
 
@@ -250,17 +252,17 @@ void launch_q8_0_with_prequant(const LinearWeight& W, const SwizzledQ8_0* swiz,
         if (M <= 8) {
             constexpr int kWarps = 4;
             dim3 grid((num_rt + kWarps - 1) / kWarps, 1);
-            swizzled_q8_0_mma_kernel<1, kWarps><<<grid, kWarps * 32, 0, stream>>>(
+            launch_pdl(grid, kWarps * 32, stream, swizzled_q8_0_mma_kernel<1, kWarps>,
                 swiz->frags, swiz->scales, d_q8, q8_row_stride, d_y, y_row_stride, W.rows, W.cols, M);
         } else if (M <= 16) {
             constexpr int kWarps = 4;
             dim3 grid((num_rt + kWarps - 1) / kWarps, 1);
-            swizzled_q8_0_mma_kernel<2, kWarps><<<grid, kWarps * 32, 0, stream>>>(
+            launch_pdl(grid, kWarps * 32, stream, swizzled_q8_0_mma_kernel<2, kWarps>,
                 swiz->frags, swiz->scales, d_q8, q8_row_stride, d_y, y_row_stride, W.rows, W.cols, M);
         } else {
             constexpr int kWarps = 4;
             dim3 grid((num_rt + kWarps - 1) / kWarps, (M + 31) / 32);
-            swizzled_q8_0_mma_kernel<4, kWarps><<<grid, kWarps * 32, 0, stream>>>(
+            launch_pdl(grid, kWarps * 32, stream, swizzled_q8_0_mma_kernel<4, kWarps>,
                 swiz->frags, swiz->scales, d_q8, q8_row_stride, d_y, y_row_stride, W.rows, W.cols, M);
         }
     } else {
@@ -1183,7 +1185,8 @@ static void launch_q6k_multi_target(const Q6KMultiTarget& tgt, const SfQ8_1* d_q
 }
 
 static void launch_q6k_from_float(const Q6KMultiTarget& tgt, SfQ8_1* d_q8, int q8_row_stride,
-                                  int cols, int M, cudaStream_t stream, const float* src) {
+                                  int cols, int M, cudaStream_t stream, const float* src,
+                                  bool prequant_q8 = false) {
     const int total_rt = tgt.rt0 + tgt.rt1 + tgt.rt2;
     if (total_rt <= 0 || M <= 0) return;
     // Keep the target uniform across each four-warp CTA.
@@ -1216,7 +1219,7 @@ static void launch_q6k_from_float(const Q6KMultiTarget& tgt, SfQ8_1* d_q8, int q
         launch_q6k_prefill(tgt, slabs, cols, M, stream);
         return;
     }
-    launch_quantize_q8_1(src, d_q8, M, cols, stream);
+    if (!prequant_q8) launch_quantize_q8_1(src, d_q8, M, cols, stream);
     launch_q6k_multi_target(tgt, d_q8, q8_row_stride, cols, M, stream);
 }
 
@@ -1335,6 +1338,8 @@ void hc8_mma_kernel(const int8_t* __restrict__ codes,
     constexpr int kMCols   = 8 * MTile;
     constexpr int kStageKb = 16;
 
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ uint32_t smem_qs[kMCols][kStageKb][8];
     __shared__ float    smem_d[kMCols][kStageKb + 1];
 
@@ -1665,7 +1670,7 @@ void draft_bf16_mma8_kernel(const uint4* __restrict__ w, const float* __restrict
 }
 
 // Blackwell sm_121a 17-bit (hi + lo BF16 residual) Tensor Core GEMM for M >= 5 (rows % 16 == 0, cols % 16 == 0)
-template <int MTile>
+template <int MTile, int Warps = (MTile == 1 ? 1 : 4)>
 __global__ __launch_bounds__(128)
 void bf16_mma_hilo_kernel(const uint16_t* __restrict__ w_bf16,
                           const float* __restrict__ x,
@@ -1673,7 +1678,7 @@ void bf16_mma_hilo_kernel(const uint16_t* __restrict__ w_bf16,
                           int rows, int cols, int M) {
     pdl_wait();
     pdl_launch_dependents();
-    constexpr int kWarps  = MTile == 1 ? 1 : 4;
+    constexpr int kWarps  = Warps;
     constexpr int kMCols  = 8 * MTile;
     constexpr int kStageK = 64; // 64 cols = 4 k16 steps
 
@@ -1721,7 +1726,7 @@ void bf16_mma_hilo_kernel(const uint16_t* __restrict__ w_bf16,
     // One warp per 16 x 8 output tile distributes the 256-row router
     // and small draft projections across more SMs. Issue independent loads
     // for a 256-column span, preserving the original low-then-high order.
-    if constexpr (MTile == 1) {
+    if constexpr (MTile == 1 && Warps == 1) {
         if (rt >= num_rt) return;
         const int r0 = rt * 16 + g;
         const int r1 = r0 + 8;
@@ -1873,13 +1878,23 @@ void launch_bf16_linear(const LinearWeight& W, const float* d_x, float* d_y, int
     }
     if (shape >= 5 && W.rows >= 64 && (W.rows % 16) == 0 && (W.cols % 16) == 0) {
         const int num_rt = W.rows >> 4;
-        if ((W.cols % 256) == 0 && (shape <= 32 || (shape <= 256 && W.rows <= 512))) {
+        if (W.rows >= 512 && (num_rt % 4) == 0 && M > 8 && M <= 16) {
+            // Avoid 2x weight reads for M=9..16 (Layer-1 PLE key/value) while keeping
+            // zero-smem 1-warp tiles for M <= 8.
+            if (W.rows <= 2048) {
+                launch_pdl(dim3(num_rt / 2, 1), 64, stream, bf16_mma_hilo_kernel<2, 2>,
+                    static_cast<const uint16_t*>(W.data), d_x, d_y, W.rows, W.cols, M);
+            } else {
+                launch_pdl(dim3(num_rt / 4, 1), 128, stream, bf16_mma_hilo_kernel<2, 4>,
+                    static_cast<const uint16_t*>(W.data), d_x, d_y, W.rows, W.cols, M);
+            }
+        } else if ((W.cols % 256) == 0 && (shape <= 32 || (shape <= 256 && W.rows <= 512))) {
             dim3 grid(num_rt, (M + 7) / 8);
-            launch_pdl(grid, 32, stream, bf16_mma_hilo_kernel<1>,
+            launch_pdl(grid, 32, stream, bf16_mma_hilo_kernel<1, 1>,
                 static_cast<const uint16_t*>(W.data), d_x, d_y, W.rows, W.cols, M);
         } else {
             dim3 grid((num_rt + 3) / 4, (M + 31) / 32);
-            launch_pdl(grid, 128, stream, bf16_mma_hilo_kernel<4>,
+            launch_pdl(grid, 128, stream, bf16_mma_hilo_kernel<4, 4>,
                 static_cast<const uint16_t*>(W.data), d_x, d_y, W.rows, W.cols, M);
         }
     } else {
@@ -2747,6 +2762,34 @@ void launch_gdn_q6_projection(GdnQ6Projection input, float* y, int M, cudaStream
     launch_q6k_prefill(tgt, input.slabs, tgt.s0.cols, M, stream);
 }
 
+void* prepare_gdn_decode_q6_slabs(const LinearWeight& w, int M,
+                                  const GemmWeightCache* cache, void* workspace) {
+    using namespace gemm_internal;
+    if (!workspace || !cache || M <= 0 || M > 16 ||
+        w.dtype != TensorDType::Q6_K || w.cols != kGdnValueDim || w.rows != kHiddenSize) return nullptr;
+    if (!cache->find_q6k(w.data)) return nullptr;
+    return make_workspace_view(workspace).q8_act;
+}
+
+void launch_gdn_decode_q6_projection(const LinearWeight& w, const GemmWeightCache* cache,
+                                     void* workspace, float* y, int M, cudaStream_t stream) {
+    using namespace gemm_internal;
+    const auto* swiz = cache ? cache->find_q6k(w.data) : nullptr;
+    if (!swiz || !workspace || M <= 0 || M > 16) return;
+    Q6KMultiTarget tgt{};
+    tgt.s0 = *swiz;
+    tgt.rt0 = swiz->rows >> 4;
+    tgt.y0 = y;
+    const auto ws = make_workspace_view(workspace);
+    if (M <= 8) {
+        const auto* slabs = reinterpret_cast<const Q6ActSlab<8>*>(ws.q8_act);
+        launch_pdl(tgt.rt0, 16 * 32, stream, swizzled_q6_k_decode_kernel<16, 1>, tgt, slabs, M);
+    } else {
+        const auto* slabs = reinterpret_cast<const Q6ActSlab<16>*>(ws.q8_act);
+        launch_pdl(tgt.rt0, 16 * 32, stream, swizzled_q6_k_decode_kernel<16, 2>, tgt, slabs, M);
+    }
+}
+
 void launch_draft_down(const LinearWeight& down, const float* gate, const float* up, float* tmp,
                        float* out, int rows, const GemmWeightCache* cache, void* workspace, cudaStream_t stream) {
     // Fuse the elementwise product into the block-scaled pack. This keeps
@@ -2789,7 +2832,8 @@ bool launch_df_kv_projection5(const DFlash2Weights& df, const float* x,
 void launch_linear_pair(const LinearWeight& W0, float* d_y0,
                         const LinearWeight& W1, float* d_y1,
                         const float* d_x, int M,
-                        const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool use_int8) {
+                        const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
+                        bool use_int8, bool prequant_q8) {
     using namespace gemm_internal;
     if (M <= 0) return;
 
@@ -2808,14 +2852,15 @@ void launch_linear_pair(const LinearWeight& W0, float* d_y0,
         for (int m0 = 0; m0 < M; m0 += kWorkspaceChunkM) {
             const int cur_m = (M - m0 < kWorkspaceChunkM) ? (M - m0) : kWorkspaceChunkM;
             const float* x_chunk = d_x + static_cast<size_t>(m0) * W0.cols;
+            const bool pq = prequant_q8 && m0 == 0 && M <= kWorkspaceChunkM;
 
             if (s0 && s1) {
                 Q6KMultiTarget tgt{};
                 tgt.s0 = *s0; tgt.y0 = d_y0 + static_cast<size_t>(m0) * W0.rows; tgt.rt0 = W0.rows >> 4;
                 tgt.s1 = *s1; tgt.y1 = d_y1 + static_cast<size_t>(m0) * W1.rows; tgt.rt1 = W1.rows >> 4;
-                launch_q6k_from_float(tgt, ws.q8_act, num_kb, W0.cols, cur_m, stream, x_chunk);
+                launch_q6k_from_float(tgt, ws.q8_act, num_kb, W0.cols, cur_m, stream, x_chunk, pq);
             } else {
-                launch_quantize_q8_1(x_chunk, ws.q8_act, cur_m, W0.cols, stream);
+                if (!pq) launch_quantize_q8_1(x_chunk, ws.q8_act, cur_m, W0.cols, stream);
                 launch_q6_k_with_prequant(W0, s0, ws.q8_act, num_kb,
                                           d_y0 + static_cast<size_t>(m0) * W0.rows, W0.rows, cur_m, stream);
                 launch_q6_k_with_prequant(W1, s1, ws.q8_act, num_kb,
@@ -2833,7 +2878,8 @@ void launch_linear_triple(const LinearWeight& W0, float* d_y0,
                           const LinearWeight& W1, float* d_y1,
                           const LinearWeight& W2, float* d_y2,
                           const float* d_x, int M,
-                          const GemmWeightCache* cache, void* workspace, cudaStream_t stream, bool use_int8) {
+                          const GemmWeightCache* cache, void* workspace, cudaStream_t stream,
+                          bool use_int8, bool prequant_q8) {
     using namespace gemm_internal;
     if (M <= 0) return;
 
@@ -2854,15 +2900,16 @@ void launch_linear_triple(const LinearWeight& W0, float* d_y0,
         for (int m0 = 0; m0 < M; m0 += kWorkspaceChunkM) {
             const int cur_m = (M - m0 < kWorkspaceChunkM) ? (M - m0) : kWorkspaceChunkM;
             const float* x_chunk = d_x + static_cast<size_t>(m0) * W0.cols;
+            const bool pq = prequant_q8 && m0 == 0 && M <= kWorkspaceChunkM;
 
             if (s0 && s1 && s2) {
                 Q6KMultiTarget tgt{};
                 tgt.s0 = *s0; tgt.y0 = d_y0 + static_cast<size_t>(m0) * W0.rows; tgt.rt0 = W0.rows >> 4;
                 tgt.s1 = *s1; tgt.y1 = d_y1 + static_cast<size_t>(m0) * W1.rows; tgt.rt1 = W1.rows >> 4;
                 tgt.s2 = *s2; tgt.y2 = d_y2 + static_cast<size_t>(m0) * W2.rows; tgt.rt2 = W2.rows >> 4;
-                launch_q6k_from_float(tgt, ws.q8_act, num_kb, W0.cols, cur_m, stream, x_chunk);
+                launch_q6k_from_float(tgt, ws.q8_act, num_kb, W0.cols, cur_m, stream, x_chunk, pq);
             } else {
-                launch_quantize_q8_1(x_chunk, ws.q8_act, cur_m, W0.cols, stream);
+                if (!pq) launch_quantize_q8_1(x_chunk, ws.q8_act, cur_m, W0.cols, stream);
                 launch_q6_k_with_prequant(W0, s0, ws.q8_act, num_kb,
                                           d_y0 + static_cast<size_t>(m0) * W0.rows, W0.rows, cur_m, stream);
                 launch_q6_k_with_prequant(W1, s1, ws.q8_act, num_kb,

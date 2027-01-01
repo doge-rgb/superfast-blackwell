@@ -1,0 +1,39 @@
+{
+  "binary_sha256": "dc8cc14739723318eb47e9a56234194afac3bbde3249a4da42449da3705d57b5",
+  "ids": [
+    {
+      "key": "8507570237986775790",
+      "count": 256,
+      "sha256": "b046009b17c6a6f3b57296e6d76fa142f3de329a8898e32aefd00b16a3f23fad"
+    },
+    {
+      "key": "17156446065168362366",
+      "count": 768,
+      "sha256": "333e9b6048dd8d923a5acad63cc88e6f1064b8e55820544d4af54ebc3132c663"
+    },
+    {
+      "key": "13107316591323274579",
+      "count": 640,
+      "sha256": "5d253df4041233574665803c3db7e131fdea6049636d0f6431e106935bae4326"
+    },
+    {
+      "key": "11751356417732376931",
+      "count": 768,
+      "sha256": "93652331928397c35813916926aff437dc5698b0e2185f9cead7e871e6aa37ba"
+    },
+    {
+      "key": "4418903103331788224",
+      "count": 512,
+      "sha256": "563dba004feb46c72d22f6cd16a71e73c851cba35453b5de8ee8c2720e6584aa"
+    }
+  ],
+  "libs": [
+    "ld-linux-aarch64.so.1",
+    "libc.so.6",
+    "libgcc_s.so.1",
+    "libm.so.6",
+    "libstdc++.so.6.0.35"
+  ],
+  "spec": 12,
+  "chain": 63
+}

@@ -1,5 +1,6 @@
 // Single-layer Qwen MTP. All predictions are advisory. Only the target
 // verifier picks tokens, and only target residuals are committed.
+#include "sf_pdl.cuh"
 #include "sf_mtp.cuh"
 #include "../../kernels/gemm/sf_gemm_common.cuh"
 
@@ -8,8 +9,16 @@
 
 namespace sf {
 
+struct alignas(16) MtpKvCell {
+    int8_t k[2 * 256];
+    int8_t v[2 * 256];
+    uint16_t ks[2 * 256 / 32];
+    uint16_t vs[2 * 256 / 32];
+};
+static_assert(sizeof(MtpKvCell) == 1088);
+
 struct MtpRing {
-    uint16_t* kv;
+    MtpKvCell* kv;
     int capacity;
     int first;
 };
@@ -19,7 +28,7 @@ namespace {
 constexpr int kRows = kMaxTreeNodes;
 constexpr int kKvWidth = 2 * 256;
 constexpr int kPromptRows = 1024;
-constexpr int kCellBytes = 2 * kKvWidth * sizeof(uint16_t);
+constexpr int kCellBytes = sizeof(MtpKvCell);
 constexpr int kTailBytes = kHcDim * sizeof(float);
 constexpr int kSplits = 512;
 
@@ -46,29 +55,56 @@ using gemm::SfQ8_1;
 static_assert(kPromptRows * kHcCount <= gemm::kWorkspaceChunkM);
 static_assert(kSplits * kHeads * (kDim + 2) * sizeof(float) <= gemm::kRoutedDownBytes);
 
-__global__ void mtp_bind_slot(MtpRing* rings, int id, uint16_t* kv, int capacity) {
+__global__ void mtp_quantize_bf16_to_hc8(const uint16_t* __restrict__ src,
+                                         int8_t* __restrict__ codes,
+                                         uint16_t* __restrict__ scales,
+                                         int num_blks) {
+    const int blk = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (blk >= num_blks) return;
+    const float v = gemm::bf16_bits_to_f32(src[size_t(blk) * 32 + lane]);
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off; off >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const uint16_t sc_bits = __half_as_ushort(__float2half_rn(amax * (1.0f / 127.0f)));
+    const float sc = gemm::fp16_bits_to_f32(sc_bits);
+    const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+    codes[size_t(blk) * 32 + lane] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(v * inv))));
+    if (!lane) scales[blk] = sc_bits;
+}
+
+__global__ void mtp_bind_slot(MtpRing* rings, int id, MtpKvCell* kv, int capacity) {
     rings[id] = {kv, capacity, 0};
 }
 
 __device__ __forceinline__ float4* mtp_tail(MtpRing ring) {
-    return reinterpret_cast<float4*>(ring.kv + size_t(ring.capacity) * (2 * kKvWidth));
+    return reinterpret_cast<float4*>(ring.kv + size_t(ring.capacity));
 }
 
 // Publish the cursor and materialize the target tail for the dense kernels.
 // Only the address of the slot table is baked into a graph. A slot may be
 // freed and rebound at a different capacity between replays.
 __global__ void mtp_root_input(const MtpRing* rings, const int32_t* slot, const int32_t* past,
-                               MtpRing* cursor, float* prev) {
+                               const int32_t* anchor, int pending_n,
+                               MtpRing* cursor, float* prev, int32_t* tokens) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int i = blockIdx.x * 256 + threadIdx.x;
     const MtpRing ring = rings[*slot];
-    reinterpret_cast<float4*>(prev)[i] = mtp_tail(ring)[i];
-    if (!i) *cursor = {ring.kv, ring.capacity, *past - 1};
+    reinterpret_cast<float4*>(prev + size_t(pending_n) * kHcDim)[i] = mtp_tail(ring)[i];
+    if (!i) {
+        cursor[pending_n] = {ring.kv, ring.capacity, *past - 1};
+        if (tokens && anchor) tokens[pending_n] = *anchor;
+    }
 }
 
 __global__ void mtp_commit_input(const MtpRing* rings, const kernels::CommitSlice* slice,
                                  const float* residuals, const int32_t* accepted,
                                  const int32_t* token_ids, bool root_appended,
                                  MtpRing* cursor, float* prev, int32_t* tokens) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int i = blockIdx.x * 256 + threadIdx.x;
     // Every accepted row has exactly one owner. A multi-slot draft has
     // no appended root, so its entire sequence of pairs is dense.
@@ -95,6 +131,8 @@ __global__ void mtp_commit_input(const MtpRing* rings, const kernels::CommitSlic
 }
 
 __global__ void mtp_add_embedding(const float* embedding, float* hidden) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int idx = blockIdx.x * 256 + threadIdx.x;
     hidden[idx] += embedding[idx / kHcDim * kHidden + (idx % kHidden)];
 }
@@ -108,6 +146,8 @@ __device__ __forceinline__ float mtp_warp_sum(float x) {
 // A Q head has a gate after its query. K and V use two compact heads.
 __global__ void mtp_norm_rope(const float* src, const float* gamma, const float* value,
                               float* query, MtpRing ring, const MtpRing* cursor) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int i = threadIdx.x;
     const int h = blockIdx.x;
     const int row = blockIdx.y;
@@ -133,23 +173,37 @@ __global__ void mtp_norm_rope(const float* src, const float* gamma, const float*
     if (query) {
         query[h * kDim + i] = q;
     } else {
-        const size_t dst = size_t(pos % ring.capacity) * (2 * kKvWidth) + h * kDim + i;
-        ring.kv[dst] = __half_as_ushort(__float2half_rn(q));
-        ring.kv[dst + kKvWidth] = __half_as_ushort(__float2half_rn(value[base + i]));
+        MtpKvCell& cell = ring.kv[pos % ring.capacity];
+        const int kb = h * 8 + (i >> 5);
+        const int lane = i & 31;
+        float kmx = fabsf(q);
+        #pragma unroll
+        for (int off = 16; off; off >>= 1) kmx = fmaxf(kmx, __shfl_xor_sync(0xffffffffu, kmx, off));
+        const uint16_t ksc_bits = __half_as_ushort(__float2half_rn(kmx * (1.0f / 127.0f)));
+        const float ksc = gemm::fp16_bits_to_f32(ksc_bits);
+        const float kinv = ksc > 0.0f ? (1.0f / ksc) : 0.0f;
+        cell.k[h * kDim + i] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(q * kinv))));
+        if (!lane) cell.ks[kb] = ksc_bits;
+
+        const float vv = value[base + i];
+        float vmx = fabsf(vv);
+        #pragma unroll
+        for (int off = 16; off; off >>= 1) vmx = fmaxf(vmx, __shfl_xor_sync(0xffffffffu, vmx, off));
+        const uint16_t vsc_bits = __half_as_ushort(__float2half_rn(vmx * (1.0f / 127.0f)));
+        const float vsc = gemm::fp16_bits_to_f32(vsc_bits);
+        const float vinv = vsc > 0.0f ? (1.0f / vsc) : 0.0f;
+        cell.v[h * kDim + i] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(vv * vinv))));
+        if (!lane) cell.vs[kb] = vsc_bits;
     }
 }
 
-#ifndef SF_DIRECT
-struct alignas(16) Half8 {
-    __half2 v[4];
-};
-#endif
-
-// One warp streams a stripe of KV cells with its query and eight partial
+// One warp streams a stripe of INT8 KV cells with its query and eight partial
 // output elements per lane in registers. Neighboring CTAs share the KV head.
 // Each stripe wraps by subtraction after one initial ring index calculation.
 __global__ void mtp_attention_parts(MtpRing ring, const MtpRing* cursor, const float* q,
                                     int window, float* partial) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     if (cursor) ring = *cursor;
     const int h = blockIdx.x, split = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -158,29 +212,39 @@ __global__ void mtp_attention_parts(MtpRing ring, const MtpRing* cursor, const f
     const int stride = gridDim.y * 8;
     const int token = split * 8 + warp;
     int index = (ring.first + 1 - length + token) % ring.capacity;
-    const auto* kv = reinterpret_cast<const Half8*>(ring.kv) + (h / 8) * (kDim / 8) + lane;
+    const int kh = h / 8;
+    const int elem_off = kh * kDim + lane * 8;
+    const int sc_idx = kh * 8 + (lane >> 2);
     float query[8], acc[8] = {};
     #pragma unroll
     for (int j = 0; j < 8; ++j) query[j] = q[h * kDim + lane * 8 + j];
     float peak = -INFINITY, denom = 0.0f;
     for (int p = token; p < length; p += stride) {
-        const Half8 key = kv[index * (2 * kKvWidth / 8)];
-        const Half8 value = kv[index * (2 * kKvWidth / 8) + kKvWidth / 8];
-        float dot = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 k = __half22float2(key.v[j]);
-            dot += k.x * query[2 * j] + k.y * query[2 * j + 1];
-        }
-        const float score = mtp_warp_sum(dot) * 0.0625f;
+        const MtpKvCell& cell = ring.kv[index];
+        const uint2 k8 = *reinterpret_cast<const uint2*>(cell.k + elem_off);
+        const float ksc = gemm::fp16_bits_to_f32(cell.ks[sc_idx]);
+        const uint2 v8 = *reinterpret_cast<const uint2*>(cell.v + elem_off);
+        const float vsc = gemm::fp16_bits_to_f32(cell.vs[sc_idx]);
+        float dot = float(int8_t(k8.x))        * query[0]
+                  + float(int8_t(k8.x >> 8))   * query[1]
+                  + float(int8_t(k8.x >> 16))  * query[2]
+                  + float(int8_t(k8.x >> 24))  * query[3]
+                  + float(int8_t(k8.y))        * query[4]
+                  + float(int8_t(k8.y >> 8))   * query[5]
+                  + float(int8_t(k8.y >> 16))  * query[6]
+                  + float(int8_t(k8.y >> 24))  * query[7];
+        const float score = mtp_warp_sum(dot * ksc) * 0.0625f;
         const float next = fmaxf(peak, score);
         const float old = __expf(peak - next), weight = __expf(score - next);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 v = __half22float2(value.v[j]);
-            acc[2 * j] = old * acc[2 * j] + weight * v.x;
-            acc[2 * j + 1] = old * acc[2 * j + 1] + weight * v.y;
-        }
+        const float wv = weight * vsc;
+        acc[0] = old * acc[0] + wv * float(int8_t(v8.x));
+        acc[1] = old * acc[1] + wv * float(int8_t(v8.x >> 8));
+        acc[2] = old * acc[2] + wv * float(int8_t(v8.x >> 16));
+        acc[3] = old * acc[3] + wv * float(int8_t(v8.x >> 24));
+        acc[4] = old * acc[4] + wv * float(int8_t(v8.y));
+        acc[5] = old * acc[5] + wv * float(int8_t(v8.y >> 8));
+        acc[6] = old * acc[6] + wv * float(int8_t(v8.y >> 16));
+        acc[7] = old * acc[7] + wv * float(int8_t(v8.y >> 24));
         denom = old * denom + weight;
         peak = next;
         index += stride;
@@ -209,6 +273,8 @@ __global__ void mtp_attention_parts(MtpRing ring, const MtpRing* cursor, const f
 
 __global__ void mtp_attention_merge(const float* partial, const float* q_full, int splits,
                                     const MtpRing* cursor, float* out) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int h = blockIdx.x, t = threadIdx.x;
     const float* src = partial + h * splits * (kDim + 2);
     const int n = cursor ? min(splits, (cursor->first + 8) / 8) : splits;
@@ -262,6 +328,8 @@ __device__ __forceinline__ void mtp_pack_q2(float x, int i, SfQ8_1* dst) {
 // computes the scalar shared gate while the other CTAs pack the inputs.
 __global__ void mtp_route(const float* logits, int32_t* ids, float* weights,
                           const uint16_t* shared_gate, const float* x, float* sg, SfQ8_1* packed) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int t = threadIdx.x;
     if (blockIdx.x < kHidden / 256) {
         const int i = blockIdx.x * 256 + t;
@@ -321,6 +389,8 @@ __device__ __forceinline__ int mtp_dot16(unsigned w, int4 x, int correction) {
 
 __global__ void mtp_expert_gate(const uint8_t* base, const int32_t* ids, const SfQ8_1* mixed,
                                 float* activations) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int hit = blockIdx.y, r = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const uint8_t* blob = base + size_t(ids[hit]) * kExpertBytes;
@@ -343,6 +413,8 @@ __global__ void mtp_expert_gate(const uint8_t* base, const int32_t* ids, const S
 }
 
 __global__ void mtp_pack_down(const float* activations, SfQ8_1* packed) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int i = blockIdx.x * 128 + threadIdx.x;
     mtp_pack_q2(activations[i], i, packed);
 }
@@ -351,6 +423,8 @@ __global__ void mtp_pack_down(const float* activations, SfQ8_1* packed) {
 // then across lanes and add the shared expert without a parts buffer.
 __global__ void mtp_expert_down(const uint8_t* base, const int32_t* ids, const SfQ8_1* activations,
                                 const float* weights, const float* sg, const float* shared, float* output) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int r = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     static_assert(kFeed == 16 * 32);
@@ -373,15 +447,16 @@ __global__ void mtp_expert_down(const uint8_t* base, const int32_t* ids, const S
 } // namespace
 
 struct NativeMtp::Scratch {
-    MtpRing rings[kMaxBatchRunning], cursor[kRows];
-    int32_t tokens[kPromptRows], ids[kChosen], context[kDraftContextRows];
+    MtpRing rings[kMaxBatchRunning], cursor[kRows + 4], pending_cursor[kRows + 4];
+    int32_t tokens[kPromptRows], pending_tokens[kRows + 4], ids[kChosen], context[kDraftContextRows];
     int32_t proposals[kMaxDepth * kDfTopK];
     float log_probs[kMaxDepth * kDfTopK];
-    float inj[kHcCount], inj2[kHcCount];
-    float q_full[2 * kHeads * kDim], query[kHeads * kDim], attn[kHeads * kDim];
-    float block[kHidden], logits[kExperts], weights[kChosen], acts[kChosen * kFeed];
-    SfQ8_1 packed[kChosen * kFeed / 32];
-    float sg[4], gate[kFeed], up[kFeed], active[kFeed], shared_out[kHidden];
+    alignas(32) float inj[(kRows + 4) * kHcCount], inj2[kHcCount];
+    alignas(32) float q_full[2 * kHeads * kDim], query[kHeads * kDim], attn[kHeads * kDim];
+    alignas(32) float block[kHidden], logits[kExperts], weights[kChosen], acts[kChosen * kFeed];
+    alignas(32) SfQ8_1 packed[kChosen * kFeed / 32];
+    alignas(32) float sg[4], gate[kFeed], up[kFeed], active[kFeed], shared_out[kHidden];
+    alignas(32) float pending_prev[(kRows + 4) * kHcDim];
 };
 
 bool NativeMtp::init(const BasaltPack& pack, ModelWeights& model, int window,
@@ -453,17 +528,51 @@ bool NativeMtp::init(const BasaltPack& pack, ModelWeights& model, int window,
         err = "Cannot allocate MTP scratch";
         return false;
     }
+    const char* en_hc8 = std::getenv("SF_ENABLE_MTP_HC8");
+    if (en_hc8 && *en_hc8 == '1') {
+        constexpr size_t kMatCodes = size_t(kHcLowRank) * kHcDim;          // 2 MiB
+        constexpr size_t kMatScales = (kMatCodes / 32) * sizeof(uint16_t); // 128 KiB
+        constexpr size_t kMatStride = kMatCodes + kMatScales;
+        if (cudaMalloc(&hc8_buf_, 6 * kMatStride) == cudaSuccess) {
+            uint8_t* ptr = static_cast<uint8_t*>(hc8_buf_);
+            auto quantize_mat = [&](const LinearWeight& src, LinearWeight& dst) {
+                int8_t* codes = reinterpret_cast<int8_t*>(ptr);
+                uint16_t* scales = reinterpret_cast<uint16_t*>(ptr + kMatCodes);
+                ptr += kMatStride;
+                const int num_blks = int(size_t(src.rows) * src.cols / 32);
+                mtp_quantize_bf16_to_hc8<<<(num_blks + 7) / 8, 256, 0, stream_>>>(
+                    static_cast<const uint16_t*>(src.data), codes, scales, num_blks);
+                dst = LinearWeight{};
+                dst.data = codes;
+                dst.hc8_scale = scales;
+                dst.dtype = TensorDType::HC8;
+                dst.rows = src.rows;
+                dst.cols = src.cols;
+                dst.srow = src.cols / 32;
+            };
+            quantize_mat(attn_.down_bf16, attn_.down_hc8);
+            quantize_mat(attn_.up_bf16, attn_.up_hc8);
+            quantize_mat(mlp_.down_bf16, mlp_.down_hc8);
+            quantize_mat(mlp_.up_bf16, mlp_.up_hc8);
+            quantize_mat(output_.down_bf16, output_.down_hc8);
+            quantize_mat(output_.up_bf16, output_.up_hc8);
+        }
+    }
     return true;
 }
 
 void NativeMtp::shutdown() {
+    clear_pending();
     for (int i = 0; i < kMaxBatchRunning; ++i) end_slot(i);
     for (int i = 0; i < kMaxBatchRunning + 32; ++i) clear_checkpoint(i);
+    if (hc8_buf_) cudaFree(hc8_buf_);
+    hc8_buf_ = nullptr;
     if (scratch_) cudaFree(scratch_);
     scratch_ = nullptr;
 }
 
 void NativeMtp::end_slot(int id) {
+    if (pending_slot_ == id) clear_pending();
     auto& slot = slots_[id];
     if (slot.kv) cudaFree(slot.kv);
     slot = {};
@@ -475,13 +584,13 @@ bool NativeMtp::begin_slot(int id, int max_cells, std::string& err) {
     // Preserve live history even when the verifier rejects every proposed
     // token after a multi-row draft crossing the ring boundary.
     slot.capacity = std::min(window_, max_cells) + kRows;
-    const size_t words = size_t(slot.capacity) * 2 * kKvWidth;
-    if (cudaMalloc(&slot.kv, words * sizeof(uint16_t) + kHcDim * sizeof(float)) != cudaSuccess) {
+    const size_t kv_bytes = size_t(slot.capacity) * kCellBytes;
+    if (cudaMalloc(&slot.kv, kv_bytes + kTailBytes) != cudaSuccess) {
         slot = {};
         err = "Cannot allocate MTP history. Reduce --mtp-window or concurrency.";
         return false;
     }
-    slot.tail = reinterpret_cast<float*>(slot.kv + words);
+    slot.tail = reinterpret_cast<float*>(slot.kv + size_t(slot.capacity));
     mtp_bind_slot<<<1, 1, 0, stream_>>>(scratch_->rings, id, slot.kv, slot.capacity);
     if (cudaGetLastError() != cudaSuccess) {
         end_slot(id);
@@ -500,19 +609,20 @@ void NativeMtp::clear_checkpoint(int cache_slot) {
 // Snapshots are dense, in chronological order. The live range excludes the
 // root (created by the next draft), tentative cells, and the guard region.
 // A restore can therefore target a slot with a different ring capacity.
-static bool copy_mtp_history(uint16_t* ring, int capacity, uint16_t* dense, int first,
+static bool copy_mtp_history(MtpKvCell* ring, int capacity, MtpKvCell* dense, int first,
                              int cells, bool save, cudaStream_t stream) {
     const int begin = first % capacity;
     const int n = std::min(cells, capacity - begin);
-    const auto copy = [&](uint16_t* a, uint16_t* b, int count) {
+    const auto copy = [&](MtpKvCell* a, MtpKvCell* b, int count) {
         return !count || cudaMemcpyAsync(save ? b : a, save ? a : b, size_t(count) * kCellBytes,
                                          cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
     };
-    return copy(ring + size_t(begin) * (2 * kKvWidth), dense, n)
-        && copy(ring, dense + size_t(n) * (2 * kKvWidth), cells - n);
+    return copy(ring + size_t(begin), dense, n)
+        && copy(ring, dense + size_t(n), cells - n);
 }
 
 bool NativeMtp::save_checkpoint(int cache_slot, int id, int length) {
+    if (pending_slot_ == id && !flush_pending()) return false;
     const auto& slot = slots_[id];
     if (length <= 0 || !slot.kv || slot.written != length - 1) return false;
     const int first = prefill_start(length);
@@ -522,7 +632,7 @@ bool NativeMtp::save_checkpoint(int cache_slot, int id, int length) {
         clear_checkpoint(cache_slot);
         if (cudaMalloc(&dst.kv, size_t(cells) * kCellBytes + kTailBytes) != cudaSuccess) return false;
         dst.capacity = cells;
-        dst.tail = reinterpret_cast<float*>(dst.kv + size_t(cells) * (2 * kKvWidth));
+        dst.tail = reinterpret_cast<float*>(dst.kv + size_t(cells));
     }
     dst.written = -1;
     if (!copy_mtp_history(slot.kv, slot.capacity, dst.kv, first, cells, true, stream_) ||
@@ -533,7 +643,8 @@ bool NativeMtp::save_checkpoint(int cache_slot, int id, int length) {
 }
 
 bool NativeMtp::restore_checkpoint(int id, int cache_slot, int length) {
-    auto& slot = slots_[id];
+    if (pending_slot_ == id) clear_pending();
+    const auto& slot = slots_[id];
     const auto& src = checkpoints_[cache_slot];
     if (length <= 0 || !slot.kv || !src.kv || src.written != length - 1) return false;
     const int first = prefill_start(length);
@@ -542,7 +653,7 @@ bool NativeMtp::restore_checkpoint(int id, int cache_slot, int length) {
         !copy_mtp_history(slot.kv, slot.capacity, src.kv, first, cells, false, stream_) ||
         cudaMemcpyAsync(slot.tail, src.tail, kTailBytes, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
         return false;
-    slot.written = src.written;
+    slots_[id].written = src.written;
     return true;
 }
 
@@ -554,7 +665,7 @@ static void project_q8(const LinearWeight& w, const kernels::GemmWeightCache* ca
 }
 
 void NativeMtp::append(const Slot* slot, const float* residuals, const int32_t* tokens,
-                        int first, int n, bool with_query) {
+                        int first, int n, bool with_query, const void* cursor_override) {
     auto& s = *scratch_;
     const auto ws = gemm::make_workspace_view(ws_);
     float* r = ws.ple_emb;
@@ -565,22 +676,32 @@ void NativeMtp::append(const Slot* slot, const float* residuals, const int32_t* 
     kernels::launch_linear(fc_e_, mixed, emb, n, cache_, ws_, stream_);
     kernels::launch_rms_norm_f32w(residuals, norm_h_, ws.hc_xn, n, kHcDim, kRmsEps, stream_);
     kernels::launch_linear(fc_h_, ws.hc_xn, r, n * kHcCount, cache_, ws_, stream_);
-    mtp_add_embedding<<<n * kHcDim / 256, 256, 0, stream_>>>(emb, r);
-    kernels::launch_hc_read(attn_, r, nullptr, nullptr, mixed, with_query ? s.inj : nullptr,
-                            n, ws_, stream_);
+    kernels::launch_pdl(n * kHcDim / 256, 256, stream_, mtp_add_embedding, emb, r);
+    HcWeights attn_hc = attn_;
+    if (n > 16) {
+        attn_hc.down_hc8 = {};
+        attn_hc.up_hc8 = {};
+    }
+    kernels::launch_hc_read(attn_hc, r, nullptr, nullptr, mixed, with_query ? s.inj : nullptr,
+                            n, ws_, stream_, nullptr, 0, n <= 5 ? 1 : 0);
     float* key = emb;
     float* value = key + n * kKvWidth;
     gemm::launch_quantize_q8_1(mixed, ws.q8_act, n, kHidden, stream_);
     project_q8(k_, cache_, ws.q8_act, key, n, stream_);
     project_q8(v_, cache_, ws.q8_act, value, n, stream_);
-    if (with_query) project_q8(q_, cache_, ws.q8_act, s.q_full, 1, stream_);
+    if (with_query) {
+        project_q8(q_, cache_, ws.q8_act + size_t(n - 1) * (kHidden / 32), s.q_full, 1, stream_);
+    }
     const MtpRing ring = slot ? MtpRing{slot->kv, slot->capacity, first} : MtpRing{};
-    mtp_norm_rope<<<dim3(2, n), kDim, 0, stream_>>>(
-        key, norm_k_, value, nullptr, ring, slot ? nullptr : s.cursor);
+    const MtpRing* cur = slot ? nullptr
+        : (cursor_override ? static_cast<const MtpRing*>(cursor_override) : s.cursor);
+    kernels::launch_pdl(dim3(2, n), kDim, stream_, mtp_norm_rope,
+        key, norm_k_, value, nullptr, ring, cur);
 }
 
 bool NativeMtp::prefill(int id, const float* residuals, const int32_t* tokens,
                         int pos0, int rows, int prompt_size, const int32_t* d_tokens) {
+    if (pending_slot_ == id && !flush_pending()) return false;
     auto& slot = slots_[id];
     if (!slot.kv || rows <= 0 || pos0 + rows > prompt_size) return false;
     const int start = prefill_start(prompt_size);
@@ -609,63 +730,93 @@ bool NativeMtp::prefill(int id, const float* residuals, const int32_t* tokens,
 }
 
 void NativeMtp::forward(const Slot* slot, int cell, const float* residuals, const int32_t* token,
-                         float* output) {
+                         float* output, int n_rows, const void* cursor_override) {
     auto& s = *scratch_;
     const auto ws = gemm::make_workspace_view(ws_);
     const MtpRing ring = slot ? MtpRing{slot->kv, slot->capacity, cell} : MtpRing{};
-    const MtpRing* cursor = slot ? nullptr : s.cursor;
-    append(slot, residuals, token, cell, 1, true);
-    mtp_norm_rope<<<kHeads, kDim, 0, stream_>>>(s.q_full, norm_q_, nullptr, s.query, ring, cursor);
+    const MtpRing* base_cursor = slot ? nullptr
+        : (cursor_override ? static_cast<const MtpRing*>(cursor_override) : s.cursor);
+    const MtpRing* q_cursor = base_cursor ? (base_cursor + (n_rows - 1)) : nullptr;
+    append(slot, residuals, token, cell, n_rows, true, base_cursor);
+    kernels::launch_pdl(kHeads, kDim, stream_, mtp_norm_rope, s.q_full, norm_q_, nullptr, s.query, ring, q_cursor);
     const int length = slot ? std::min(cell + 1, window_) : window_;
     const int splits = std::min((length + 7) / 8, std::clamp((length + 127) / 128, 16, kSplits));
-    mtp_attention_parts<<<dim3(kHeads, splits), kDim, 0, stream_>>>(
-        ring, cursor, s.query, window_, ws.moe_routed_down);
-    mtp_attention_merge<<<kHeads, kDim, 0, stream_>>>(
-        ws.moe_routed_down, s.q_full, splits, cursor, s.attn);
+    kernels::launch_pdl(dim3(kHeads, splits), kDim, stream_, mtp_attention_parts,
+        ring, q_cursor, s.query, window_, ws.moe_routed_down);
+    kernels::launch_pdl(kHeads, kDim, stream_, mtp_attention_merge,
+        ws.moe_routed_down, s.q_full, splits, q_cursor, s.attn);
     kernels::launch_linear(o_, s.attn, s.block, 1, cache_, ws_, stream_);
     float* mixed = ws.ple_val;
-    kernels::launch_hc_read(mlp_, ws.ple_emb, s.block, s.inj, mixed, s.inj2, 1, ws_, stream_);
+    float* r_last = ws.ple_emb + size_t(n_rows - 1) * kHcDim;
+    const float* inj_last = s.inj + size_t(n_rows - 1) * kHcCount;
+    kernels::launch_hc_read(mlp_, r_last, s.block, inj_last, mixed, s.inj2, 1, ws_, stream_);
     kernels::launch_linear(router_, mixed, s.logits, 1, cache_, ws_, stream_);
-    mtp_route<<<kHidden / 256 + 2, 256, 0, stream_>>>(s.logits, s.ids, s.weights,
+    kernels::launch_pdl(kHidden / 256 + 2, 256, stream_, mtp_route, s.logits, s.ids, s.weights,
         static_cast<const uint16_t*>(shared_gate_.data), mixed, s.sg, s.packed);
-    mtp_expert_gate<<<dim3(kFeed / 4, kChosen), 128, 0, stream_>>>(experts_, s.ids, s.packed, s.acts);
-    mtp_pack_down<<<kChosen * kFeed / 128, 128, 0, stream_>>>(s.acts, s.packed);
+    kernels::launch_pdl(dim3(kFeed / 4, kChosen), 128, stream_, mtp_expert_gate, experts_, s.ids, s.packed, s.acts);
+    kernels::launch_pdl(kChosen * kFeed / 128, 128, stream_, mtp_pack_down, s.acts, s.packed);
     gemm::launch_quantize_q8_1(mixed, ws.q8_act, 1, kHidden, stream_);
     project_q8(gate_, cache_, ws.q8_act, s.gate, 1, stream_);
     project_q8(up_, cache_, ws.q8_act, s.up, 1, stream_);
     kernels::launch_swiglu_f32(s.gate, s.up, s.active, kFeed, stream_);
     kernels::launch_linear(down_, s.active, s.shared_out, 1, cache_, ws_, stream_);
-    mtp_expert_down<<<kHidden / 4, 128, 0, stream_>>>(
+    kernels::launch_pdl(kHidden / 4, 128, stream_, mtp_expert_down,
         experts_, s.ids, s.packed, s.weights, s.sg, s.shared_out, s.block);
-    kernels::launch_hc_read(output_, ws.ple_emb, s.block, s.inj2, output, nullptr, 1, ws_, stream_);
+    kernels::launch_hc_read(output_, r_last, s.block, s.inj2, output, nullptr, 1, ws_, stream_);
 }
 
 bool NativeMtp::emit_root(const int32_t* d_slot, const int32_t* d_past, const int32_t* d_anchor,
-                           float* d_mixed) {
-    if (!scratch_ || !ws_ || !d_slot || !d_past || !d_anchor || !d_mixed) return false;
-    float* prev = gemm::make_workspace_view(ws_).moe_routed_down;
-    mtp_root_input<<<kHcDim / (4 * 256), 256, 0, stream_>>>(
-        scratch_->rings, d_slot, d_past, scratch_->cursor, prev);
-    forward(nullptr, 0, prev, d_anchor, d_mixed);
+                           float* d_mixed, int pending_n) {
+    if (!scratch_ || !ws_ || !d_slot || !d_past || !d_anchor || !d_mixed ||
+        pending_n < 0 || pending_n > kRows) return false;
+    if (pending_n == 0) {
+        float* prev = gemm::make_workspace_view(ws_).moe_routed_down;
+        kernels::launch_pdl(kHcDim / (4 * 256), 256, stream_, mtp_root_input,
+            scratch_->rings, d_slot, d_past, static_cast<const int32_t*>(nullptr), 0,
+            scratch_->cursor, prev, static_cast<int32_t*>(nullptr));
+        forward(nullptr, 0, prev, d_anchor, d_mixed, 1, scratch_->cursor);
+    } else {
+        kernels::launch_pdl(kHcDim / (4 * 256), 256, stream_, mtp_root_input,
+            scratch_->rings, d_slot, d_past, d_anchor, pending_n,
+            scratch_->pending_cursor, scratch_->pending_prev, scratch_->pending_tokens);
+        forward(nullptr, 0, scratch_->pending_prev, scratch_->pending_tokens,
+                d_mixed, pending_n + 1, scratch_->pending_cursor);
+    }
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool NativeMtp::emit_commit(const kernels::CommitSlice* d_slice, const float* d_R,
                              const int32_t* d_accepted, const int32_t* d_token_ids,
-                             int n_keep, bool root_appended) {
+                             int n_keep, bool root_appended, bool defer) {
     if (!scratch_ || !ws_ || n_keep < 1 || n_keep > kRows ||
         !d_slice || !d_R || !d_accepted || !d_token_ids) return false;
+    const int n = n_keep - root_appended;
+    if (defer && n > 0) {
+        kernels::launch_pdl(dim3(kHcDim / (4 * 256), n_keep), 256, stream_, mtp_commit_input,
+            scratch_->rings, d_slice, d_R, d_accepted, d_token_ids, root_appended,
+            scratch_->pending_cursor, scratch_->pending_prev, scratch_->pending_tokens);
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
     float* prev = gemm::make_workspace_view(ws_).moe_routed_down;
-    mtp_commit_input<<<dim3(kHcDim / (4 * 256), n_keep), 256, 0, stream_>>>(
+    kernels::launch_pdl(dim3(kHcDim / (4 * 256), n_keep), 256, stream_, mtp_commit_input,
         scratch_->rings, d_slice, d_R, d_accepted, d_token_ids, root_appended,
         scratch_->cursor, prev, scratch_->tokens);
-    const int n = n_keep - root_appended;
-    if (n) append(nullptr, prev, scratch_->tokens, 0, n);
+    if (n) append(nullptr, prev, scratch_->tokens, 0, n, false, scratch_->cursor);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool NativeMtp::flush_pending() {
+    if (pending_count_ <= 0) { clear_pending(); return true; }
+    if (!scratch_ || !ws_) { clear_pending(); return false; }
+    const int n = pending_count_;
+    clear_pending();
+    append(nullptr, scratch_->pending_prev, scratch_->pending_tokens, 0, n, false, scratch_->pending_cursor);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool NativeMtp::propose(int id, int past, int32_t anchor, int depth,
                         const int32_t* context, Prediction& output) {
+    if (has_pending() && !flush_pending()) return false;
     auto& slot = slots_[id];
     auto& s = *scratch_;
     if (depth < 1 || depth > kMaxDepth || !slot.kv || slot.written != past - 1) return false;
@@ -696,6 +847,7 @@ bool NativeMtp::propose(int id, int past, int32_t anchor, int depth,
 
 bool NativeMtp::commit(int id, int past, int32_t anchor, const float* residuals,
                        const int32_t* rows, const int32_t* emitted, int count) {
+    if (has_pending() && !flush_pending()) return false;
     auto& slot = slots_[id];
     auto& s = *scratch_;
     if (count < 1 || count > kRows || !slot.kv || (slot.written != past && slot.written != past - 1))

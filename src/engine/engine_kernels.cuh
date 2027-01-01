@@ -70,6 +70,7 @@ struct DraftShape {
     int top_k = kDfTopK;
     int keep = 4;
     int mtp_quarters = 0;
+    int mtp_pending = 0;
 
     // Top-k, keep and the nonzero steering weight are fixed for an engine.
     // Distinguish the secondary unsteered block even when count is one.

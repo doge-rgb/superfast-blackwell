@@ -58,6 +58,8 @@ cudaError_t cudaDeviceSynchronize();
 cudaError_t kick(std::uint64_t* ticket = nullptr);
 cudaError_t wait_ticket(std::uint64_t ticket);
 cudaError_t launch_commit(GraphExec*, bool defer, std::uint64_t* ticket);
+cudaError_t launch_commit_fork(GraphExec* prereq, GraphExec* async_branch, std::uint64_t* ticket);
+cudaError_t launch_draft(GraphExec* draft);
 cudaError_t cudaGetLastError();
 cudaError_t cudaPeekAtLastError();
 const char* cudaGetErrorString(cudaError_t);
