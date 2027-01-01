@@ -194,7 +194,8 @@ cudaError_t emit_target_decode_forward(
     cudaStream_t stream,
     bool independent_roots = false,
     bool scalar_order = false,
-    bool capture = false
+    bool capture = false,
+    bool all_dense = false
 );
 
 // Emit full 40-layer `qwen4exp` chunked prefill forward pass (`chunk_len` contiguous tokens of `slot` at `pos0`).

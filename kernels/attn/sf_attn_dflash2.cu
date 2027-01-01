@@ -214,7 +214,7 @@ __global__ void __launch_bounds__(128) df_qk_prepare_kernel(
 //       Shared memory stages 16 KV cells at a time (`16 x 128` floats) so K & V are read ONCE from DRAM/L2
 //       and shared across all 8 GQA query heads!
 // ----------------------------------------------------------------------------
-template <int Splits = kDfDecodeSplits>
+template <int Splits = kDfDecodeSplits, bool HasTreeMask = true>
 __global__ void __launch_bounds__(256) df_window_splitk_kernel(
     AttnPoolDeviceView pv,
     int df_layer_idx,
@@ -259,7 +259,7 @@ __global__ void __launch_bounds__(256) df_window_splitk_kernel(
     // Context cells: [max(0, pos_t - 2047) .. base_pos)
     // Intra-block cells: [base_pos .. base_pos + block_rows), filtered by d_tree_mask (if non-null) or causal j <= t!
     const int lo = max(0, pos_t - kDfWindow + 1);
-    const int hi_excl = (d_tree_mask != nullptr) ? (base_pos + block_rows) : (pos_t + 1);
+    const int hi_excl = HasTreeMask ? (base_pos + block_rows) : (pos_t + 1);
     const int total_span = max(0, hi_excl - lo);
     const int chunk = (total_span + Splits - 1) / Splits;
     const int p_start = lo + sp * chunk;
@@ -274,7 +274,7 @@ __global__ void __launch_bounds__(256) df_window_splitk_kernel(
         return;
     }
 
-    const uint64_t tmask = (d_tree_mask != nullptr) ? d_tree_mask[t] : 0ULL;
+    const uint64_t tmask = HasTreeMask ? d_tree_mask[t] : 0ULL;
     const float scale = rsqrtf(static_cast<float>(kDfHeadDim)); // 1 / sqrt(128)
     const float4 q4 = *reinterpret_cast<const float4*>(
         d_q_rot + (static_cast<size_t>(t) * kDfHeads + qh) * kDfHeadDim + lane * 4);
@@ -284,70 +284,123 @@ __global__ void __launch_bounds__(256) df_window_splitk_kernel(
     const uint16_t* v_ring_base = pv.d_df_v_ring +
         (static_cast<size_t>(slot) * kDfLayers + df_layer_idx) * kDfRingCap * kDfKvHeads * kDfHeadDim;
 
-    __shared__ float sm_k[8][kDfHeadDim];
-    __shared__ float sm_v[8][kDfHeadDim];
-    __shared__ uint8_t sm_valid[8];
-
     float4 o_acc = make_float4(0.f, 0.f, 0.f, 0.f);
     float m_max  = -FLT_MAX;
     float l_sum  = 0.0f;
 
-    for (int p0 = p_start; p0 < p_end; p0 += 8) {
-        const int batch = min(8, p_end - p0);
-        // 256 threads collaboratively load 8 cells x 128 dims (= 1024 elements -> 4 elements/thread = 2 uint2s)
-        if (tid < batch) {
-            const int p = p0 + tid;
-            bool vis = true;
-            if (p >= base_pos) {
-                const int j = p - base_pos;
-                if (d_tree_mask != nullptr) {
-                    vis = (j >= 0 && j < 64) && (((tmask >> j) & 1ULL) != 0ULL);
-                } else {
-                    vis = (j <= local);
-                }
-            }
-            sm_valid[tid] = vis ? 1 : 0;
-        }
-        __syncthreads();
+    if constexpr (!HasTreeMask) {
+        // Maskless causal path: every cell in [p_start .. p_end) is guaranteed visible!
+        // Double-buffer 2x8 cells (16 KiB SMEM) + prefetch next tile's FP16 words in registers:
+        // cuts barriers from 3 -> 1 per 8 cells while preserving exact cell order (0-ULP)!
+        __shared__ float sm_k[2][8][kDfHeadDim];
+        __shared__ float sm_v[2][8][kDfHeadDim];
 
-        // Warp `b` (g = 0..7) loads cell `b` (32 lanes x 4 halves = 128 dims!)
-        if (g < batch && sm_valid[g]) {
-            const int p = p0 + g;
+        auto load_cell_raw = [&](int p, uint2& ku, uint2& vu) {
             const int rcell = p % kDfRingCap;
             const size_t roff = (static_cast<size_t>(rcell) * kDfKvHeads + kvh) * kDfHeadDim + lane * 4;
-            const uint2 ku = *reinterpret_cast<const uint2*>(k_ring_base + roff);
-            const uint2 vu = *reinterpret_cast<const uint2*>(v_ring_base + roff);
-            *reinterpret_cast<float4*>(&sm_k[g][lane * 4]) = make_float4(
+            ku = *reinterpret_cast<const uint2*>(k_ring_base + roff);
+            vu = *reinterpret_cast<const uint2*>(v_ring_base + roff);
+        };
+        auto unpack_store = [&](int st, uint2 ku, uint2 vu) {
+            *reinterpret_cast<float4*>(&sm_k[st][g][lane * 4]) = make_float4(
                 fp16_bits_to_f32(static_cast<uint16_t>(ku.x & 0xffffu)),
                 fp16_bits_to_f32(static_cast<uint16_t>(ku.x >> 16)),
                 fp16_bits_to_f32(static_cast<uint16_t>(ku.y & 0xffffu)),
                 fp16_bits_to_f32(static_cast<uint16_t>(ku.y >> 16)));
-            *reinterpret_cast<float4*>(&sm_v[g][lane * 4]) = make_float4(
+            *reinterpret_cast<float4*>(&sm_v[st][g][lane * 4]) = make_float4(
                 fp16_bits_to_f32(static_cast<uint16_t>(vu.x & 0xffffu)),
                 fp16_bits_to_f32(static_cast<uint16_t>(vu.x >> 16)),
                 fp16_bits_to_f32(static_cast<uint16_t>(vu.y & 0xffffu)),
                 fp16_bits_to_f32(static_cast<uint16_t>(vu.y >> 16)));
-        }
-        __syncthreads();
+        };
 
-        for (int b = 0; b < batch; ++b) {
-            if (!sm_valid[b]) continue;
-            const float4 kv = *reinterpret_cast<const float4*>(&sm_k[b][lane * 4]);
-            float dot = fmaf(q4.x, kv.x, fmaf(q4.y, kv.y, fmaf(q4.z, kv.z, q4.w * kv.w)));
-            dot = warp_sum_f32(dot);
-            const float score   = dot * scale;
-            const float new_max = fmaxf(m_max, score);
-            const float alpha   = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
-            const float prob    = expf(score - new_max);
-            l_sum = fmaf(l_sum, alpha, prob);
-            const float4 vv = *reinterpret_cast<const float4*>(&sm_v[b][lane * 4]);
-            o_acc.x = fmaf(o_acc.x, alpha, prob * vv.x);
-            o_acc.y = fmaf(o_acc.y, alpha, prob * vv.y);
-            o_acc.z = fmaf(o_acc.z, alpha, prob * vv.z);
-            o_acc.w = fmaf(o_acc.w, alpha, prob * vv.w);
-            m_max = new_max;
+        uint2 ku_cur{}, vu_cur{};
+        if (p_start + g < p_end) load_cell_raw(p_start + g, ku_cur, vu_cur);
+
+        int stage = 0;
+        for (int p0 = p_start; p0 < p_end; p0 += 8, stage ^= 1) {
+            const int batch = min(8, p_end - p0);
+            if (g < batch) unpack_store(stage, ku_cur, vu_cur);
+            __syncthreads();
+
+            // Issue next 8-cell FP16 loads into registers BEFORE running softmax on `stage`!
+            const int p_next = p0 + 8;
+            if (p_next + g < p_end) load_cell_raw(p_next + g, ku_cur, vu_cur);
+
+            #pragma unroll 2
+            for (int b = 0; b < batch; ++b) {
+                const float4 kv = *reinterpret_cast<const float4*>(&sm_k[stage][b][lane * 4]);
+                float dot = fmaf(q4.x, kv.x, fmaf(q4.y, kv.y, fmaf(q4.z, kv.z, q4.w * kv.w)));
+                dot = warp_sum_f32(dot);
+                const float score   = dot * scale;
+                const float new_max = fmaxf(m_max, score);
+                const float alpha   = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
+                const float prob    = expf(score - new_max);
+                l_sum = fmaf(l_sum, alpha, prob);
+                const float4 vv = *reinterpret_cast<const float4*>(&sm_v[stage][b][lane * 4]);
+                o_acc.x = fmaf(o_acc.x, alpha, prob * vv.x);
+                o_acc.y = fmaf(o_acc.y, alpha, prob * vv.y);
+                o_acc.z = fmaf(o_acc.z, alpha, prob * vv.z);
+                o_acc.w = fmaf(o_acc.w, alpha, prob * vv.w);
+                m_max = new_max;
+            }
         }
-        __syncthreads();
+    } else {
+        __shared__ float sm_k[8][kDfHeadDim];
+        __shared__ float sm_v[8][kDfHeadDim];
+        __shared__ uint8_t sm_valid[8];
+
+        for (int p0 = p_start; p0 < p_end; p0 += 8) {
+            const int batch = min(8, p_end - p0);
+            if (tid < batch) {
+                const int p = p0 + tid;
+                bool vis = true;
+                if (p >= base_pos) {
+                    const int j = p - base_pos;
+                    vis = (j >= 0 && j < 64) && (((tmask >> j) & 1ULL) != 0ULL);
+                }
+                sm_valid[tid] = vis ? 1 : 0;
+            }
+            __syncthreads();
+
+            if (g < batch && sm_valid[g]) {
+                const int p = p0 + g;
+                const int rcell = p % kDfRingCap;
+                const size_t roff = (static_cast<size_t>(rcell) * kDfKvHeads + kvh) * kDfHeadDim + lane * 4;
+                const uint2 ku = *reinterpret_cast<const uint2*>(k_ring_base + roff);
+                const uint2 vu = *reinterpret_cast<const uint2*>(v_ring_base + roff);
+                *reinterpret_cast<float4*>(&sm_k[g][lane * 4]) = make_float4(
+                    fp16_bits_to_f32(static_cast<uint16_t>(ku.x & 0xffffu)),
+                    fp16_bits_to_f32(static_cast<uint16_t>(ku.x >> 16)),
+                    fp16_bits_to_f32(static_cast<uint16_t>(ku.y & 0xffffu)),
+                    fp16_bits_to_f32(static_cast<uint16_t>(ku.y >> 16)));
+                *reinterpret_cast<float4*>(&sm_v[g][lane * 4]) = make_float4(
+                    fp16_bits_to_f32(static_cast<uint16_t>(vu.x & 0xffffu)),
+                    fp16_bits_to_f32(static_cast<uint16_t>(vu.x >> 16)),
+                    fp16_bits_to_f32(static_cast<uint16_t>(vu.y & 0xffffu)),
+                    fp16_bits_to_f32(static_cast<uint16_t>(vu.y >> 16)));
+            }
+            __syncthreads();
+
+            for (int b = 0; b < batch; ++b) {
+                if (!sm_valid[b]) continue;
+                const float4 kv = *reinterpret_cast<const float4*>(&sm_k[b][lane * 4]);
+                float dot = fmaf(q4.x, kv.x, fmaf(q4.y, kv.y, fmaf(q4.z, kv.z, q4.w * kv.w)));
+                dot = warp_sum_f32(dot);
+                const float score   = dot * scale;
+                const float new_max = fmaxf(m_max, score);
+                const float alpha   = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
+                const float prob    = expf(score - new_max);
+                l_sum = fmaf(l_sum, alpha, prob);
+                const float4 vv = *reinterpret_cast<const float4*>(&sm_v[b][lane * 4]);
+                o_acc.x = fmaf(o_acc.x, alpha, prob * vv.x);
+                o_acc.y = fmaf(o_acc.y, alpha, prob * vv.y);
+                o_acc.z = fmaf(o_acc.z, alpha, prob * vv.z);
+                o_acc.w = fmaf(o_acc.w, alpha, prob * vv.w);
+                m_max = new_max;
+            }
+            __syncthreads();
+        }
     }
 
     *reinterpret_cast<float4*>(part_o + split_idx * kDfHeadDim + lane * 4) = o_acc;
@@ -482,7 +535,9 @@ void launch_df_draft_attn(
     constexpr int kFastSplits = 4;
     const dim3 split_block(32, kDfGqaGroup); // 256 threads
     const dim3 split_grid(kFastSplits, static_cast<unsigned>(kDfKvHeads), static_cast<unsigned>(B));
-    launch_pdl(split_grid, split_block, stream, df_window_splitk_kernel<kFastSplits>,
+    const auto split_k = d_tree_mask ? df_window_splitk_kernel<kFastSplits, true>
+                                     : df_window_splitk_kernel<kFastSplits, false>;
+    launch_pdl(split_grid, split_block, stream, split_k,
         pv, df_layer_idx, slot, pos0, d_pos0, B, d_slots, block_rows, d_q_rot, d_tree_mask, part_o, part_m, part_l);
     const dim3 merge_grid(static_cast<unsigned>(kDfHeads), static_cast<unsigned>(B));
     launch_pdl(merge_grid, kDfHeadDim, stream, df_window_merge_kernel<kFastSplits>,

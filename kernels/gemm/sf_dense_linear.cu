@@ -435,8 +435,6 @@ void swizzled_q6_k_multi_mma_kernel(Q6KMultiTarget tgt,
                                     const SfQ8_1* __restrict__ q8_act,
                                     int q8_row_stride,
                                     int cols, int M) {
-    pdl_wait();
-    pdl_launch_dependents();
     constexpr int kMCols   = 8 * MTile;
     constexpr int kStageSb = (8 / MTile >= 1) ? (8 / MTile) : 1; // 1-shot K=2048 at MTile=1 (~18 KiB smem always!)
     constexpr int kStageKb = kStageSb * 8;
@@ -492,6 +490,25 @@ void swizzled_q6_k_multi_mma_kernel(Q6KMultiTarget tgt,
         local_rt = global_rt - tgt.rt0 - tgt.rt1;
         cur_rows = tgt.s2.rows;
     }
+
+    // Overlap immutable first-superblock weight prefetch with preceding HC-up tail.
+    if (cur_ql != nullptr && num_sb > 0) {
+        const size_t tile_sb0 = static_cast<size_t>(local_rt) * num_sb;
+        if (lane == 0) asm volatile("prefetch.global.L2 [%0];" :: "l"(cur_d + tile_sb0 * 8));
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const size_t pair_idx = tile_sb0 * 8 + p;
+            if ((lane & 15) == 0)
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(cur_ql + pair_idx * 32 + lane));
+            if (lane == 0) {
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(cur_qh + pair_idx * 32));
+                if ((p & 3) == 0)
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(cur_sc + pair_idx * 8));
+            }
+        }
+    }
+    pdl_wait();
+    pdl_launch_dependents();
 
     float acc[MTile][4];
     #pragma unroll
@@ -754,6 +771,18 @@ void swizzled_q6_k_decode_kernel(Q6KMultiTarget tgt,
     if constexpr (read_ahead) {
         #pragma unroll
         for (int p = 0; p < 8; ++p) prefetched[p] = load_pair(p);
+    } else {
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const size_t i = tile_sb * 8 + p;
+            if ((lane & 15) == 0)
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(cur_ql + i * 32 + lane));
+            if (lane == 0) {
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(cur_qh + i * 32));
+                if ((p & 3) == 0)
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(cur_sc + i * 8));
+            }
+        }
     }
     pdl_wait();
     pdl_launch_dependents();
@@ -895,8 +924,13 @@ void launch_shared_pair_from_slabs(const SwizzledQ6_K& gate, const SwizzledQ6_K&
     tgt.y0 = y0;
     tgt.y1 = y1;
     tgt.rt0 = tgt.rt1 = kSharedExpertFfSize / 16;
-    const auto* slabs = reinterpret_cast<const Q6ActSlab<8>*>(scratch);
-    launch_pdl(tgt.rt0 + tgt.rt1, 256, stream, swizzled_q6_k_decode_kernel<8, 1>, tgt, slabs, rows);
+    if (rows <= 8) {
+        const auto* slabs = reinterpret_cast<const Q6ActSlab<8>*>(scratch);
+        launch_pdl(tgt.rt0 + tgt.rt1, 256, stream, swizzled_q6_k_decode_kernel<8, 1>, tgt, slabs, rows);
+    } else {
+        const auto* slabs = reinterpret_cast<const Q6ActSlab<16>*>(scratch);
+        launch_pdl(tgt.rt0 + tgt.rt1, 256, stream, swizzled_q6_k_decode_kernel<8, 2>, tgt, slabs, rows);
+    }
 }
 
 // One warp covers 16 weight rows by 64 tokens. Keep both 16-element
@@ -2274,6 +2308,17 @@ __device__ __forceinline__ void draft_planes_mma8_tile(
     const auto* w = reinterpret_cast<const uint4*>(a.w);
     const auto* sw = reinterpret_cast<const uint2*>(a.w + rows * (cols / 2));
     const int nk = cols >> 6;
+    #pragma unroll
+    for (int step = 0; step < 2; ++step) {
+        const int kb = warp + step * 4;
+        if (kb < nk) {
+            const int index = (row >> 4) * nk + kb;
+            if ((lane & 7) == 0)
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(w + index * 32 + lane));
+            if (lane == 0)
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(sw + index * 8));
+        }
+    }
     pdl_wait();
     pdl_launch_dependents();
     float acc[4] = {};

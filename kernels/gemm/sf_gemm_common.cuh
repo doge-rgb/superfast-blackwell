@@ -242,6 +242,16 @@ struct GemmWeightCache {
         return p.dtype == w.dtype && p.rows == w.rows && p.cols == w.cols ? p.packed : nullptr;
     }
 
+    // Pre-swizzled lossless MMA-order BF16 cache for hot target projections (PLE key/value, MoE routers)
+    std::unordered_map<const void*, const uint4*> bf16_swiz_map;
+
+    const uint4* find_bf16_swiz(const LinearWeight& w) const noexcept {
+        if (!w.data || w.dtype != TensorDType::BF16 || w.cols != kHiddenSize || (w.rows % 16) != 0)
+            return nullptr;
+        const auto it = bf16_swiz_map.find(w.data);
+        return (it != bf16_swiz_map.end()) ? it->second : nullptr;
+    }
+
     struct TargetBounds {
         const void* source = nullptr;
         int rows = 0;

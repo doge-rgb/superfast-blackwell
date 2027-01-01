@@ -251,8 +251,8 @@ struct Engine::Impl {
     static constexpr int kBanks = 1;
 #endif
     unsigned bank_ = 0;
-    cudaGraphExec_t                     target_graphs_[kBanks * kCaptureCount][4]{};
-    bool                                target_graph_tried_[kBanks * kCaptureCount][4]{};
+    cudaGraphExec_t                     target_graphs_[kBanks * kCaptureCount][8]{};
+    bool                                target_graph_tried_[kBanks * kCaptureCount][8]{};
     std::vector<cudaGraphExec_t>        df2_graphs_;
     std::vector<uint8_t>                df2_graph_tried_;
     std::unordered_map<uint64_t, cudaGraphExec_t> df2_fused_graphs_;
@@ -527,7 +527,7 @@ struct Engine::Impl {
         if (stream_) (void)cudaStreamSynchronize(stream_);
 
         for (int b = 0; b < kBanks * kCaptureCount; ++b) {
-            for (int f = 0; f < 4; ++f) {
+            for (int f = 0; f < 8; ++f) {
                 if (target_graphs_[b][f] != nullptr) {
                     cudaGraphExecDestroy(target_graphs_[b][f]);
                     target_graphs_[b][f] = nullptr;
@@ -634,12 +634,12 @@ struct Engine::Impl {
         cudaMemcpyAsync(gpu_buf_.d_meta, &hm, sizeof(hm), cudaMemcpyHostToDevice, stream_);
     }
 
-    cudaGraphExec_t get_or_capture_target_graph(int M, bool full_logits, bool roots = false) {
+    cudaGraphExec_t get_or_capture_target_graph(int M, bool full_logits, bool roots = false, bool all_dense = false) {
         if (!cfg_.enable_cuda_graphs) return nullptr;
         const int bucket = bucket_index(M);
         if (bucket < 0) return nullptr;
         const int bidx = kCaptureCount * bank_ + bucket;
-        const int fidx = (full_logits ? 1 : 0) | (roots ? 2 : 0);
+        const int fidx = (full_logits ? 1 : 0) | (roots ? 2 : 0) | (all_dense ? 4 : 0);
         if (target_graphs_[bidx][fidx] != nullptr) return target_graphs_[bidx][fidx];
         if (target_graph_tried_[bidx][fidx]) return nullptr;
         target_graph_tried_[bidx][fidx] = true;
@@ -652,7 +652,7 @@ struct Engine::Impl {
         }
         const cudaError_t emitted = emit_target_decode_forward(
             weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
-            M, full_logits, weights_.dflash2.loaded, stream_, roots, cfg_.scalar_order, /*capture=*/true);
+            M, full_logits, weights_.dflash2.loaded, stream_, roots, cfg_.scalar_order, /*capture=*/true, all_dense);
         const cudaError_t ce = cudaStreamEndCapture(stream_, &graph);
         if (emitted != cudaSuccess || ce != cudaSuccess || graph == nullptr) {
             if (graph) cudaGraphDestroy(graph);
@@ -746,18 +746,18 @@ struct Engine::Impl {
 #ifdef SF_DIRECT
         for (int index = 0; index < kBanks - 1; ++index) {
             Binding binding(*this, index);
-            for (int b : {4, 5, 6, 8, 48, 64}) (void)get_or_capture_target_graph(b, false);
+            for (int b : {4, 5, 6, 8, 48, 64}) (void)get_or_capture_target_graph(b, false, false, true);
             if (weights_.dflash2.loaded) (void)get_or_capture_df2_graph(draft_shape(1, kDfBlockSize, 1, true));
         }
 #else
         for (int b : {1, 2, 4, 8, 12, 16, 20, 24, 32, 48, 64}) {
-            (void)get_or_capture_target_graph(b, /*full_logits=*/false);
+            (void)get_or_capture_target_graph(b, /*full_logits=*/false, false, true);
         }
         for (int b : {1, 16, 24}) {
-            (void)get_or_capture_target_graph(b, /*full_logits=*/true);
+            (void)get_or_capture_target_graph(b, /*full_logits=*/true, false, true);
         }
         for (int b : {2, 4, 8, 16, 32, 64}) {
-            if (active_slots_ >= b || b <= 8) (void)get_or_capture_target_graph(b, false, true);
+            if (active_slots_ >= b || b <= 8) (void)get_or_capture_target_graph(b, false, true, true);
         }
         if (weights_.dflash2.loaded) {
             (void)get_or_capture_df2_graph(draft_shape(1, kDfBlockSize, 0, true));
@@ -767,14 +767,14 @@ struct Engine::Impl {
         cudaStreamSynchronize(stream_);
     }
 
-    void run_target_forward_bucket(int M_bucket, bool full_logits, bool roots = false) {
-        if (cudaGraphExec_t g = get_or_capture_target_graph(M_bucket, full_logits, roots)) {
+    void run_target_forward_bucket(int M_bucket, bool full_logits, bool roots = false, bool all_dense = false) {
+        if (cudaGraphExec_t g = get_or_capture_target_graph(M_bucket, full_logits, roots, all_dense)) {
             if (cudaGraphLaunch(g, stream_) == cudaSuccess) return;
             (void)cudaGetLastError();
         }
         emit_target_decode_forward(
             weights_, gemm_cache_, gemm_ws_, attn_pool_, gpu_buf_,
-            M_bucket, full_logits, weights_.dflash2.loaded, stream_, roots, cfg_.scalar_order);
+            M_bucket, full_logits, weights_.dflash2.loaded, stream_, roots, cfg_.scalar_order, /*capture=*/false, all_dense);
     }
 
     // On ATS the GPU would otherwise block on Linux faults for hundreds of
@@ -1275,7 +1275,8 @@ struct Engine::Impl {
             cudaMemcpyAsync(gpu_buf_.d_past_lens + st.slot_id, &gpu_buf_.h_past_pinned[st.slot_id],
                             sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
 
-            run_target_forward_bucket(M_bucket, need_logits);
+            const bool tail_all_dense = (L_0 + rem - 1) < kQsaIdxSelectionCap;
+            run_target_forward_bucket(M_bucket, need_logits, false, tail_all_dense);
 
             // Commit all `rem` prompt rows `[0 .. rem - 1]` into GDN, QSA, PLE, and DFlash2!
             kernels::launch_attn_commit_accepted(
@@ -2415,8 +2416,15 @@ struct Engine::Impl {
         // every speculative child, independently of the padded graph bucket.
         const bool independent_roots = C >= 2 && C == total_rows;
         const bool replay_root = !fuse_gdn_root(M_bucket, independent_roots);
+        bool all_dense = true;
+        for (int g = 0; g < total_rows; ++g) {
+            if (hm.positions[g] >= kQsaIdxSelectionCap) {
+                all_dense = false;
+                break;
+            }
+        }
         const auto target_start = mark();
-        run_target_forward_bucket(M_bucket, batch_needs_logits, independent_roots);
+        run_target_forward_bucket(M_bucket, batch_needs_logits, independent_roots, all_dense);
 
         // 3. If any slot uses stochastic sampling, penalties, or logprobs, run GPU Coupled Gumbel-Max!
         if (batch_needs_logits) {

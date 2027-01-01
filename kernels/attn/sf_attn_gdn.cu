@@ -285,6 +285,135 @@ __global__ void __launch_bounds__(128) gdn_tree_conv_l2_kernel(
     }
 }
 
+// Dedicated narrow single-slot/small-tree GDN Conv + L2 norm kernel (M <= 16).
+// Keeps gdn_tree_conv_l2_kernel (C=32/64 & M>16) 100% untouched while hoisting w4
+// above pdl_wait(), caching committed conv history & qkv rows in registers, and
+// double-buffering sm_sq[2][4] to cut barriers per row in half (0-ULP bitwise exact).
+template<int Rows>
+__global__ void __launch_bounds__(128) gdn_tree_conv_narrow_kernel(
+    AttnPoolDeviceView pv,
+    int gdn_layer_idx,
+    const float* __restrict__ w_conv,
+    const float* d_qkv,
+    float* __restrict__ d_qn_out,
+    float* __restrict__ d_kn_out,
+    float* __restrict__ d_v_out,
+    VerifyTreeMeta meta,
+    const uint16_t* __restrict__ w_alpha,
+    const uint16_t* __restrict__ w_beta,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    const float* d_mixed,
+    float* __restrict__ d_gate,
+    float* __restrict__ d_beta,
+    GdnVerifyRow* __restrict__ verify_rows
+) {
+    const int blk = blockIdx.x;  // 0..63
+    const int d   = threadIdx.x; // 0..127
+    const int ch  = blk * kGdnStateSize + d;
+    const int row = blockIdx.y;
+    const float4 w4 = (row == 0) ? *reinterpret_cast<const float4*>(w_conv + static_cast<size_t>(ch) * 4)
+                                 : make_float4(0.f, 0.f, 0.f, 0.f);
+    pdl_wait();
+    pdl_launch_dependents();
+    if (row >= 1) {
+        gdn_ab_verify_block(pv, gdn_layer_idx, w_alpha, w_beta, dt_bias,
+                            ssm_a, d_mixed, d_gate, d_beta, meta, row - 1);
+        return;
+    }
+
+    __shared__ float   sm_qkv[Rows][kGdnStateSize];
+    __shared__ float   sm_sq[2][4];
+    __shared__ int     sm_par[Rows];
+    __shared__ int     sm_slot[Rows];
+    __shared__ uint8_t sm_act[Rows];
+
+    const int M = min(meta.M, Rows);
+    if (d < M) {
+        int slot_m = 0, pos_m = -1, parent_m = -1, past_len_m = 0;
+        uint64_t tmask = 0ULL;
+        const bool act = resolve_tree_row(meta, pv, d, slot_m, pos_m, tmask, parent_m, past_len_m);
+        sm_act[d]  = act ? 1 : 0;
+        sm_par[d]  = act ? parent_m : -1;
+        sm_slot[d] = act ? slot_m : -1;
+        if (verify_rows && blk == 0) {
+            verify_rows[d] = {sm_slot[d], act ? (static_cast<unsigned>(tmask) & ((1u << d) - 1)) : 0u};
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int m = 0; m < Rows; ++m) {
+        if (m < M && sm_act[m]) {
+            const float x_cur = d_qkv[static_cast<size_t>(m) * kGdnConvChannels + ch];
+            sm_qkv[m][d] = x_cur;
+            if (m < pv.max_tree_nodes) {
+                pv.d_spec_gdn_qkv[(static_cast<size_t>(gdn_layer_idx) * pv.max_tree_nodes + m) * kGdnConvChannels + ch] =
+                    x_cur;
+            }
+        } else {
+            sm_qkv[m][d] = 0.0f;
+            if (m < M && m < pv.max_tree_nodes) {
+                pv.d_spec_gdn_qkv[(static_cast<size_t>(gdn_layer_idx) * pv.max_tree_nodes + m) * kGdnConvChannels + ch] =
+                    0.0f;
+            }
+        }
+    }
+
+    int cur_slot = -1;
+    float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+    int sq_buf = 0;
+    for (int m = 0; m < M; ++m) {
+        if (!sm_act[m]) {
+            if (blk < 16) {
+                d_qn_out[(static_cast<size_t>(m) * kGdnKHeads + blk) * kGdnStateSize + d] = 0.0f;
+            } else if (blk < 32) {
+                d_kn_out[(static_cast<size_t>(m) * kGdnKHeads + (blk - 16)) * kGdnStateSize + d] = 0.0f;
+            } else {
+                d_v_out[(static_cast<size_t>(m) * kGdnVHeads + (blk - 32)) * kGdnStateSize + d] = 0.0f;
+            }
+            continue;
+        }
+        const int slot_m = sm_slot[m];
+        if (slot_m != cur_slot) {
+            const float* hist = pv.d_gdn_conv +
+                (static_cast<size_t>(slot_m) * kNumGdnLayers + gdn_layer_idx) * (3 * kGdnConvChannels);
+            h0 = hist[0 * kGdnConvChannels + ch];
+            h1 = hist[1 * kGdnConvChannels + ch];
+            h2 = hist[2 * kGdnConvChannels + ch];
+            cur_slot = slot_m;
+        }
+        const float x_cur = sm_qkv[m][d];
+        const int p1 = sm_par[m];
+        const int p2 = (p1 >= 0 && p1 < M) ? sm_par[p1] : -1;
+        const int p3 = (p2 >= 0 && p2 < M) ? sm_par[p2] : -1;
+
+        const float v2 = (p1 >= 0) ? sm_qkv[p1][d] : h2;
+        const float v1 = (p2 >= 0) ? sm_qkv[p2][d] : ((p1 >= 0) ? h2 : h1);
+        const float v0 = (p3 >= 0) ? sm_qkv[p3][d] : ((p2 >= 0) ? h2 : ((p1 >= 0) ? h1 : h0));
+
+        const float conv_sum = fmaf(x_cur, w4.w, fmaf(v2, w4.z, fmaf(v1, w4.y, v0 * w4.x)));
+        float val = conv_sum / (1.0f + expf(-conv_sum));
+
+        if (blk < 32) {
+            const float sq = warp_sum_f32(val * val);
+            if ((d & 31) == 0) sm_sq[sq_buf][d >> 5] = sq;
+            __syncthreads();
+            const float ss = sm_sq[sq_buf][0] + sm_sq[sq_buf][1] + sm_sq[sq_buf][2] + sm_sq[sq_buf][3];
+            val *= rsqrtf(ss + kRmsEps);
+            sq_buf ^= 1;
+        }
+
+        if (blk < 16) {
+            d_qn_out[(static_cast<size_t>(m) * kGdnKHeads + blk) * kGdnStateSize + d] = val;
+        } else if (blk < 32) {
+            d_kn_out[(static_cast<size_t>(m) * kGdnKHeads + (blk - 16)) * kGdnStateSize + d] = val;
+        } else {
+            d_v_out[(static_cast<size_t>(m) * kGdnVHeads + (blk - 32)) * kGdnStateSize + d] = val;
+        }
+    }
+}
+
 // Each live row needs only its own self dot, in M=1 order.
 // Fork replay uses rounded FP32 updates, never products of ancestor decays.
 template<int Rows>
@@ -550,17 +679,16 @@ __global__ void __launch_bounds__(Width * 4) gdn_verify_fused_kernel(
 
 // 128-CTA (32 heads x 4 stripes) 128-byte coalesced GDN Tree-Verify kernel!
 // Matches commit_gdn_state_one's 252 GB/s warp-coalesced layout (rg=warp, lane=col_in_32),
-// saturates all 48 SMs (2.67 CTAs/SM, ~64 regs -> 8 CTAs/SM), and stays 0-ULP bitwise exact!
+// preloads the 2 MiB recurrent state for slot 0 BEFORE pdl_wait() (hiding DRAM latency
+// behind gdn_tree_conv), and stays 0-ULP bitwise exact!
 template<int Rows>
 __global__ void __launch_bounds__(128, 4) gdn_verify_coalesced_kernel(
     float* __restrict__ states, int layer, int M, bool commit_root,
-    const float* __restrict__ q, const float* __restrict__ k,
-    const float* __restrict__ v, const GdnVerifyRow* __restrict__ rows,
-    float* __restrict__ out, const float* __restrict__ gate, const float* __restrict__ beta
+    const float* q, const float* k,
+    const float* v, const GdnVerifyRow* rows,
+    float* __restrict__ out, const float* gate, const float* beta,
+    const int32_t* __restrict__ d_slots, int max_slots
 ) {
-    pdl_wait();
-    pdl_launch_dependents();
-
     __shared__ float4 keys[Rows][32];
     __shared__ float4 queries[Rows][32];
     __shared__ float4 coeff[Rows];
@@ -577,6 +705,22 @@ __global__ void __launch_bounds__(128, 4) gdn_verify_coalesced_kernel(
     const int lane = tid & 31;
     const int r0   = rg * 32;
     const int col  = cblk * 32 + lane;
+
+    // d_slots and states[slot][layer] are immutable throughout conv -> verify!
+    // Preload s[32] into registers BEFORE pdl_wait() to overlap the 60 MiB state fetch with conv.
+    const int guess_slot = d_slots ? d_slots[0] : 0;
+    float s[32];
+    bool s_preloaded = false;
+    if (guess_slot >= 0 && guess_slot < max_slots) {
+        const float* guess_state = states + (((static_cast<size_t>(guess_slot) * kNumGdnLayers + layer)
+            * kGdnVHeads + vh) * kGdnStateSize + r0) * kGdnStateSize + col;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) s[r] = guess_state[r * kGdnStateSize];
+        s_preloaded = true;
+    }
+
+    pdl_wait();
+    pdl_launch_dependents();
 
     const auto row = lane < M ? rows[lane] : GdnVerifyRow{-1, 0};
     unsigned remaining = __ballot_sync(0xffffffffu, row.slot >= 0);
@@ -614,9 +758,11 @@ __global__ void __launch_bounds__(128, 4) gdn_verify_coalesced_kernel(
         float* state = states + (((static_cast<size_t>(slot) * kNumGdnLayers + layer)
             * kGdnVHeads + vh) * kGdnStateSize + r0) * kGdnStateSize + col;
 
-        float s[32];
-        #pragma unroll
-        for (int r = 0; r < 32; ++r) s[r] = state[r * kGdnStateSize];
+        if (!(s_preloaded && slot == guess_slot)) {
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) s[r] = state[r * kGdnStateSize];
+        }
+        s_preloaded = false;
 
         bool root_written = false;
         unsigned current = 0;
@@ -1880,16 +2026,25 @@ bool launch_gdn_recurrent(
         : fused ? static_cast<GdnVerifyRow*>(pv.d_scratch_gdn_chunk) : nullptr;
 
     // 1–2. Schedule convolution and gate projections in the same grid.
-    // Single-slot narrow trees (M <= 16) reuse w_conv and committed history in 1 CTA per channel block;
-    // wider M=32..64 (e.g. Rename/Refactor copy batches) and independent roots keep parallel conv_rows=M.
+    // Single-slot narrow trees (M <= 16) use dedicated register-cached narrow conv;
+    // wider M=32..64 (e.g. Rename/Refactor copy batches) and independent roots keep gdn_tree_conv_l2_kernel untouched.
     const int conv_rows = (meta.speculative && (meta.independent_roots || meta.M > 16))
                         ? std::min(meta.M, kMaxTreeNodes) : 1;
     const dim3 grid_prepare(kGdnConvChannels / kGdnStateSize, conv_rows + (meta.M + 3) / 4);
-    launch_pdl(grid_prepare, kGdnStateSize, stream, gdn_tree_conv_l2_kernel,
-        pv, gdn_layer_idx, w.ssm_conv1d, d_qkv, d_qn, d_kn, d_v, meta,
-        static_cast<const uint16_t*>(w.ssm_alpha.data),
-        static_cast<const uint16_t*>(w.ssm_beta.data),
-        w.ssm_dt_bias, w.ssm_a, d_mixed, d_gate, d_beta, rows);
+    if (fused && conv_rows == 1) {
+        const auto conv_k = meta.M <= 8 ? gdn_tree_conv_narrow_kernel<8> : gdn_tree_conv_narrow_kernel<16>;
+        launch_pdl(grid_prepare, kGdnStateSize, stream, conv_k,
+            pv, gdn_layer_idx, w.ssm_conv1d, d_qkv, d_qn, d_kn, d_v, meta,
+            static_cast<const uint16_t*>(w.ssm_alpha.data),
+            static_cast<const uint16_t*>(w.ssm_beta.data),
+            w.ssm_dt_bias, w.ssm_a, d_mixed, d_gate, d_beta, rows);
+    } else {
+        launch_pdl(grid_prepare, kGdnStateSize, stream, gdn_tree_conv_l2_kernel,
+            pv, gdn_layer_idx, w.ssm_conv1d, d_qkv, d_qn, d_kn, d_v, meta,
+            static_cast<const uint16_t*>(w.ssm_alpha.data),
+            static_cast<const uint16_t*>(w.ssm_beta.data),
+            w.ssm_dt_bias, w.ssm_a, d_mixed, d_gate, d_beta, rows);
+    }
 
     // 3. Independent roots have no branching or state replay.
     if (roots) {
@@ -1904,7 +2059,7 @@ bool launch_gdn_recurrent(
         if (meta.M <= 8) {
             launch_pdl(4 * kGdnVHeads, 128, stream, gdn_verify_coalesced_kernel<8>,
                 pv.d_gdn_state, gdn_layer_idx, meta.M, meta.commit_gdn_root, d_qn, d_kn, d_v,
-                rows, d_y_out, d_gate, d_beta);
+                rows, d_y_out, d_gate, d_beta, meta.d_slots, pv.max_slots);
             auto* slabs8 = static_cast<gemm_internal::Q6ActSlab<8>*>(d_q6_slabs);
             launch_pdl(dim3(kGdnVHeads, slabs8 ? 8 : meta.M), 128, stream, gdn_verify_norm_q6_kernel<8>,
                 rows, d_z, w.ssm_norm, d_y_out, meta.M, slabs8);
@@ -1912,7 +2067,7 @@ bool launch_gdn_recurrent(
         } else {
             launch_pdl(4 * kGdnVHeads, 128, stream, gdn_verify_coalesced_kernel<16>,
                 pv.d_gdn_state, gdn_layer_idx, meta.M, meta.commit_gdn_root, d_qn, d_kn, d_v,
-                rows, d_y_out, d_gate, d_beta);
+                rows, d_y_out, d_gate, d_beta, meta.d_slots, pv.max_slots);
             auto* slabs16 = static_cast<gemm_internal::Q6ActSlab<16>*>(d_q6_slabs);
             launch_pdl(dim3(kGdnVHeads, slabs16 ? 16 : meta.M), 128, stream, gdn_verify_norm_q6_kernel<16>,
                 rows, d_z, w.ssm_norm, d_y_out, meta.M, slabs16);

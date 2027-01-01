@@ -1578,6 +1578,100 @@ void run_suite_qsa_for_precision(KvPrecision prec, const char* prec_name, float 
         attn_slot_reset(pool, 2, stream);
     }
 
+    // Verify all_dense=true matches all_dense=false bitwise right up to pos=2050
+    // (n_kv=2051) and leaves committed Block-4 indexer state identical across 2050->2051->2052.
+    {
+        constexpr int kEdgePrefill = 2048;
+        constexpr int kDenseRows   = 3; // pos 2048, 2049, 2050 (all < 2051)
+        constexpr int kSparseRows  = 2; // pos 2051, 2052 (crossing 2051!)
+        auto* d_dpos  = dev_alloc_copy(std::vector<int32_t>{2048, 2049, 2050});
+        auto* d_dpar  = dev_alloc_copy(std::vector<int32_t>{-1, 0, 1});
+        auto* d_dmask = dev_alloc_copy(std::vector<uint64_t>{1ULL, 3ULL, 7ULL});
+        auto* d_dact  = dev_alloc_copy(std::vector<uint8_t>{1u, 1u, 1u});
+        auto* d_acc3  = dev_alloc_copy(std::vector<int32_t>{0, 1, 2});
+        auto* d_spos  = dev_alloc_copy(std::vector<int32_t>{2051, 2052});
+        auto* d_spar  = dev_alloc_copy(std::vector<int32_t>{-1, 0});
+        auto* d_smask = dev_alloc_copy(std::vector<uint64_t>{1ULL, 3ULL});
+        auto* d_sact  = dev_alloc_copy(std::vector<uint8_t>{1u, 1u});
+
+        std::vector<float> pass_out[2];
+        std::vector<float> pass_tail[2];
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool use_dense_fast = (pass == 1);
+            attn_slot_reset(pool, 2, stream);
+            launch_qsa_prefill(qw, 0, pool, 2, 0, kEdgePrefill, d_x, nullptr, d_k, d_v, nullptr, stream);
+            // Poison indexer scratch to prove dense_fast never reads stale sel_cnt/q_idx!
+            CUDA_CHECK(cudaMemsetAsync(pool->view.d_scratch_q_idx, 0x7f,
+                                       kDenseRows * kQsaIdxHeads * kQsaIdxKeyDim * sizeof(float), stream));
+            CUDA_CHECK(cudaMemsetAsync(pool->view.d_scratch_sel_cnt, 0x55,
+                                       kDenseRows * sizeof(int32_t), stream));
+            VerifyTreeMeta dm{};
+            dm.M = kDenseRows;
+            dm.slot = 2;
+            dm.d_pos = d_dpos;
+            dm.d_parent_idx = d_dpar;
+            dm.d_tree_mask = d_dmask;
+            dm.d_active_row = d_dact;
+            dm.speculative = true;
+            launch_qsa_attention(qw, 0, pool,
+                                 d_x  + kEdgePrefill * kHiddenSize,
+                                 d_qf + kEdgePrefill * kQsaQFullDim,
+                                 d_k  + kEdgePrefill * kQsaKvDim,
+                                 d_v  + kEdgePrefill * kQsaKvDim,
+                                 d_out, dm, stream, use_dense_fast);
+            launch_attn_commit_accepted(pool, 2, kEdgePrefill, d_acc3, nullptr, kDenseRows, stream);
+
+            // Snapshot committed 3-slot Block-4 indexer tail right at pos=2050!
+            pass_tail[pass].resize(3 * kQsaIdxKeyDim);
+            const float* slot2_tail = pool->view.d_idx_tail +
+                ((static_cast<size_t>(2) * kNumQsaLayers + 0) * 3) * kQsaIdxKeyDim;
+            CUDA_CHECK(cudaMemcpyAsync(pass_tail[pass].data(), slot2_tail,
+                                       pass_tail[pass].size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+
+            VerifyTreeMeta sm{};
+            sm.M = kSparseRows;
+            sm.slot = 2;
+            sm.d_pos = d_spos;
+            sm.d_parent_idx = d_spar;
+            sm.d_tree_mask = d_smask;
+            sm.d_active_row = d_sact;
+            sm.speculative = true;
+            const int sp_off = kEdgePrefill + kDenseRows;
+            launch_qsa_attention(qw, 0, pool,
+                                 d_x  + sp_off * kHiddenSize,
+                                 d_qf + sp_off * kQsaQFullDim,
+                                 d_k  + sp_off * kQsaKvDim,
+                                 d_v  + sp_off * kQsaKvDim,
+                                 d_out + kDenseRows * kQsaOutInDim, sm, stream, /*all_dense=*/false);
+
+            pass_out[pass].resize((kDenseRows + kSparseRows) * kQsaOutInDim);
+            CUDA_CHECK(cudaMemcpyAsync(pass_out[pass].data(), d_out,
+                                       pass_out[pass].size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+        if (std::memcmp(pass_tail[0].data(), pass_tail[1].data(), pass_tail[0].size() * sizeof(float)) != 0) {
+            std::fprintf(stderr, "FAIL: QSA %s all_dense committed d_idx_tail mismatch at 2050\n", prec_name);
+            std::exit(1);
+        }
+        for (size_t i = 0; i < pass_out[0].size(); ++i) {
+            if (!std::isfinite(pass_out[0][i]) ||
+                std::memcmp(&pass_out[0][i], &pass_out[1][i], sizeof(float)) != 0) {
+                std::fprintf(stderr, "FAIL: QSA %s all_dense 2048->2052 transition mismatch at %zu\n", prec_name, i);
+                std::exit(1);
+            }
+        }
+        CUDA_CHECK(cudaFree(d_dpos));
+        CUDA_CHECK(cudaFree(d_dpar));
+        CUDA_CHECK(cudaFree(d_dmask));
+        CUDA_CHECK(cudaFree(d_dact));
+        CUDA_CHECK(cudaFree(d_acc3));
+        CUDA_CHECK(cudaFree(d_spos));
+        CUDA_CHECK(cudaFree(d_spar));
+        CUDA_CHECK(cudaFree(d_smask));
+        CUDA_CHECK(cudaFree(d_sact));
+        attn_slot_reset(pool, 2, stream);
+    }
+
     // 3b. Long-Context (`past_len = 2350 > 2051`, `2350 % 4 = 2`!) Multi-Branch Speculative Tree `M = 16`
     //     in `M = 24` Static Bucket (crossing 4-cell Indexer block boundaries `2351` & `2355` along sibling branches!)
     //     + O(1) Partial-Accept Rollback `{0, 2, 5, 9, 13}` + Post-Rollback `M = 1` Decode!

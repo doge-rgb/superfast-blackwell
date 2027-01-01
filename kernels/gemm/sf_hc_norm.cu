@@ -1313,8 +1313,8 @@ struct alignas(16) HcWeightStrip {
 
 // Split each 1024-column K slice across four warps. The FP32
 // reductions retain the same order for every compatible request shape.
-template<int MTile, bool StageCodes, bool Cached = false>
-__global__ __launch_bounds__(128, MTile == 1 ? 3 : 2)
+template<int MTile, bool StageCodes, bool Cached = false, bool FullUpPrefetch = false>
+__global__ __launch_bounds__(128, MTile == 1 || !StageCodes ? 3 : 2)
 void hc8_down_tc_splitk8_kernel(const int8_t* __restrict__ down_codes,
                                 const uint16_t* __restrict__ down_scales,
                                 int srow,
@@ -1351,7 +1351,15 @@ void hc8_down_tc_splitk8_kernel(const int8_t* __restrict__ down_codes,
     const int r0 = r_cta + g;
     const int r1 = r0 + 8;
     const auto* weights = down_codes + r_cta * kHcDim + k_warp;
+    const uint16_t* s0 = down_scales + static_cast<size_t>(r0) * srow + (k_warp >> 5);
+    const uint16_t* s1 = down_scales + static_cast<size_t>(r1) * srow + (k_warp >> 5);
     auto* strip = smem.tile.codes + (StageCodes ? warp_k : 0);
+    if constexpr (!Cached) {
+        if (c == 0) {
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(s0));
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(s1));
+        }
+    }
     if constexpr (StageCodes) {
         strip->template stage<kHcDim>(weights, lane);
         pdl_wait();
@@ -1364,20 +1372,23 @@ void hc8_down_tc_splitk8_kernel(const int8_t* __restrict__ down_codes,
         cp_async_commit();
         cp_async_wait<0>();
     } else {
+        if constexpr (!Cached) {
+            // One 128-byte L2 prefetch per lane covers the entire [16, 256] strip.
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(weights + (lane >> 1) * kHcDim + (lane & 1) * 128));
+        }
         pdl_wait();
-        // With multiple token tiles, codes are reused through L2.
+        // Use cp_async16_cg after pdl_wait() so ptxas cannot hoist const __restrict__
+        // activation loads above ACQBULK (and avoids register staging of 16 uint4s).
         #pragma unroll
         for (int mc = 0; mc < kMCols; ++mc) {
-            const int m = m_base + mc;
-            const uint4 value = m < M ? *reinterpret_cast<const uint4*>(
-                xn_f16x2 + m * kHalfCols + kp_cta + tid * 4) : make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4*>(&smem.tile.x_f16x2[mc][tid * 4]) = value;
+            const int m = min(m_base + mc, M - 1);
+            cp_async16_cg(&smem.tile.x_f16x2[mc][tid * 4],
+                          xn_f16x2 + m * kHalfCols + kp_cta + tid * 4);
         }
+        cp_async_commit();
+        cp_async_wait<0>();
     }
     __syncthreads();
-
-    const uint16_t* s0 = down_scales + static_cast<size_t>(r0) * srow   + (k_warp >> 5);
-    const uint16_t* s1 = down_scales + static_cast<size_t>(r1) * srow   + (k_warp >> 5);
 
     float acc[MTile][4];
     #pragma unroll
@@ -1417,8 +1428,10 @@ void hc8_down_tc_splitk8_kernel(const int8_t* __restrict__ down_codes,
         }
     }
     // With eight or fewer rows, defer the last quarter of the up weights
-    // to the low-rank reduction. Wider tiles fetch all four streams here.
-    if (StageCodes && up_codes && blockIdx.y == 0 && (MTile != 1 || blockIdx.z < 6)) {
+    // to hc_pack_lo_kernel only when that kernel runs. Fused-up skips it,
+    // so FullUpPrefetch covers all 8 slices directly here.
+    if ((StageCodes || FullUpPrefetch) && up_codes && blockIdx.y == 0 &&
+        (FullUpPrefetch || MTile != 1 || blockIdx.z < 6)) {
         const int i = (blockIdx.z * 16 + blockIdx.x) * 128 + tid;
         asm volatile("prefetch.global.L2 [%0];" :: "l"(up_codes + i * 128));
     }
@@ -1682,7 +1695,15 @@ void hc_up_tile(const int8_t* __restrict__ up_codes, const uint16_t* __restrict_
     const int r0 = stream_c * kHiddenSize + d_base + g;
     const int r1 = r0 + 8;
     const auto* weights = up_codes + (r0 - g) * kHcLowRank;
+    const uint16_t* s0 = up_scales + static_cast<size_t>(r0) * srow;
+    const uint16_t* s1 = up_scales + static_cast<size_t>(r1) * srow;
     auto* strip = smem.tile.codes + (StageCodes ? warp : 0);
+    if constexpr (!Cached) {
+        if (c == 0) {
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(s0));
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(s1));
+        }
+    }
     if constexpr (FuseLo) {
         static_assert(StageCodes && !Cached && ReusePacked && MTile <= 2);
         // Eight warps share the split-K reduction across two 16-channel
@@ -1727,9 +1748,6 @@ void hc_up_tile(const int8_t* __restrict__ up_codes, const uint16_t* __restrict_
         if (tid < kMCols) smem_lo_scale[tid] = m_base + tid < M ? lo_scale[m_base + tid] : 0.0f;
     }
     __syncthreads();
-
-    const uint16_t* s0 = up_scales + static_cast<size_t>(r0) * srow;
-    const uint16_t* s1 = up_scales + static_cast<size_t>(r1) * srow;
 
     float acc[MTile][4];
     #pragma unroll
@@ -2211,13 +2229,16 @@ bool launch_hc_read(const HcWeights& hc, float* d_R_inout,
         if (use_splitk_down) {
             if (cur_m <= 8) {
                 dim3 down_grid(kHcLowRank / 16, 1, 8); // 128 CTAs across 48 SMs!
-                launch_pdl(down_grid, 128, stream, hc8_down_tc_splitk8_kernel<1, true>,
+                const auto down = narrow_fused_up ? hc8_down_tc_splitk8_kernel<1, true, false, true>
+                                                  : hc8_down_tc_splitk8_kernel<1, true>;
+                launch_pdl(down_grid, 128, stream, down,
                     static_cast<const int8_t*>(hc.down_hc8.data), hc.down_hc8.hc8_scale, hc.down_hc8.srow,
                     d_xn_f16, ws.f16_row_scale, ws.hc_lo, cur_m,
                     static_cast<const int8_t*>(hc.up_hc8.data));
             } else {
                 dim3 down_grid(kHcLowRank / 16, (cur_m + 15) / 16, 8); // 128..1024 CTAs across 48 SMs!
                 const auto down = down_cache ? hc8_down_tc_splitk8_kernel<2, false, true>
+                                : narrow_fused_up ? hc8_down_tc_splitk8_kernel<2, false, false, true>
                                 : cur_m <= 32 ? hc8_down_tc_splitk8_kernel<2, true>
                                               : hc8_down_tc_splitk8_kernel<2, false>;
                 launch_pdl(down_grid, 128, stream, down,

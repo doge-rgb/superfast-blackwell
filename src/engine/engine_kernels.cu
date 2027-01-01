@@ -352,7 +352,8 @@ cudaError_t emit_target_decode_forward(
     cudaStream_t stream,
     bool independent_roots,
     bool scalar_order,
-    bool capture
+    bool capture,
+    bool all_dense
 ) {
     const bool use_int8 = packed_dense(1);
     kernels::PdlScope pdl(capture);
@@ -400,7 +401,7 @@ cudaError_t emit_target_decode_forward(
                 buf.d_ple_hist,
                 buf.d_ple_norm_out,
                 M, gemm_ws, stream,
-                buf.d_meta->active_row, scalar_order);
+                buf.d_meta->active_row, scalar_order, gemm_cache);
         }
 
         // Check if this layer's `hc_attn` read output `mixed [M, 2048]` is one of DFlash2's 5 taps ({20,24,28,32,36})
@@ -451,7 +452,7 @@ cudaError_t emit_target_decode_forward(
             kernels::launch_qsa_attention(
                 lw.qsa, qsa_ord++, attn_pool,
                 buf.d_mixed, buf.d_qkv_or_qfull, buf.d_qsa_k, buf.d_qsa_v,
-                buf.d_z_or_gated, tree_meta, stream);
+                buf.d_z_or_gated, tree_meta, stream, all_dense);
 
             kernels::launch_linear(
                 lw.qsa.attn_output, buf.d_z_or_gated, buf.d_block_out,

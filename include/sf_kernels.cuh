@@ -76,7 +76,8 @@ void launch_ple_layer1(const PleLayerWeights& ple, const int32_t* d_token_ids, c
                        const int32_t* d_parent_idx, const int32_t* d_seq_slots,
                        float* d_R_inout, const float* d_ple_hist, float* d_ple_norm_out,
                        int M, void* workspace, cudaStream_t stream,
-                       const uint8_t* d_active_row = nullptr, bool scalar_order = false);
+                       const uint8_t* d_active_row = nullptr, bool scalar_order = false,
+                       const GemmWeightCache* cache = nullptr);
 
 // Commit accepted path's normalized PLE vectors `d_ple_norm_out[accepted_indices[0..n_acc-1]]` into `d_ple_hist[slot]`
 // (`d_n_accepted` is a device int32 pointer so commit is 100% CUDA-Graph / zero-sync compatible; if `n_accepted_host >= 0`, uses host count)
@@ -316,7 +317,8 @@ void launch_gdn_prefill(const GdnLayerWeights& w, int gdn_layer_idx, AttnStatePo
 //      respecting `VerifyTreeMeta` causal/tree mask + output `attn * sigmoid(gate)` -> writes `d_gated_out [M, 4096]` FP32!
 void launch_qsa_attention(const QsaLayerWeights& w, int qsa_layer_idx, AttnStatePool* pool,
                           const float* d_mixed, const float* d_q_full, const float* d_k, const float* d_v,
-                          float* d_gated_out, const VerifyTreeMeta& meta, cudaStream_t stream);
+                          float* d_gated_out, const VerifyTreeMeta& meta, cudaStream_t stream,
+                          bool all_dense = false);
 
 // High-throughput Prefill QSA Chunk (`M` contiguous tokens of `slot` starting at `pos0`, Tensor Core Flash-Attention + Indexer pool)
 // A null d_gated_out updates only the paged KV and indexer state. d_q_full may then be null.

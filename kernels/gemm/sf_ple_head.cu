@@ -49,6 +49,19 @@ __device__ __forceinline__ int ple_get_parent(int m_abs, const int32_t* d_parent
     return m_abs - 1;
 }
 
+__device__ __forceinline__ uint4 ple_pack_bf16_hilo(float4 v) {
+    const __nv_bfloat162 hi0 = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 hi1 = __floats2bfloat162_rn(v.z, v.w);
+    const float2 f0 = __bfloat1622float2(hi0);
+    const float2 f1 = __bfloat1622float2(hi1);
+    const __nv_bfloat162 lo0 = __floats2bfloat162_rn(v.x - f0.x, v.y - f0.y);
+    const __nv_bfloat162 lo1 = __floats2bfloat162_rn(v.z - f1.x, v.w - f1.y);
+    return make_uint4(*reinterpret_cast<const uint32_t*>(&lo0),
+                      *reinterpret_cast<const uint32_t*>(&lo1),
+                      *reinterpret_cast<const uint32_t*>(&hi0),
+                      *reinterpret_cast<const uint32_t*>(&hi1));
+}
+
 // Grid: cur_m, Block: 256 threads (16 heads * 16 threads/head; each thread decodes 4 blocks * 2 split-16 values = 8 floats!)
 __global__ __launch_bounds__(256)
 void ple_ngram_gather_iq4nl_kernel(const uint8_t* __restrict__ table_iq4nl,
@@ -59,6 +72,7 @@ void ple_ngram_gather_iq4nl_kernel(const uint8_t* __restrict__ table_iq4nl,
                                    const int32_t* __restrict__ d_seq_slots,
                                    const uint8_t* __restrict__ d_active_row,
                                    float* __restrict__ out_emb,
+                                   uint4* __restrict__ out_bf16_x,
                                    int m_offset, int cur_m) {
     pdl_wait();
     pdl_launch_dependents();
@@ -69,60 +83,175 @@ void ple_ngram_gather_iq4nl_kernel(const uint8_t* __restrict__ table_iq4nl,
     const int head  = tid >> 4; // 0..15
     const int j     = tid & 15; // 0..15
 
+    __shared__ float sm_emb[kHiddenSize];
     float* dst_row = out_emb + static_cast<size_t>(ml) * kHiddenSize;
-    if (d_active_row != nullptr && d_active_row[m_abs] == 0) {
-        for (int i = tid; i < kHiddenSize; i += 256) dst_row[i] = 0.0f;
-        return;
+
+    const bool inactive = (d_active_row != nullptr && d_active_row[m_abs] == 0);
+    if (inactive) {
+        if (!out_bf16_x) {
+            for (int i = tid; i < kHiddenSize; i += 256) dst_row[i] = 0.0f;
+            return;
+        }
+        *reinterpret_cast<float4*>(sm_emb + tid * 8)     = make_float4(0.f, 0.f, 0.f, 0.f);
+        *reinterpret_cast<float4*>(sm_emb + tid * 8 + 4) = make_float4(0.f, 0.f, 0.f, 0.f);
+    } else {
+        int32_t c0 = d_token_ids[m_abs];
+        if (c0 < 0 || c0 >= kVocabSize) c0 = 0;
+
+        int32_t prev1 = -1, prev2 = -1;
+        if (d_prev2_ids != nullptr) {
+            prev1 = d_prev2_ids[m_abs * 2 + 1]; // newest predecessor (t - 1)
+            prev2 = d_prev2_ids[m_abs * 2 + 0]; // older predecessor  (t - 2)
+        } else {
+            const int p1 = ple_get_parent(m_abs, d_parent_idx, d_seq_slots);
+            if (p1 >= 0) {
+                prev1 = d_token_ids[p1];
+                const int p2 = ple_get_parent(p1, d_parent_idx, d_seq_slots);
+                if (p2 >= 0) prev2 = d_token_ids[p2];
+            }
+        }
+
+        // Exact Basalt ngram.cpp:94 EOS boundary cut rule: cut sets ctx[s] = kPleEosTokenId (248044), NEVER -1!
+        bool cut = false;
+        int32_t c1 = prev1;
+        if (cut || c1 < 0 || c1 >= kVocabSize || c1 == kPleEosTokenId) {
+            cut = true;
+            c1  = kPleEosTokenId;
+        }
+        int32_t c2 = prev2;
+        if (cut || c2 < 0 || c2 >= kVocabSize || c2 == kPleEosTokenId) {
+            cut = true;
+            c2  = kPleEosTokenId;
+        }
+
+        uint64_t mixed = (static_cast<uint64_t>(static_cast<uint32_t>(c0)) * kDevPleMult[0])
+                       ^ (static_cast<uint64_t>(static_cast<uint32_t>(c1)) * kDevPleMult[1]);
+        if (head >= kPleHeadsPerNgram) {
+            mixed ^= (static_cast<uint64_t>(static_cast<uint32_t>(c2)) * kDevPleMult[2]);
+        }
+        uint64_t row_idx = (mixed % kDevPleVocab[head]) + kDevPleOff[head];
+        if (row_idx >= table_rows) row_idx %= table_rows;
+
+        const uint8_t* row_bytes = table_iq4nl + row_idx * kPleRowBytes; // 72 B = 4 x 18B BlockIq4Nl
+        float* head_dst = out_bf16_x ? (sm_emb + head * kPleHeadDim) : (dst_row + head * kPleHeadDim);
+
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const uint8_t* bp = row_bytes + b * sizeof(BlockIq4Nl);
+            const uint16_t d_bits = *reinterpret_cast<const uint16_t*>(bp);
+            const float d = fp16_bits_to_f32(d_bits);
+            const uint8_t qb = bp[2 + j];
+            head_dst[b * 32 + j]      = d * static_cast<float>(kIq4NlLut[qb & 0x0Fu]);
+            head_dst[b * 32 + 16 + j] = d * static_cast<float>(kIq4NlLut[qb >> 4]);
+        }
+        if (!out_bf16_x) return;
     }
 
-    int32_t c0 = d_token_ids[m_abs];
-    if (c0 < 0 || c0 >= kVocabSize) c0 = 0;
+    __syncthreads();
+    const float4 v0 = *reinterpret_cast<const float4*>(sm_emb + tid * 8);
+    const float4 v1 = *reinterpret_cast<const float4*>(sm_emb + tid * 8 + 4);
+    *reinterpret_cast<float4*>(dst_row + tid * 8)     = v0;
+    *reinterpret_cast<float4*>(dst_row + tid * 8 + 4) = v1;
 
-    int32_t prev1 = -1, prev2 = -1;
-    if (d_prev2_ids != nullptr) {
-        prev1 = d_prev2_ids[m_abs * 2 + 1]; // newest predecessor (t - 1)
-        prev2 = d_prev2_ids[m_abs * 2 + 0]; // older predecessor  (t - 2)
-    } else {
-        const int p1 = ple_get_parent(m_abs, d_parent_idx, d_seq_slots);
-        if (p1 >= 0) {
-            prev1 = d_token_ids[p1];
-            const int p2 = ple_get_parent(p1, d_parent_idx, d_seq_slots);
-            if (p2 >= 0) prev2 = d_token_ids[p2];
+    const uint4 p0 = ple_pack_bf16_hilo(v0);
+    const uint4 p1 = ple_pack_bf16_hilo(v1);
+    const int mt = ml >> 3;
+    const int g0 = ml & 7;
+    const int kb = tid >> 1;
+    const int c0 = (tid & 1) * 2;
+    const int g_end = (ml == cur_m - 1) ? 8 : (g0 + 1);
+    for (int g = g0; g < g_end; ++g) {
+        out_bf16_x[(mt * (kHiddenSize / 16) + kb) * 32 + g * 4 + c0]     = p0;
+        out_bf16_x[(mt * (kHiddenSize / 16) + kb) * 32 + g * 4 + c0 + 1] = p1;
+    }
+}
+
+// Fused swizzled BF16 PLE Key [8192, 2048] + Value [2048, 2048] projection (0-ULP identical to bf16_mma_hilo_kernel<1,1>).
+// 160 CTAs x 4 warps = 640 warps; shares pre-packed hi/lo BF16 activation fragments in SMEM across 4 warps.
+template<int MT>
+__global__ __launch_bounds__(128)
+void ple_bf16_kv_swiz_kernel(const uint4* __restrict__ w_key,
+                             const uint4* __restrict__ w_val,
+                             const uint4* packed_x,
+                             float* __restrict__ y_key,
+                             float* __restrict__ y_val,
+                             int M) {
+    static_assert(MT == 1 || MT == 2);
+    constexpr int kKeyTiles = kHcDim / 16;      // 512
+    constexpr int kValTiles = kHiddenSize / 16; // 128
+    constexpr int kKSteps   = kHiddenSize / 16; // 128
+    constexpr int kChunk    = MT == 1 ? 32 : 16;
+
+    __shared__ __align__(16) uint4 sm_x[MT][kChunk][32];
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int c    = lane & 3;
+
+    const int rt = static_cast<int>(blockIdx.x) * 4 + warp;
+    const bool is_key = rt < kKeyTiles;
+    const int local_rt = is_key ? rt : (rt - kKeyTiles);
+    const uint4* w_ptr = is_key ? w_key : w_val;
+    float* y_ptr       = is_key ? y_key : y_val;
+    const int out_rows = is_key ? kHcDim : kHiddenSize;
+
+    // Overlap immutable weight L2 prefetch with ple_ngram_gather_iq4nl_kernel.
+    if (rt < kKeyTiles + kValTiles) {
+        const size_t base_tile = static_cast<size_t>(local_rt) * kKSteps;
+        #pragma unroll
+        for (int kb = 0; kb < 8; ++kb) {
+            if ((lane & 7) == 0)
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(w_ptr + (base_tile + kb) * 32 + lane));
         }
     }
+    pdl_wait();
+    pdl_launch_dependents();
 
-    // Exact Basalt ngram.cpp:94 EOS boundary cut rule: cut sets ctx[s] = kPleEosTokenId (248044), NEVER -1!
-    bool cut = false;
-    int32_t c1 = prev1;
-    if (cut || c1 < 0 || c1 >= kVocabSize || c1 == kPleEosTokenId) {
-        cut = true;
-        c1  = kPleEosTokenId;
+    float acc[MT][4] = {};
+    for (int base = 0; base < kKSteps; base += kChunk) {
+        #pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            #pragma unroll
+            for (int i = warp; i < kChunk; i += 4) {
+                cp_async16_cg(&sm_x[mt][i][lane],
+                              packed_x + (mt * kKSteps + base + i) * 32 + lane);
+            }
+        }
+        cp_async_commit();
+        cp_async_wait<0>();
+        __syncthreads();
+
+        if (rt < kKeyTiles + kValTiles) {
+            const size_t base_tile = static_cast<size_t>(local_rt) * kKSteps + base;
+            #pragma unroll 4
+            for (int i = 0; i < kChunk; ++i) {
+                const uint4 a = ld_cs_v4(w_ptr + (base_tile + i) * 32 + lane);
+                #pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const uint4 b = sm_x[mt][i][lane];
+                    mma_bf16_m16n8k16(acc[mt], a.x, a.y, a.z, a.w, b.x, b.y);
+                    mma_bf16_m16n8k16(acc[mt], a.x, a.y, a.z, a.w, b.z, b.w);
+                }
+            }
+        }
+        __syncthreads();
     }
-    int32_t c2 = prev2;
-    if (cut || c2 < 0 || c2 >= kVocabSize || c2 == kPleEosTokenId) {
-        cut = true;
-        c2  = kPleEosTokenId;
-    }
 
-    uint64_t mixed = (static_cast<uint64_t>(static_cast<uint32_t>(c0)) * kDevPleMult[0])
-                   ^ (static_cast<uint64_t>(static_cast<uint32_t>(c1)) * kDevPleMult[1]);
-    if (head >= kPleHeadsPerNgram) {
-        mixed ^= (static_cast<uint64_t>(static_cast<uint32_t>(c2)) * kDevPleMult[2]);
-    }
-    uint64_t row_idx = (mixed % kDevPleVocab[head]) + kDevPleOff[head];
-    if (row_idx >= table_rows) row_idx %= table_rows;
-
-    const uint8_t* row_bytes = table_iq4nl + row_idx * kPleRowBytes; // 72 B = 4 x 18B BlockIq4Nl
-    float* head_out = dst_row + head * kPleHeadDim;
-
-    #pragma unroll
-    for (int b = 0; b < 4; ++b) {
-        const uint8_t* bp = row_bytes + b * sizeof(BlockIq4Nl);
-        const uint16_t d_bits = *reinterpret_cast<const uint16_t*>(bp);
-        const float d = fp16_bits_to_f32(d_bits);
-        const uint8_t qb = bp[2 + j];
-        head_out[b * 32 + j]      = d * static_cast<float>(kIq4NlLut[qb & 0x0Fu]);
-        head_out[b * 32 + 16 + j] = d * static_cast<float>(kIq4NlLut[qb >> 4]);
+    if (rt < kKeyTiles + kValTiles) {
+        const int r0 = local_rt * 16 + g;
+        #pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int m = mt * 8 + c * 2 + i;
+                if (m < M) {
+                    y_ptr[static_cast<size_t>(m) * out_rows + r0]     = acc[mt][i];
+                    y_ptr[static_cast<size_t>(m) * out_rows + r0 + 8] = acc[mt][i + 2];
+                }
+            }
+        }
     }
 }
 
@@ -1825,7 +1954,8 @@ void launch_ple_layer1(const PleLayerWeights& ple, const int32_t* d_token_ids, c
                        const int32_t* d_parent_idx, const int32_t* d_seq_slots,
                        float* d_R_inout, const float* d_ple_hist, float* d_ple_norm_out,
                        int M, void* workspace, cudaStream_t stream,
-                       const uint8_t* d_active_row, bool scalar_order) {
+                       const uint8_t* d_active_row, bool scalar_order,
+                       const GemmWeightCache* cache) {
     using namespace gemm_internal;
     if (M <= 0 || !ple.table_iq4nl || !d_token_ids || !d_R_inout || !workspace) return;
 
@@ -1834,14 +1964,27 @@ void launch_ple_layer1(const PleLayerWeights& ple, const int32_t* d_token_ids, c
     for (int m0 = 0; m0 < M; m0 += kWorkspaceChunkM) {
         const int cur_m = (M - m0 < kWorkspaceChunkM) ? (M - m0) : kWorkspaceChunkM;
 
+        const uint4* swiz_key = (d_active_row && !scalar_order && cur_m <= 16 && cache &&
+                                 ple.ple_key.rows == kHcDim && ple.ple_key.cols == kHiddenSize)
+                              ? cache->find_bf16_swiz(ple.ple_key) : nullptr;
+        const uint4* swiz_val = (swiz_key && ple.ple_value.rows == kHiddenSize && ple.ple_value.cols == kHiddenSize)
+                              ? cache->find_bf16_swiz(ple.ple_value) : nullptr;
+        uint4* packed_bf16_x = (swiz_key && swiz_val) ? reinterpret_cast<uint4*>(ws.f16_act) : nullptr;
+
         // 1. Device-side 16-head 3-gram hash + zero-copy IQ4_NL gather -> ws.ple_emb [cur_m, 2048]
+        //    (plus single-pass hi/lo BF16 activation pack when swizzled PLE weights are cached!)
         launch_pdl(cur_m, 256, stream, ple_ngram_gather_iq4nl_kernel,
             ple.table_iq4nl, ple.table_rows, d_token_ids, d_prev2_ids,
-            d_parent_idx, d_seq_slots, d_active_row, ws.ple_emb, m0, cur_m);
+            d_parent_idx, d_seq_slots, d_active_row, ws.ple_emb, packed_bf16_x, m0, cur_m);
 
         // 2. BF16 Key [cur_m, 8192] (in ws.hc_xn) and Value [cur_m, 2048] (in ws.ple_val) projections
         // Keep the key/value reduction order fixed across decode graph sizes.
-        if (d_active_row && ple.ple_key.data && ple.ple_value.data &&
+        if (packed_bf16_x) {
+            constexpr int kTotalTiles = (kHcDim + kHiddenSize) / 16; // 640 tiles = 160 4-warp CTAs!
+            const auto kernel = cur_m <= 8 ? ple_bf16_kv_swiz_kernel<1> : ple_bf16_kv_swiz_kernel<2>;
+            launch_pdl(kTotalTiles / 4, 128, stream, kernel,
+                swiz_key, swiz_val, packed_bf16_x, ws.hc_xn, ws.ple_val, cur_m);
+        } else if (d_active_row && ple.ple_key.data && ple.ple_value.data &&
             ple.ple_key.dtype == TensorDType::BF16 && ple.ple_value.dtype == TensorDType::BF16) {
             launch_bf16_linear(ple.ple_key, ws.ple_emb, ws.hc_xn, cur_m, stream, scalar_order ? 1 : 8);
             launch_bf16_linear(ple.ple_value, ws.ple_emb, ws.ple_val, cur_m, stream, scalar_order ? 1 : 8);

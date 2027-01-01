@@ -1,0 +1,1019 @@
+{
+  "arch": "sm_121a",
+  "abi": 8,
+  "image_sha256": "c64f26a079e8c765628d525533713928272176eaaf3a2005f4cc95788240724b",
+  "image_bytes": 4015616,
+  "entries": 317,
+  "arguments": 2453,
+  "resources": {
+    "df_window_merge_kernel<4>": {
+      "regs": 32,
+      "smem": 0,
+      "size": 4224
+    },
+    "df_window_splitk_kernel<4,false>": {
+      "regs": 47,
+      "smem": 17408,
+      "size": 6656
+    },
+    "df_window_splitk_kernel<4,true>": {
+      "regs": 40,
+      "smem": 9224,
+      "size": 7424
+    },
+    "df_qk_prepare_kernel": {
+      "regs": 22,
+      "smem": 1552,
+      "size": 3968
+    },
+    "df_kv_commit5_kernel": {
+      "regs": 21,
+      "smem": 1552,
+      "size": 3072
+    },
+    "df_kv_commit_kernel": {
+      "regs": 21,
+      "smem": 1552,
+      "size": 2944
+    },
+    "gdn_verify_stripe_kernel<8>": {
+      "regs": 96,
+      "smem": 11392,
+      "size": 11136
+    },
+    "gdn_verify_terms_kernel<8>": {
+      "regs": 45,
+      "smem": 0,
+      "size": 21760
+    },
+    "gdn_verify_stripe_kernel<32>": {
+      "regs": 115,
+      "smem": 42496,
+      "size": 12672
+    },
+    "gdn_verify_terms_kernel<32>": {
+      "regs": 45,
+      "smem": 0,
+      "size": 21760
+    },
+    "gdn_verify_stripe_kernel<16>": {
+      "regs": 115,
+      "smem": 21760,
+      "size": 11520
+    },
+    "gdn_verify_terms_kernel<16>": {
+      "regs": 45,
+      "smem": 0,
+      "size": 21760
+    },
+    "gdn_verify_fused_kernel<16,64>": {
+      "regs": 97,
+      "smem": 25856,
+      "size": 14720
+    },
+    "gdn_verify_fused_kernel<8,64>": {
+      "regs": 97,
+      "smem": 13440,
+      "size": 12416
+    },
+    "gdn_verify_fused_kernel<16,128>": {
+      "regs": 98,
+      "smem": 42496,
+      "size": 21248
+    },
+    "gdn_verify_fused_kernel<8,128>": {
+      "regs": 98,
+      "smem": 21760,
+      "size": 17152
+    },
+    "gdn_verify_norm_q6_kernel<16>": {
+      "regs": 23,
+      "smem": 1040,
+      "size": 5248
+    },
+    "gdn_verify_coalesced_kernel<16>": {
+      "regs": 102,
+      "smem": 22784,
+      "size": 15488
+    },
+    "gdn_verify_norm_q6_kernel<8>": {
+      "regs": 23,
+      "smem": 1040,
+      "size": 5248
+    },
+    "gdn_verify_coalesced_kernel<8>": {
+      "regs": 102,
+      "smem": 12416,
+      "size": 12160
+    },
+    "gdn_tree_conv_narrow_kernel<16>": {
+      "regs": 48,
+      "smem": 9392,
+      "size": 54016
+    },
+    "gdn_tree_conv_narrow_kernel<8>": {
+      "regs": 44,
+      "smem": 5224,
+      "size": 47616
+    },
+    "gdn_verify_norm_kernel": {
+      "regs": 19,
+      "smem": 1040,
+      "size": 2432
+    },
+    "qsa_split_kv_gqa_kernel<2,false>": {
+      "regs": 72,
+      "smem": 33792,
+      "size": 38016
+    },
+    "qsa_split_kv_gqa_kernel<2,true>": {
+      "regs": 76,
+      "smem": 33792,
+      "size": 37248
+    },
+    "qsa_split_kv_gqa_kernel<1,false>": {
+      "regs": 72,
+      "smem": 33792,
+      "size": 43520
+    },
+    "qsa_split_kv_gqa_kernel<1,true>": {
+      "regs": 76,
+      "smem": 33792,
+      "size": 42752
+    },
+    "qsa_split_kv_gqa_kernel<0,false>": {
+      "regs": 72,
+      "smem": 33792,
+      "size": 40960
+    },
+    "qsa_split_kv_gqa_kernel<0,true>": {
+      "regs": 79,
+      "smem": 33792,
+      "size": 40192
+    },
+    "qsa_split_kv_gqa_kernel<3,false>": {
+      "regs": 68,
+      "smem": 33792,
+      "size": 41472
+    },
+    "qsa_split_kv_gqa_kernel<3,true>": {
+      "regs": 79,
+      "smem": 33792,
+      "size": 40704
+    },
+    "q6_stream_kernel<16,2>": {
+      "regs": 123,
+      "smem": 0,
+      "size": 11008
+    },
+    "q6_stream_kernel<16,1>": {
+      "regs": 96,
+      "smem": 0,
+      "size": 9088
+    },
+    "q6_stream_kernel<8,2>": {
+      "regs": 123,
+      "smem": 0,
+      "size": 11008
+    },
+    "q6_stream_kernel<8,1>": {
+      "regs": 96,
+      "smem": 0,
+      "size": 9088
+    },
+    "df_kv_planes_mma8_kernel<2>": {
+      "regs": 116,
+      "smem": 33792,
+      "size": 8448
+    },
+    "df_kv_planes_mma8_kernel<1>": {
+      "regs": 90,
+      "smem": 17408,
+      "size": 7168
+    },
+    "draft_bf16_mma8_kernel<2>": {
+      "regs": 79,
+      "smem": 0,
+      "size": 6784
+    },
+    "draft_bf16_mma8_kernel<1>": {
+      "regs": 72,
+      "smem": 0,
+      "size": 7040
+    },
+    "draft_planes_mma8_kernel<2>": {
+      "regs": 127,
+      "smem": 33792,
+      "size": 11904
+    },
+    "draft_planes_mma8_kernel<1>": {
+      "regs": 93,
+      "smem": 17408,
+      "size": 10880
+    },
+    "hc_up_from_split_kernel<2>": {
+      "regs": 108,
+      "smem": 43072,
+      "size": 30464
+    },
+    "hc_up_from_split_kernel<1>": {
+      "regs": 90,
+      "smem": 38944,
+      "size": 24320
+    },
+    "hc8_down_tc_splitk8_kernel<2,false,true,false>": {
+      "regs": 77,
+      "smem": 34368,
+      "size": 5888
+    },
+    "hc8_down_tc_splitk8_kernel<2,false,false,true>": {
+      "regs": 70,
+      "smem": 34368,
+      "size": 10112
+    },
+    "hc8_down_tc_splitk8_kernel<2,false,false,false>": {
+      "regs": 71,
+      "smem": 34368,
+      "size": 9984
+    },
+    "hc8_down_tc_splitk8_kernel<2,true,false,false>": {
+      "regs": 116,
+      "smem": 50176,
+      "size": 13696
+    },
+    "hc8_down_tc_splitk8_kernel<1,true,false,false>": {
+      "regs": 98,
+      "smem": 33792,
+      "size": 11904
+    },
+    "hc8_down_tc_splitk8_kernel<1,true,false,true>": {
+      "regs": 98,
+      "smem": 33792,
+      "size": 11904
+    },
+    "df_dyn_conv2_kernel": {
+      "regs": 22,
+      "smem": 0,
+      "size": 1536
+    },
+    "moe_deterministic_combine_kernel<true>": {
+      "regs": 40,
+      "smem": 0,
+      "size": 2816
+    },
+    "moe_fp4_grouped_mxf4_kernel<false,false>": {
+      "regs": 160,
+      "smem": 40192,
+      "size": 12544
+    },
+    "moe_fp4_grouped_mxf4_kernel<false,true>": {
+      "regs": 160,
+      "smem": 40192,
+      "size": 13312
+    },
+    "moe_fp4_quantize_kernel<1,512,false,false>": {
+      "regs": 40,
+      "smem": 0,
+      "size": 5504
+    },
+    "moe_fp4_grouped_mxf4_kernel<true,false>": {
+      "regs": 154,
+      "smem": 40192,
+      "size": 26752
+    },
+    "moe_fp4_quantize_kernel<4,2048,false,false>": {
+      "regs": 96,
+      "smem": 0,
+      "size": 16512
+    },
+    "moe_deterministic_combine_kernel<false>": {
+      "regs": 40,
+      "smem": 0,
+      "size": 1792
+    },
+    "moe_fp4_stream_kernel<false>": {
+      "regs": 106,
+      "smem": 40000,
+      "size": 7552
+    },
+    "moe_fp4_stream_kernel<true>": {
+      "regs": 114,
+      "smem": 20512,
+      "size": 11136
+    },
+    "moe_fp4_quantize_kernel<1,512,true,false>": {
+      "regs": 40,
+      "smem": 0,
+      "size": 6016
+    },
+    "moe_fp4_quantize_kernel<1,512,true,true>": {
+      "regs": 35,
+      "smem": 0,
+      "size": 3712
+    },
+    "moe_fp4_bulk_kernel<false,false,false,false,false,false,false>": {
+      "regs": 48,
+      "smem": 13832,
+      "size": 5120
+    },
+    "moe_fp4_bulk_kernel<false,false,false,true,false,false,false>": {
+      "regs": 44,
+      "smem": 13832,
+      "size": 4992
+    },
+    "moe_fp4_bulk_kernel<false,false,true,false,false,false,false>": {
+      "regs": 48,
+      "smem": 18440,
+      "size": 5248
+    },
+    "moe_fp4_bulk_kernel<false,false,true,true,false,false,false>": {
+      "regs": 44,
+      "smem": 18440,
+      "size": 5120
+    },
+    "moe_fp4_bulk_kernel<false,false,false,false,false,false,true>": {
+      "regs": 39,
+      "smem": 9736,
+      "size": 4608
+    },
+    "moe_fp4_bulk_kernel<false,false,false,true,false,false,true>": {
+      "regs": 38,
+      "smem": 9736,
+      "size": 4480
+    },
+    "moe_fp4_bulk_kernel<false,false,true,false,false,false,true>": {
+      "regs": 40,
+      "smem": 14344,
+      "size": 4864
+    },
+    "moe_fp4_bulk_kernel<false,false,true,true,false,false,true>": {
+      "regs": 39,
+      "smem": 14344,
+      "size": 4736
+    },
+    "moe_fp4_bulk_kernel<true,false,false,false,false,false,false>": {
+      "regs": 64,
+      "smem": 23816,
+      "size": 11008
+    },
+    "moe_fp4_bulk_kernel<true,false,false,true,false,false,false>": {
+      "regs": 64,
+      "smem": 23816,
+      "size": 10624
+    },
+    "moe_fp4_bulk_kernel<true,false,true,false,false,false,false>": {
+      "regs": 64,
+      "smem": 42504,
+      "size": 11136
+    },
+    "moe_fp4_bulk_kernel<true,false,true,true,false,false,false>": {
+      "regs": 64,
+      "smem": 42504,
+      "size": 10496
+    },
+    "moe_fp4_bulk_kernel<true,false,false,false,true,false,false>": {
+      "regs": 63,
+      "smem": 42504,
+      "size": 12032
+    },
+    "moe_fp4_bulk_kernel<true,false,false,false,false,false,true>": {
+      "regs": 63,
+      "smem": 23816,
+      "size": 8704
+    },
+    "moe_fp4_bulk_kernel<true,false,false,true,false,false,true>": {
+      "regs": 56,
+      "smem": 23816,
+      "size": 8448
+    },
+    "moe_fp4_bulk_kernel<true,false,true,false,false,false,true>": {
+      "regs": 64,
+      "smem": 42504,
+      "size": 8704
+    },
+    "moe_fp4_bulk_kernel<true,false,true,true,false,false,true>": {
+      "regs": 56,
+      "smem": 42504,
+      "size": 8448
+    },
+    "moe_fp4_bulk_kernel<true,false,false,false,true,false,true>": {
+      "regs": 64,
+      "smem": 42504,
+      "size": 10624
+    },
+    "moe_fp4_bulk_kernel<true,false,false,false,false,true,false>": {
+      "regs": 64,
+      "smem": 23816,
+      "size": 11008
+    },
+    "moe_fp4_bulk_kernel<true,false,false,true,false,true,false>": {
+      "regs": 64,
+      "smem": 23816,
+      "size": 10624
+    },
+    "moe_fp4_bulk_kernel<true,false,true,false,false,true,false>": {
+      "regs": 64,
+      "smem": 42504,
+      "size": 11136
+    },
+    "moe_fp4_bulk_kernel<true,false,true,true,false,true,false>": {
+      "regs": 64,
+      "smem": 42504,
+      "size": 10496
+    },
+    "moe_fp4_bulk_kernel<true,false,false,false,true,true,false>": {
+      "regs": 63,
+      "smem": 42504,
+      "size": 12032
+    },
+    "moe_fp4_bulk_kernel<true,false,false,false,false,true,true>": {
+      "regs": 63,
+      "smem": 23816,
+      "size": 8704
+    },
+    "moe_fp4_bulk_kernel<true,false,false,true,false,true,true>": {
+      "regs": 56,
+      "smem": 23816,
+      "size": 8448
+    },
+    "moe_fp4_bulk_kernel<true,false,true,false,false,true,true>": {
+      "regs": 64,
+      "smem": 42504,
+      "size": 8704
+    },
+    "moe_fp4_bulk_kernel<true,false,true,true,false,true,true>": {
+      "regs": 56,
+      "smem": 42504,
+      "size": 8448
+    },
+    "moe_fp4_bulk_kernel<true,false,false,false,true,true,true>": {
+      "regs": 64,
+      "smem": 42504,
+      "size": 10624
+    },
+    "moe_fp4_quantize_kernel<4,2048,true,false>": {
+      "regs": 96,
+      "smem": 0,
+      "size": 17408
+    },
+    "moe_fp4_quantize_kernel<4,2048,true,true>": {
+      "regs": 89,
+      "smem": 0,
+      "size": 8192
+    },
+    "moe_softmax_top8_and_shexp_gate_kernel<true>": {
+      "regs": 36,
+      "smem": 0,
+      "size": 13184
+    },
+    "moe_softmax_top8_and_shexp_gate_kernel<false>": {
+      "regs": 36,
+      "smem": 0,
+      "size": 11776
+    },
+    "moe_decode_routes_kernel<false>": {
+      "regs": 40,
+      "smem": 2624,
+      "size": 38400
+    },
+    "moe_decode_routes_kernel<true>": {
+      "regs": 40,
+      "smem": 2624,
+      "size": 36096
+    },
+    "bf16_router_kernel<256>": {
+      "regs": 155,
+      "smem": 33792,
+      "size": 27648
+    },
+    "bf16_router_kernel<512>": {
+      "regs": 87,
+      "smem": 33792,
+      "size": 26368
+    },
+    "moe_narrow_bulk_gate_up_swiglu_kernel": {
+      "regs": 61,
+      "smem": 24200,
+      "size": 13824
+    },
+    "moe_build_csr_tiles_kernel": {
+      "regs": 40,
+      "smem": 2112,
+      "size": 15872
+    },
+    "moe_prep_split8_f16_kernel": {
+      "regs": 24,
+      "smem": 1032,
+      "size": 3072
+    },
+    "moe_scalar_down_and_combine_kernel": {
+      "regs": 46,
+      "smem": 1120,
+      "size": 12928
+    },
+    "moe_scalar_gate_up_swiglu_kernel": {
+      "regs": 44,
+      "smem": 0,
+      "size": 12032
+    },
+    "df_candidate_walk_warp_kernel<32>": {
+      "regs": 32,
+      "smem": 0,
+      "size": 7936
+    },
+    "df_candidate_walk_warp_kernel<16>": {
+      "regs": 32,
+      "smem": 0,
+      "size": 5888
+    },
+    "draft_output<4>": {
+      "regs": 36,
+      "smem": 1120,
+      "size": 6144
+    },
+    "draft_shortlist<4,false,false,2>": {
+      "regs": 35,
+      "smem": 1120,
+      "size": 5120
+    },
+    "draft_shortlist<4,true,false,2>": {
+      "regs": 31,
+      "smem": 1120,
+      "size": 4608
+    },
+    "draft_shortlist<4,false,true,4>": {
+      "regs": 28,
+      "smem": 1120,
+      "size": 4608
+    },
+    "draft_shortlist<4,false,true,2>": {
+      "regs": 24,
+      "smem": 1120,
+      "size": 3968
+    },
+    "draft_output<8>": {
+      "regs": 35,
+      "smem": 1120,
+      "size": 5760
+    },
+    "draft_shortlist<8,false,false,2>": {
+      "regs": 35,
+      "smem": 1120,
+      "size": 5120
+    },
+    "draft_shortlist<8,true,false,2>": {
+      "regs": 31,
+      "smem": 1120,
+      "size": 4608
+    },
+    "draft_shortlist<8,false,true,4>": {
+      "regs": 28,
+      "smem": 1120,
+      "size": 4608
+    },
+    "draft_shortlist<8,false,true,2>": {
+      "regs": 24,
+      "smem": 1120,
+      "size": 3968
+    },
+    "draft_head_mma<1>": {
+      "regs": 40,
+      "smem": 0,
+      "size": 2176
+    },
+    "draft_head_mma<4>": {
+      "regs": 48,
+      "smem": 0,
+      "size": 4608
+    },
+    "draft_head_mma<2>": {
+      "regs": 39,
+      "smem": 0,
+      "size": 2944
+    },
+    "ple_bf16_kv_swiz_kernel<2>": {
+      "regs": 55,
+      "smem": 17408,
+      "size": 3712
+    },
+    "ple_bf16_kv_swiz_kernel<1>": {
+      "regs": 50,
+      "smem": 17408,
+      "size": 2816
+    },
+    "df_candidate_walk_direct_kernel": {
+      "regs": 47,
+      "smem": 1284,
+      "size": 12288
+    },
+    "df_candidate_walk_kernel": {
+      "regs": 24,
+      "smem": 0,
+      "size": 10752
+    },
+    "df_candidate_pair_scores_kernel": {
+      "regs": 40,
+      "smem": 0,
+      "size": 12288
+    },
+    "draft_blend_root": {
+      "regs": 39,
+      "smem": 7680,
+      "size": 7552
+    },
+    "draft_rescore": {
+      "regs": 39,
+      "smem": 4096,
+      "size": 4480
+    },
+    "draft_rescore_row": {
+      "regs": 45,
+      "smem": 3200,
+      "size": 2304
+    },
+    "draft_context_scores": {
+      "regs": 40,
+      "smem": 4096,
+      "size": 5248
+    },
+    "draft_final_topk_lse_reduce_kernel": {
+      "regs": 39,
+      "smem": 4100,
+      "size": 13952
+    },
+    "draft_exact_topk_lse_kernel": {
+      "regs": 60,
+      "smem": 0,
+      "size": 9216
+    },
+    "mtp_expert_down": {
+      "regs": 40,
+      "smem": 0,
+      "size": 2944
+    },
+    "mtp_pack_down": {
+      "regs": 18,
+      "smem": 0,
+      "size": 2560
+    },
+    "mtp_expert_gate": {
+      "regs": 40,
+      "smem": 0,
+      "size": 5888
+    },
+    "mtp_route": {
+      "regs": 34,
+      "smem": 1056,
+      "size": 7808
+    },
+    "mtp_attention_merge": {
+      "regs": 38,
+      "smem": 3076,
+      "size": 10112
+    },
+    "mtp_attention_parts": {
+      "regs": 48,
+      "smem": 9280,
+      "size": 6400
+    },
+    "mtp_norm_rope": {
+      "regs": 28,
+      "smem": 1312,
+      "size": 4608
+    },
+    "mtp_add_embedding": {
+      "regs": 12,
+      "smem": 0,
+      "size": 640
+    },
+    "mtp_commit_input": {
+      "regs": 24,
+      "smem": 0,
+      "size": 1408
+    },
+    "mtp_root_input": {
+      "regs": 20,
+      "smem": 0,
+      "size": 896
+    },
+    "mtp_bind_slot": {
+      "regs": 10,
+      "smem": 0,
+      "size": 384
+    },
+    "mtp_quantize_bf16_to_hc8": {
+      "regs": 21,
+      "smem": 0,
+      "size": 2048
+    }
+  },
+  "artifacts": {
+    "superfast": {
+      "sha256": "7c59f2646c1853040b306516dbbe514ddd1eaf2555484f00b3c4e600378d9d11",
+      "needed": [
+        "libz.so.1",
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ],
+      "link_map_sha256": "fd5e4fa470cb86766daeacb7797b6864dd9b722ce17fdc2bb4128488ac43d8cf"
+    },
+    "superfast-bench": {
+      "sha256": "f4d1cd9181c9ea7f14031f1d79252047df9296d8fd7c9a56b707402ebe4468e3",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ],
+      "link_map_sha256": "59ff8eff638d24e865287bdf909f1a3ecf8de46a838189a34cd663b7cef4ad49"
+    },
+    "test_direct": {
+      "sha256": "93c5a503cb44222fdf1f42e1b7135f0831f5149645369a2c0c4bb76d6cfa63b4",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_pack": {
+      "sha256": "96bba5b1981fcfa58714ad655669f97f3e2e0e83d6566c6fa3ae1386af8a3aca",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_tokenizer": {
+      "sha256": "fca4491af8aba32b4a4500b225f9db49cc474cfa96e26627be3ffd74d61cc853",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_tokenizer_http": {
+      "sha256": "a309c13706a7a2c88c97ffc1c10e6463f1c866842a0797eea1bcb30cb5f6211a",
+      "needed": [
+        "libz.so.1",
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_gemm_gpu": {
+      "sha256": "0ef2e411ace99ccdad713caf0c3ff5d5c9634eb7aa46e75c7f44d75c76aad09d",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_attn_gpu": {
+      "sha256": "71862c43cea36733f178d39958ab95c0763db23560245bcdb3fa179f5e279626",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_engine_spec_unit": {
+      "sha256": "89a5ee98687dabf0fefe732bd305fe87476ca0fb30809c69fc72bb375b6713e3",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    },
+    "test_engine": {
+      "sha256": "ce81270ab15a12e6de67b6cbd91bed3d4794cfb7a6adf23661ed058f0bf284e4",
+      "needed": [
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-aarch64.so.1"
+      ]
+    }
+  },
+  "runtime_maps": {
+    "ab-direct.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "tools-direct.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "m5/portable.resources.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "m5/c16.resources.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "m5/long128.resources.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "decode-trace.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "forward/r9/paired.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "forward/r9/portable.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "forward/r9/decode-trace.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "forward/r10/paired.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "forward/r10/portable.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "forward/r10/decode-trace.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "reverse/r10/paired.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "reverse/r10/portable.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "reverse/r10/decode-trace.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "reverse/r9/paired.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "reverse/r9/portable.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "reverse/r9/decode-trace.json": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "test-maps.json#test_direct": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "test-maps.json#test_pack": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "test-maps.json#test_tokenizer": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "test-maps.json#test_tokenizer_http": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libnss_mdns_minimal.so.2",
+      "libnss_mymachines.so.2",
+      "libnss_resolve.so.2",
+      "libstdc++.so.6.0.35",
+      "libz.so.1.4"
+    ],
+    "test-maps.json#test_gemm_gpu": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "test-maps.json#test_attn_gpu": [
+      "ld-linux-aarch64.so.1",
+      "ld.so.cache",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "test-maps.json#test_engine_spec_unit": [
+      "ld-linux-aarch64.so.1",
+      "ld.so.cache",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ],
+    "test-maps.json#test_engine": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libstdc++.so.6.0.35"
+    ]
+  }
+}

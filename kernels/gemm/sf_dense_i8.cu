@@ -106,6 +106,7 @@ void dense_i8_decode(Targets target, const uint2* __restrict__ x,
     for (int i = 0; i < 4; ++i) w[i] = out.q[wt * 128 + i * 32 + lane];
     float2 dw = out.scales[wt * 8 + lane / 4];
     pdl_wait();
+    pdl_launch_dependents();
     float4 acc{};
     for (int base = 0; base < groups; base += 8) {
         #pragma unroll
@@ -128,7 +129,6 @@ void dense_i8_decode(Targets target, const uint2* __restrict__ x,
         }
         __syncthreads();
     }
-    pdl_launch_dependents();
     if (warp < MT) store(out, warp * 8 + (lane & 3) * 2, r + lane / 4, M, acc);
 }
 

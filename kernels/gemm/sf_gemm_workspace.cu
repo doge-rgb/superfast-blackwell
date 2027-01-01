@@ -319,6 +319,44 @@ bool cache_draft_projections(const DFlash2Weights& df, GemmWeightCache& cache, c
     return cudaGetLastError() == cudaSuccess;
 }
 
+// Pre-swizzle Layer-1 PLE key/value BF16 matrices (~40 MiB) into exact 1.000x
+// MMA-fragment uint4 layout for 512-byte coalesced warp loads.
+bool cache_target_bf16(const ModelWeights& model, GemmWeightCache& cache, cudaStream_t stream) {
+    std::unordered_set<const void*> seen;
+    std::vector<const LinearWeight*> weights;
+    size_t bytes = 0;
+    auto add = [&](const LinearWeight& w) {
+        if (!w.data || w.dtype != TensorDType::BF16 || w.cols != kHiddenSize ||
+            w.rows <= 0 || (w.rows % 16) != 0) return;
+        if (seen.insert(w.data).second) {
+            weights.push_back(&w);
+            bytes += align256(static_cast<size_t>(w.rows) * w.cols * sizeof(uint16_t));
+        }
+    };
+    if (kPleLayer < kNumLayers && model.layers[kPleLayer].has_ple) {
+        add(model.layers[kPleLayer].ple.ple_key);
+        add(model.layers[kPleLayer].ple.ple_value);
+    }
+    if (!bytes) return true;
+
+    uint8_t* dst = nullptr;
+    const cudaError_t status = cudaMalloc(&dst, bytes);
+    if (status == cudaErrorMemoryAllocation) {
+        cudaGetLastError();
+        return true;
+    }
+    if (status != cudaSuccess) return false;
+    cache.device_allocs.push_back(dst);
+    for (const LinearWeight* w : weights) {
+        auto* q = reinterpret_cast<uint4*>(dst);
+        repack_draft_bf16_kernel<<<dim3(w->cols / 16, w->rows / 16), 32, 0, stream>>>(
+            static_cast<const uint16_t*>(w->data), q, w->cols);
+        cache.bf16_swiz_map.emplace(w->data, q);
+        dst += align256(static_cast<size_t>(w->rows) * w->cols * sizeof(uint16_t));
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 // A signed Q8 code q is approximated by (q & ~15) + 7. Pair adjacent K
 // blocks for each lane so the screen streams one uint4 per two IMMAs.
 __global__ void pack_target_centers(const uint4* __restrict__ full, uint4* __restrict__ centers) {
@@ -817,6 +855,10 @@ bool gemm_init_workspace(const ModelWeights& weights, int max_tokens, GemmWeight
     }
 
     if (out_cache && !cache_draft_projections(weights.dflash2, *cache, stream)) {
+        gemm_free_workspace(cache, d_ws);
+        return false;
+    }
+    if (out_cache && !cache_target_bf16(weights, *cache, stream)) {
         gemm_free_workspace(cache, d_ws);
         return false;
     }

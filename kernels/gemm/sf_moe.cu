@@ -7,6 +7,7 @@
 #include "sf_gemm_common.cuh"
 #include "sf_q6_prefill.cuh"
 #include <cstdlib>
+#include <type_traits>
 
 namespace sf::kernels {
 
@@ -69,6 +70,26 @@ __global__ void quantize_q6_swiglu_kernel(const float* __restrict__ gate,
     if (lane == 0) b.d = mx * (1.0f / 127.0f);
 }
 
+struct Q6WeightRange {
+    const uint8_t* base;
+    uint32_t bytes;
+};
+
+struct SharedExpertPrefetch {
+    Q6WeightRange gate, up, down;
+};
+
+Q6WeightRange q6_weight_range(const SwizzledQ6_K* w) {
+    if (!w || !w->ql_swiz) return {};
+    // The workspace carves ql, qh, sc, d in order. The first three planes
+    // use 2048, 1024, 256 bytes per 16x256 tile, so align256 adds no gaps.
+    const uint32_t tiles = (w->rows / 16) * (w->cols / 256);
+    const uint32_t bytes = tiles * 16 * sizeof(BlockQ6_K);
+    const auto end = reinterpret_cast<uintptr_t>(w->d_swiz) + tiles * 8 * sizeof(uint32_t);
+    if (reinterpret_cast<uintptr_t>(w->ql_swiz) + bytes != end) return {};
+    return {reinterpret_cast<const uint8_t*>(w->ql_swiz), bytes};
+}
+
 // Cold K=2048 BF16 router. One CTA per 16x8 output tile stages all
 // operands in registers. The consumer warp preserves the low-then-high
 // HMMA order of bf16_mma_hilo_kernel<1>, including the K=16 boundaries.
@@ -80,23 +101,62 @@ void bf16_router_kernel(const uint16_t* __restrict__ w,
                          float* __restrict__ y,
                          const uint16_t* __restrict__ gate,
                          float* __restrict__ scales, int M,
-                         SfQ8_1* __restrict__ scratch) {
+                         SfQ8_1* __restrict__ scratch, SharedExpertPrefetch weights_l2) {
     pdl_wait();
     pdl_launch_dependents();
     const int tid = threadIdx.x;
-    if constexpr (Threads == 512) {
-        // Staged narrow decode can share the first M packing CTAs with
-        // the scalar gates. Each uses one entire warp, as in the separate
-        // CTA. Two other warps pack independent k32 activation blocks.
-        constexpr int packed_grid = kNumExperts / 16 + kHiddenSize / 64;
-        const bool merged = gridDim.x == packed_grid;
+    {
+        // Staged narrow decode (M <= 8 on Threads=512, M=9..16 on Threads=256) packs
+        // Q6ActSlab<8/16> for shared gate/up and uses idle warps to L2-prefetch shared weights.
+        constexpr int pack_ctas = kHiddenSize / 64;
+        const bool merged = (Threads == 512) && (gridDim.x == kNumExperts / 16 + pack_ctas);
         const int pack = int(blockIdx.x) - kNumExperts / 16 - int(!merged);
         if (pack >= 0) {
-            if (tid < 64)
-                pack_q6_slab(x, reinterpret_cast<Q6ActSlab<8>*>(scratch),
-                             kHiddenSize, M, 2 * pack + tid / 32, 0, tid & 31);
-            else if (merged && tid < 96 && pack < M)
-                moe_compute_shexp_gate(gate, x, scales, pack, tid & 31);
+            if constexpr (Threads == 512) {
+                const int first_idle = merged ? 96 : 64;
+                if (tid < 64) {
+                    pack_q6_slab(x, reinterpret_cast<Q6ActSlab<8>*>(scratch),
+                                 kHiddenSize, M, 2 * pack + tid / 32, 0, tid & 31);
+                } else if (tid < first_idle) {
+                    if (pack < M) moe_compute_shexp_gate(gate, x, scales, pack, tid & 31);
+                } else {
+                    // Stripe whole cache lines across idle warps. Carry the line
+                    // index between ranges, never a pointer across allocations.
+                    const unsigned idle = Threads - first_idle;
+                    unsigned line = pack * idle + (tid - first_idle);
+                    auto prefetch = [&](Q6WeightRange range) {
+                        const unsigned lines = range.bytes / 128;
+                        #pragma unroll 1
+                        for (; line < lines; line += pack_ctas * idle)
+                            asm volatile("prefetch.global.L2 [%0];" :: "l"(range.base + line * 128));
+                        line -= lines;
+                    };
+                    prefetch(weights_l2.gate);
+                    prefetch(weights_l2.up);
+                    prefetch(weights_l2.down);
+                }
+            } else {
+                // Threads == 256 with gridDim.y == 2 (M in 9..16): 64 CTAs pack all 64 k32 blocks!
+                if (tid < 64) {
+                    pack_q6_slab(x, reinterpret_cast<Q6ActSlab<16>*>(scratch),
+                                 kHiddenSize, M, 2 * pack + int(blockIdx.y), 0, tid);
+                } else {
+                    constexpr unsigned idle = Threads - 64;
+                    const unsigned cta_id = static_cast<unsigned>(blockIdx.y) * pack_ctas + static_cast<unsigned>(pack);
+                    const unsigned stride = 2u * pack_ctas * idle;
+                    unsigned line = cta_id * idle + static_cast<unsigned>(tid - 64);
+                    auto prefetch = [&](Q6WeightRange range) {
+                        const unsigned lines = range.bytes / 128;
+                        #pragma unroll 1
+                        for (; line < lines; line += stride)
+                            asm volatile("prefetch.global.L2 [%0];" :: "l"(range.base + line * 128));
+                        line -= lines;
+                    };
+                    prefetch(weights_l2.gate);
+                    prefetch(weights_l2.up);
+                    prefetch(weights_l2.down);
+                }
+            }
             return;
         }
     }
@@ -1184,8 +1244,8 @@ void moe_fp4_quantize_kernel(const float* __restrict__ x,
 }
 
 // CTA 0 selects experts and builds the CSR from shared IDs. The remaining
-// CTAs pack the same layer input independently, two rows per CTA. Both
-// outputs become visible to the persistent gate/up grid after the DAG join.
+// CTAs pack the same layer input independently, two rows per CTA. Neither
+// output aliases the shared expert's Q8 slabs.
 template<bool OneTerm>
 __global__ __launch_bounds__(256)
 void moe_decode_routes_kernel(const float* __restrict__ logits, const float* __restrict__ x,
@@ -1227,8 +1287,8 @@ __device__ __forceinline__ float moe_sum_split8(const float partial[8][128], int
            ((partial[1][i] + partial[5][i]) + (partial[3][i] + partial[7][i]));
 }
 
-template<bool GateUp, bool Bf16Down = false, bool Pipeline = false, bool OneTerm = false, bool Duo = false>
-__global__ __launch_bounds__(256)
+template<bool GateUp, bool Bf16Down = false, bool Pipeline = false, bool OneTerm = false, bool Duo = false, bool EarlyTransfer = false, bool Max8 = false>
+__global__ __launch_bounds__(256, GateUp ? 4 : Max8 ? 6 : 5)
 void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
                          uint64_t expert_stride,
                          const int32_t* __restrict__ tile_expert,
@@ -1240,13 +1300,16 @@ void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
                          const uint8_t* __restrict__ scales,
                          const float* __restrict__ gs,
                          float* __restrict__ out_dst) {
-    pdl_wait();
-    pdl_launch_dependents();
+    if constexpr (!EarlyTransfer) {
+        pdl_wait();
+        pdl_launch_dependents();
+    }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     constexpr int K = GateUp ? kHiddenSize : kExpertFfSize;
     // Pair adjacent gate/up subtiles, reuse both terms of each
     // activation fragment and preserve the split-K accumulation order.
     constexpr int kTiles = Duo ? 2 : 1;
+    constexpr int kColTiles = Max8 ? 1 : 2;
     static_assert(!Duo || (GateUp && !Pipeline));
     constexpr int kRows = GateUp ? 8 : 16;
     constexpr int kSubTiles = (GateUp ? kExpertFfSize : kHiddenSize) / (kRows * kTiles);
@@ -1257,18 +1320,18 @@ void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
     static_assert(kBlocks == (GateUp ? 32 : 8) && kRowBytes % 16 == 0);
     constexpr int kStages = Pipeline ? 2 : 1;
     __shared__ __align__(128) uint8_t stages[kStages][kTiles * 16 * kPitch];
-    __shared__ float partial[GateUp ? 1 : 2][8][128];
+    __shared__ float partial[GateUp ? 1 : kColTiles][8][128];
     __shared__ __align__(8) uint64_t bar;
     static_assert(sizeof(stages) + sizeof(partial) + sizeof(bar) < 48 * 1024);
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int group = lane >> 2, c = lane & 3;
-    const int work = *num_tiles * kSubTiles;
-    if (static_cast<int>(blockIdx.x) >= work) return;
     if (tid == 7 * 32) {
         mb_init_1(&bar);
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     }
+    const int first = blockIdx.x;
+    const int work = *num_tiles * kSubTiles;
     __syncthreads();
 
     auto transfer = [&](int item, int slot) {
@@ -1293,11 +1356,16 @@ void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
         }
     };
 
-    if constexpr (Pipeline) transfer(blockIdx.x, 0);
+    // Only the route table and immutable weights are ready early. Even
+    // empty CTAs must acquire the parent before releasing the next grid.
+    if (first < work) transfer(first, 0);
+    if constexpr (EarlyTransfer) {
+        pdl_wait();
+        pdl_launch_dependents();
+    }
     uint32_t phase = 0;
-    for (int item = blockIdx.x; item < work; item += gridDim.x, phase ^= 1u) {
+    for (int item = first; item < work; item += gridDim.x, phase ^= 1u) {
         auto* stage = stages[Pipeline ? phase : 0];
-        if constexpr (!Pipeline) transfer(item, 0);
         const int ti = item / kSubTiles;
         const int r0 = (item % kSubTiles) * kRows * kTiles;
         const auto* base = experts_base + static_cast<uint64_t>(tile_expert[ti]) * expert_stride;
@@ -1312,22 +1380,24 @@ void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
             sx = gs[GateUp ? pair / kNumExpertsUsed : start + col];
         }
 
-        int tok[2];
+        int tok[kColTiles];
         #pragma unroll
-        for (int h = 0; h < 2; ++h) {
+        for (int h = 0; h < kColTiles; ++h) {
             const int t = group + 8 * h;
             const int pos = start + t;
             tok[h] = t < count ? (GateUp ? sorted_pairs[pos] / kNumExpertsUsed : pos) : -1;
         }
 
-        float acc[kTiles][2][4] = {};
-        #pragma unroll
+        float acc[kTiles][kColTiles][4] = {};
+        // Two row tiles and two column tiles already keep 16 accumulators
+        // live. Don't overlap four K steps in that register-limited case.
+        #pragma unroll (Duo && !Max8 ? 1 : kBlocks / 8)
         for (int j = 0; j < kBlocks / 8; ++j) {
             const int kb = warp + 8 * j;
-            uint4 b[2] = {};
-            uint2 sb[2] = {};
+            uint4 b[kColTiles] = {};
+            uint2 sb[kColTiles] = {};
             #pragma unroll
-            for (int h = 0; h < 2; ++h) {
+            for (int h = 0; h < kColTiles; ++h) {
                 if (tok[h] >= 0) {
                     if constexpr (OneTerm) {
                         const uint2 q = reinterpret_cast<const uint2*>(codes + tok[h] * (K / 2))[kb * 4 + c];
@@ -1356,27 +1426,26 @@ void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
             }
 
             #pragma unroll
-            for (int tile=0;tile<kTiles;++tile) {
-            // The A fragment interleaves rows g and g+8 for each K half.
-            // Even and odd lanes supply the corresponding four-byte scales.
-            const auto& lo = reinterpret_cast<const BlockNvfp4*>(stage + (16*tile+group) * kPitch)[kb];
-            const auto& hi = reinterpret_cast<const BlockNvfp4*>(stage + (16*tile+group + 8) * kPitch)[kb];
-            const auto* q0 = reinterpret_cast<const uint32_t*>(lo.qs);
-            const auto* q1 = reinterpret_cast<const uint32_t*>(hi.qs);
-            const uint32_t a[4] = {q0[c], q1[c], q0[c + 4], q1[c + 4]};
-            const auto* d = (lane & 1) ? hi.d : lo.d;
-            const uint32_t sa = sanitize_ue4m3_x4(*reinterpret_cast<const uint32_t*>(d));
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                if (h == 1 && count <= 8) break;
-                mma_nvfp4_m16n8k64_ue4m3(acc[tile][h], a, b[h].x, b[h].y, sa, sb[h].x);
-                if constexpr (!OneTerm)
-                    mma_nvfp4_m16n8k64_ue4m3(acc[tile][h], a, b[h].z, b[h].w, sa, sb[h].y);
+            for (int tile = 0; tile < kTiles; ++tile) {
+                // The A fragment interleaves rows g and g+8 for each K half.
+                // Even and odd lanes supply the corresponding four-byte scales.
+                const auto& lo = reinterpret_cast<const BlockNvfp4*>(stage + (16 * tile + group) * kPitch)[kb];
+                const auto& hi = reinterpret_cast<const BlockNvfp4*>(stage + (16 * tile + group + 8) * kPitch)[kb];
+                const auto* q0 = reinterpret_cast<const uint32_t*>(lo.qs);
+                const auto* q1 = reinterpret_cast<const uint32_t*>(hi.qs);
+                const uint32_t a[4] = {q0[c], q1[c], q0[c + 4], q1[c + 4]};
+                const auto* d = (lane & 1) ? hi.d : lo.d;
+                const uint32_t sa = sanitize_ue4m3_x4(*reinterpret_cast<const uint32_t*>(d));
+                #pragma unroll
+                for (int h = 0; h < kColTiles; ++h) {
+                    if (h == 1 && count <= 8) break;
+                    mma_nvfp4_m16n8k64_ue4m3(acc[tile][h], a, b[h].x, b[h].y, sa, sb[h].x);
+                    if constexpr (!OneTerm)
+                        mma_nvfp4_m16n8k64_ue4m3(acc[tile][h], a, b[h].z, b[h].w, sa, sb[h].y);
+                }
             }
         }
-
-        }
-        auto publish = [&](int h,int tile) {
+        auto publish = [&](int h, int tile) {
             float* p = partial[GateUp ? 0 : h][warp];
             #pragma unroll
             for (int i = 0; i < 4; ++i)
@@ -1388,33 +1457,57 @@ void moe_fp4_bulk_kernel(const uint8_t* __restrict__ experts_base,
         const int i = moe_partial_index(col & 7, row);
         if constexpr (GateUp) {
             #pragma unroll
-            for(int tile=0;tile<kTiles;++tile) {
-            if(tile) __syncthreads();
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                if (h == 1 && count <= 8) break;
-                if (h == 1) __syncthreads();
-                publish(h,tile);
-                __syncthreads();
-                if (col < count && col / 8 == h) {
-                    const float gate = moe_sum_split8(partial[0], i);
-                    const float up = moe_sum_split8(partial[0], i ^ 8);
-                    out_dst[dst * kExpertFfSize + r0 + tile*8 + row] =
-                        fast_silu(gate * (sx * tail.x)) * (up * (sx * tail.y));
+            for (int tile = 0; tile < kTiles; ++tile) {
+                if (tile) __syncthreads();
+                #pragma unroll
+                for (int h = 0; h < kColTiles; ++h) {
+                    if (h == 1 && count <= 8) break;
+                    if (h == 1) __syncthreads();
+                    publish(h, tile);
+                    __syncthreads();
+                    if (col < count && (Max8 || col / 8 == h)) {
+                        const float gate = moe_sum_split8(partial[0], i);
+                        const float up = moe_sum_split8(partial[0], i ^ 8);
+                        out_dst[dst * kExpertFfSize + r0 + tile * 8 + row] =
+                            fast_silu(gate * (sx * tail.x)) * (up * (sx * tail.y));
+                    }
                 }
             }
-        }
         } else {
-            publish(0,0);
-            if (count > 8) publish(1,0);
+            publish(0, 0);
+            if constexpr (!Max8) {
+                if (count > 8) publish(1, 0);
+            }
             __syncthreads();
             if (col < count) {
-                const float down = moe_sum_split8(partial[col / 8], i);
+                const float down = moe_sum_split8(partial[Max8 ? 0 : col / 8], i);
                 moe_store_down<Bf16Down>(out_dst, dst * kHiddenSize + r0 + row, down * (sx * tail.z));
             }
         }
+        if constexpr (!Pipeline) {
+            const int next = item + gridDim.x;
+            if (next < work) transfer(next, 0);
+        }
     }
 #endif
+}
+
+template<bool GateUp, bool EarlyTransfer>
+auto select_moe_bulk(int rows, bool pipeline, bool one_term, bool duo = false) {
+    auto select = [&](auto single) {
+        // Top-8 picks are distinct, so an expert gets at most one pair per row.
+        constexpr bool Max8 = decltype(single)::value;
+        if constexpr (GateUp) {
+            if (duo && !pipeline && !one_term)
+                return moe_fp4_bulk_kernel<true, false, false, false, true, EarlyTransfer, Max8>;
+        }
+        if (pipeline)
+            return one_term ? moe_fp4_bulk_kernel<GateUp, false, true, true, false, EarlyTransfer, Max8>
+                            : moe_fp4_bulk_kernel<GateUp, false, true, false, false, EarlyTransfer, Max8>;
+        return one_term ? moe_fp4_bulk_kernel<GateUp, false, false, true, false, EarlyTransfer, Max8>
+                        : moe_fp4_bulk_kernel<GateUp, false, false, false, false, EarlyTransfer, Max8>;
+    };
+    return rows <= 8 ? select(std::true_type{}) : select(std::false_type{});
 }
 
 // High-occupancy 4-warp (GateUp, 19 KiB smem -> 20 warps/SM) / 8-warp (Down, 38 KiB smem -> 16 warps/SM)
@@ -1865,7 +1958,15 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
             x_chunk != out_chunk && moe.shexp_gate.data && moe.shexp_up.data && moe.shexp_down.data &&
             moe.shexp_gate.dtype == TensorDType::Q6_K && moe.shexp_up.dtype == TensorDType::Q6_K &&
             moe.shexp_down.dtype == TensorDType::Q6_K;
+#ifdef SF_DIRECT
+        // Direct serializes QMDs in capture order. Keep router -> routes ->
+        // shared -> routed linear so every adjacent pair can use a latch.
+        constexpr bool parallel = false;
+        const char* pdl_opt = capture ? std::getenv("SF_MOE_PDL") : nullptr;
+        const bool narrow_pdl = capture && (!pdl_opt || std::atoi(pdl_opt) != 0);
+#else
         const bool parallel = capture && split_safe;
+#endif
         // Q6_K owns q8_act, so its branch cannot clobber the routed
         // expert's codes and scales in f16_act and f16_row_scale.
         static const bool allow_fusion = !std::getenv("SF_DISABLE_MOE_FUSION");
@@ -1879,19 +1980,17 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
         const bool one_gu = active && (one_term == 1 || one_term == 2);
         const bool one_dn = active && (one_term == 1 || one_term == 3);
         static const bool stage_inputs = !std::getenv("SF_DISABLE_ROUTER_PACK");
-        const bool can_stage = fused && stage_inputs && cur_m <= 8 && cache &&
+        const bool can_stage = fused && stage_inputs && cur_m <= 16 && cache &&
             moe.shexp_gate.cols == kHiddenSize && moe.shexp_up.cols == kHiddenSize &&
             moe.shexp_gate.rows == kSharedExpertFfSize && moe.shexp_up.rows == kSharedExpertFfSize &&
             !cache->find_projection(moe.shexp_gate);
         const auto* packed_gate = can_stage ? cache->find_q6k(moe.shexp_gate.data) : nullptr;
         const auto* packed_up = can_stage ? cache->find_q6k(moe.shexp_up.data) : nullptr;
         const bool stage = packed_gate && packed_up;
-        // Direct's tape builder checks single-producer, single-consumer
-        // adjacency after capture. Keep ordinary edges across CUDA forks.
-#ifdef SF_DIRECT
-        const char* pdl_opt = parallel ? std::getenv("SF_MOE_PDL") : nullptr;
-        const bool narrow_pdl = pdl_opt && std::atoi(pdl_opt) != 0;
-#endif
+        const auto& down = moe.shexp_down;
+        const auto* packed_down = cur_m <= 32 && cache && down.data && down.dtype == TensorDType::Q6_K &&
+                                  down.cols == kSharedExpertFfSize && down.rows == kHiddenSize
+                                ? cache->find_q6k(down.data) : nullptr;
         auto launch_narrow = [&](dim3 grid, dim3 block, auto kernel, auto... args) {
 #ifdef SF_DIRECT
             if (narrow_pdl) return launch_pdl(grid, block, stream, kernel, args...);
@@ -1906,15 +2005,19 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
         }
         if (narrow_router) {
             const char* opt = std::getenv("SF_ROUTER_48");
-            const bool merge = stage && opt && std::atoi(opt) != 0;
+            const bool merge = stage && cur_m <= 8 && opt && std::atoi(opt) != 0;
             const dim3 grid(kNumExperts / 16 + !merge + (stage ? kHiddenSize / 64 : 0), (cur_m + 7) / 8);
             const auto* w = static_cast<const uint16_t*>(moe.router.data);
+            const SharedExpertPrefetch weights_l2 = stage
+                ? SharedExpertPrefetch{q6_weight_range(packed_gate), q6_weight_range(packed_up),
+                                       q6_weight_range(packed_down)}
+                : SharedExpertPrefetch{};
             if (cur_m <= 8) {
                 launch_narrow(grid, 512, bf16_router_kernel<512>,
-                    w, x_chunk, ws.moe_logits, gate_w, ws.moe_shexp_scale, cur_m, ws.q8_act);
+                    w, x_chunk, ws.moe_logits, gate_w, ws.moe_shexp_scale, cur_m, ws.q8_act, weights_l2);
             } else {
                 launch_narrow(grid, 256, bf16_router_kernel<256>,
-                    w, x_chunk, ws.moe_logits, gate_w, ws.moe_shexp_scale, cur_m, ws.q8_act);
+                    w, x_chunk, ws.moe_logits, gate_w, ws.moe_shexp_scale, cur_m, ws.q8_act, weights_l2);
             }
             if (parallel && stage) {
                 // Both branches now depend on the router, which owns q8_act.
@@ -1982,16 +2085,12 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
                 launch_linear_pair(moe.shexp_gate, d_sh_gate, moe.shexp_up, d_sh_up,
                                    x_chunk, cur_m, cache, workspace, stream);
             }
-            const auto& down = moe.shexp_down;
-            const auto* swiz = cur_m <= 32 && cache && down.dtype == TensorDType::Q6_K &&
-                               down.cols == kSharedExpertFfSize && down.rows == kHiddenSize
-                             ? cache->find_q6k(down.data) : nullptr;
-            if (swiz) {
+            if (packed_down) {
                 constexpr int threads = 128;
                 static_assert(kSharedExpertFfSize % threads == 0);
                 launch_narrow(cur_m * kSharedExpertFfSize / threads, threads, quantize_q6_swiglu_kernel,
                     d_sh_gate, d_sh_up, ws.q8_act);
-                launch_q6_k_with_prequant(down, swiz, ws.q8_act, kSharedExpertFfSize / 32,
+                launch_q6_k_with_prequant(down, packed_down, ws.q8_act, kSharedExpertFfSize / 32,
                                           out_chunk, kHiddenSize, cur_m, stream);
             } else {
                 launch_swiglu_f32(d_sh_gate, d_sh_up, d_sh_gate, cur_m * kSharedExpertFfSize, stream);
@@ -2055,12 +2154,13 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
                 const bool pipe_gu = pipeline == 1 || pipeline == 2;
                 const bool pipe_dn = pipeline == 1 || pipeline == 3;
                 static const bool duo = std::getenv("SF_MOE_DUO") != nullptr;
-                const auto gu = duo && !one_gu && !pipe_gu ? moe_fp4_bulk_kernel<true,false,false,false,true> : one_gu
-                    ? (pipe_gu ? moe_fp4_bulk_kernel<true, false, true, true> : moe_fp4_bulk_kernel<true, false, false, true>)
-                    : (pipe_gu ? moe_fp4_bulk_kernel<true, false, true> : moe_fp4_bulk_kernel<true>);
-                const auto dn = one_dn
-                    ? (pipe_dn ? moe_fp4_bulk_kernel<false, false, true, true> : moe_fp4_bulk_kernel<false, false, false, true>)
-                    : (pipe_dn ? moe_fp4_bulk_kernel<false, false, true> : moe_fp4_bulk_kernel<false>);
+                // Only Direct's linear capture puts fused routes before down512.
+                // Overlap GateUp's first bulk transfer with down512, while keeping
+                // Down behind moe_fp4_quantize so 240+ bulk CTAs do not contend with M>8 quant.
+                const bool early_gu = capture && !parallel && fused && packed_down;
+                const auto gu = early_gu ? select_moe_bulk<true, true>(cur_m, pipe_gu, one_gu, duo)
+                                         : select_moe_bulk<true, false>(cur_m, pipe_gu, one_gu, duo);
+                const auto dn = select_moe_bulk<false, false>(cur_m, pipe_dn, one_dn);
                 launch_pdl((pipe_gu ? 2 : 4) * kBlackwellSms, 256, stream, gu,
                     moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
                     ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
@@ -2071,7 +2171,9 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
                                              : moe_fp4_quantize_kernel<1, kExpertFfSize, true>;
                 launch_pdl((n_pairs + 3) / 4, 128, stream, quant_dn,
                     ws.moe_routed_interm, codes, scales_dn, ws.f16_row_scale, n_pairs, nullptr, live_pairs);
-                launch_pdl((pipe_dn ? 4 : 5) * kBlackwellSms, 256, stream, dn,
+                // With one 4 KiB partial tile, Max8 Down fits six 8-warp CTAs per SM.
+                const int dn_ctas_per_sm = pipe_dn ? 4 : (cur_m <= 8 ? 6 : 5);
+                launch_pdl(dn_ctas_per_sm * kBlackwellSms, 256, stream, dn,
                     moe.experts_base, moe.expert_stride, ws.moe_tile_expert, ws.moe_tile_off,
                     ws.moe_tile_cnt, ws.moe_num_tiles, ws.moe_sorted_pairs,
                     codes, scales_dn, ws.f16_row_scale, ws.moe_routed_down);
