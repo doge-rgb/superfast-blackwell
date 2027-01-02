@@ -118,10 +118,11 @@ def readmes(first, second, save):
         path = ROOT/('README.zh-CN.md' if zh else 'README.md')
         source = text = path.read_text()
         for key, render in [('paired', first), ('m5', second)]:
-            start, end = f'<!-- round11-{key} -->', f'<!-- /round11-{key} -->'
+            start, end = f'<!-- {key}-table -->', f'<!-- /{key}-table -->'
             if save and start not in text:
-                for marker in (start, end):
-                    text = text.replace(marker.replace('round11','round10'), marker)
+                for old_prefix in ('round11', 'round10'):
+                    text = text.replace(f'<!-- {old_prefix}-{key} -->', start)
+                    text = text.replace(f'<!-- /{old_prefix}-{key} -->', end)
             check(text.count(start) == text.count(end) == 1 and text.index(start) < text.index(end),
                   f'bad {key} markers in {path.name}')
             text = text.split(start)[0] + start + '\n\n' + render(zh) + '\n' + end + text.split(end)[1]
