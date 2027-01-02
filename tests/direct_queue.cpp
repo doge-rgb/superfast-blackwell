@@ -77,6 +77,17 @@ int main() {
         for (unsigned j = 0; j < 512; ++j)
             assert(host[7 + j] == (j < 256 ? 0x5e : 0x6c));
     }
+    // Leave a complete eager pass outstanding. Reusing a stale argument
+    // buffer would either write to a previous offset or repeat its byte.
+    std::array<unsigned char, 2049> eager{};
+    for (int n : {255, 256, 257, 1024, 1025, 1536, 2048, 2049}) {
+        for (int i = 0; i < n; ++i)
+            assert(cudaMemsetAsync(tensor + i, i * 17 + n + (i >> 8), 1, stream) == cudaSuccess);
+        assert(cudaMemcpyAsync(eager.data(), tensor, n, cudaMemcpyDeviceToHost, stream) == cudaSuccess);
+        assert(cudaStreamSynchronize(stream) == cudaSuccess);
+        for (int i = 0; i < n; ++i)
+            assert(eager[i] == static_cast<unsigned char>(i * 17 + n + (i >> 8)));
+    }
     // Independent roots must wait on their predecessor, including when
     // the producer and consumer live in different scratch banks.
     uint64_t prev = 0;

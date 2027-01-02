@@ -25,6 +25,8 @@ __pycache__/
 /bench/results/round9/**/*.partial.json
 !/bench/results/round10/
 /bench/results/round10/**/*.partial.json
+!/bench/results/round11/
+/bench/results/round11/**/*.partial.json
 !/bench/results/round7/
 /bench/results/round7/**/*.partial.json
 !/bench/results/round6/

@@ -179,9 +179,8 @@ __global__ void __launch_bounds__(128) gdn_tree_conv_l2_kernel(
     }
     __syncthreads();
 
-    // The dedicated root kernel only handles M<=4. Larger
-    // independent batches also skip commit_gdn_conv_kernel, so their active
-    // rows must advance history here as well (one row per distinct slot).
+    // Independent batches skip commit_gdn_conv_kernel. Advance the history
+    // of each active slot exactly once, regardless of the recurrence kernel.
     const bool commit_conv = meta.speculative && meta.commit_gdn_root && meta.independent_roots;
     // All speculative rows read the original history and the same immutable
     // parent table. Non-speculative updates stay in one CTA per channel block.
@@ -883,10 +882,11 @@ __global__ void __launch_bounds__(128) gdn_verify_norm_q6_kernel(
 
 // One irrevocable row per slot. Keep only the 32 state elements owned by
 // this lane and write them back as soon as the stripe's delta is known.
+template<bool Coalesced>
 __global__ void __launch_bounds__(128, 8) gdn_roots_stripe_kernel(
-    float* __restrict__ states, int layer, const GdnVerifyRow* __restrict__ rows,
-    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
-    const float* __restrict__ gate, const float* __restrict__ beta, float* __restrict__ out
+    float* __restrict__ states, int layer, const GdnVerifyRow* rows,
+    const float* q, const float* k, const float* v,
+    const float* gate, const float* beta, float* __restrict__ out
 ) {
     pdl_wait();
     pdl_launch_dependents();
@@ -898,8 +898,8 @@ __global__ void __launch_bounds__(128, 8) gdn_roots_stripe_kernel(
     const int col0 = (blockIdx.x & 3) * 32;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    const int r0 = (lane >> 3) * 32;
-    const int c = warp * 8 + (lane & 7);
+    const int r0 = (Coalesced ? warp : (lane >> 3)) * 32;
+    const int c = Coalesced ? lane : warp * 8 + (lane & 7);
     const int col = col0 + c;
     const int head = m * kGdnVHeads + vh;
     const int qoff = (m * kGdnKHeads + vh % kGdnKHeads) * kGdnStateSize;
@@ -933,8 +933,25 @@ __global__ void __launch_bounds__(128, 8) gdn_roots_stripe_kernel(
     __syncthreads();
 
     float kv, o;
-    gdn_stripe_dots(s, reinterpret_cast<const float4*>(keys + r0),
-                    reinterpret_cast<const float4*>(queries + r0), lane & 7, kv, o);
+    if constexpr (Coalesced) {
+        // Warp i owns rows [32*i,32*i+32) of 32 consecutive state columns.
+        // Fold the four row slices in the same order as the tree verifier.
+        __shared__ float red_kv[4][32], red_o[4][32];
+        float ka = 0.0f, qa = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            ka = fmaf(s[j], keys[r0 + j], ka);
+            qa = fmaf(s[j], queries[r0 + j], qa);
+        }
+        red_kv[warp][lane] = ka;
+        red_o[warp][lane] = qa;
+        __syncthreads();
+        kv = ((red_kv[0][lane] + red_kv[1][lane]) + red_kv[2][lane]) + red_kv[3][lane];
+        o = ((red_o[0][lane] + red_o[1][lane]) + red_o[2][lane]) + red_o[3][lane];
+    } else {
+        gdn_stripe_dots(s, reinterpret_cast<const float4*>(keys + r0),
+                        reinterpret_cast<const float4*>(queries + r0), lane & 7, kv, o);
+    }
     const float delta = (values[c] - g * kv) * b;
     if (r0 == 0) {
         out[voff + col] = fmaf(kq, delta, g * o) * rsqrtf(static_cast<float>(kGdnStateSize));
@@ -2018,7 +2035,11 @@ bool launch_gdn_recurrent(
             return *v == '3' ? 3 : *v == '2' ? 2 : *v == '1' ? 1 : 0;
         return 3;
     }();
-    const bool roots = meta.speculative && meta.commit_gdn_root && meta.independent_roots && meta.M <= 4;
+    // The coalesced stripes pay for the separate norm pass on wide batches.
+    // Intermediate widths are faster with the fused tree recurrence.
+    const bool wide_roots = meta.M >= 32 && meta.M <= 64;
+    const bool roots = meta.speculative && meta.commit_gdn_root && meta.independent_roots &&
+        (meta.M <= 4 || wide_roots);
     const bool short_verify = meta.speculative && !meta.independent_roots && meta.M <= 32 &&
         pv.d_scratch_gdn_chunk && pv.gdn_chunk_bytes >= sizeof(GdnVerifyTerms<32>);
     const bool fused = verify_fusion && short_verify && meta.M <= 16;
@@ -2048,7 +2069,8 @@ bool launch_gdn_recurrent(
 
     // 3. Independent roots have no branching or state replay.
     if (roots) {
-        launch_pdl(dim3(4 * kGdnVHeads, meta.M), 128, stream, gdn_roots_stripe_kernel,
+        const auto kernel = wide_roots ? gdn_roots_stripe_kernel<true> : gdn_roots_stripe_kernel<false>;
+        launch_pdl(dim3(4 * kGdnVHeads, meta.M), 128, stream, kernel,
             pv.d_gdn_state, gdn_layer_idx, rows, d_qn, d_kn, d_v, d_gate, d_beta, d_y_out);
         launch_pdl(dim3(kGdnVHeads, meta.M), 128, stream, gdn_verify_norm_kernel,
             rows, d_z, w.ssm_norm, d_y_out);

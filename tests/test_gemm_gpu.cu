@@ -777,18 +777,23 @@ int main() {
         // Compare both split-K shapes to the unsplit 33-row prefill
         // projection, including partial tiles on either side of M=16.
         auto check_split = [&](const LinearWeight& w, const char* label) {
-            std::vector<float> ref(33 * w.rows), got(32 * w.rows);
+            std::vector<float> ref(33 * w.rows), got(33 * w.rows);
             launch_linear(w, dx, dy0, 33, q6_cache, q6_ws, stream);
             CHECK_CUDA(cudaMemcpyAsync(ref.data(), dy0, ref.size() * sizeof(float),
                                        cudaMemcpyDeviceToHost, stream));
             bool equal = true;
-            for (int m : {1, 2, 4, 8, 9, 16, 17, 24, 32}) {
+            // Exercise both narrow folds against the independent 33-row
+            // prefill schedule. A poisoned extra row catches padded stores.
+            for (int m : {1, 2, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 24, 32}) {
                 const size_t bytes = m * w.rows * sizeof(float);
-                CHECK_CUDA(cudaMemsetAsync(dy0, 0xff, bytes, stream));
+                const size_t extent = bytes + w.rows * sizeof(float);
+                CHECK_CUDA(cudaMemsetAsync(dy0, 0xff, extent, stream));
                 launch_linear(w, dx, dy0, m, q6_cache, q6_ws, stream);
-                CHECK_CUDA(cudaMemcpyAsync(got.data(), dy0, bytes, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaMemcpyAsync(got.data(), dy0, extent, cudaMemcpyDeviceToHost, stream));
                 CHECK_CUDA(cudaStreamSynchronize(stream));
                 equal &= std::memcmp(ref.data(), got.data(), bytes) == 0;
+                const auto* raw = reinterpret_cast<const uint8_t*>(got.data());
+                equal &= std::all_of(raw + bytes, raw + extent, [](uint8_t v) { return v == 0xff; });
             }
             check_cond(label, equal);
         };
@@ -907,7 +912,7 @@ int main() {
             const bool ready = gemm_init_workspace(model, 8, &cache, &workspace, nullptr, stream);
             check_cond("DFlash2 swizzled projection cache", ready && cache && cache->draft_projections.size() == 5);
             if (ready && cache) {
-                for (int M : {3, 5, 7, 8}) {
+                for (int M = 1; M <= 8; ++M) {
                     auto run = [&](GemmWeightCache* use_cache) {
                         std::vector<float> values(M * (2 * N0 + 2 * N1 + N2));
                         size_t offset = 0;
@@ -916,11 +921,17 @@ int main() {
                                                        cudaMemcpyDeviceToHost, stream));
                             offset += M * rows;
                         };
+                        // Poison cached output buffers so a missing component
+                        // cannot survive from the uncached reference launch.
+                        CHECK_CUDA(cudaMemsetAsync(dy0, 0xff, M * N0 * sizeof(float), stream));
+                        CHECK_CUDA(cudaMemsetAsync(dy1, 0xff, M * N1 * sizeof(float), stream));
+                        CHECK_CUDA(cudaMemsetAsync(dy2, 0xff, M * N2 * sizeof(float), stream));
                         launch_linear_triple(layer.q_proj, dy0, layer.k_proj, dy1, layer.v_proj, dy2,
                                              dx, M, use_cache, workspace, stream);
                         read(dy0, N0);
                         read(dy1, N1);
                         read(dy2, N2);
+                        CHECK_CUDA(cudaMemsetAsync(dy0, 0xff, M * N0 * sizeof(float), stream));
                         launch_linear(layer.down_proj, dx, dy0, M, use_cache, workspace, stream);
                         read(dy0, N0);
                         launch_linear(layer.attn_conv_proj, dx, dy1, M, use_cache, workspace, stream);
@@ -1235,6 +1246,52 @@ int main() {
                                std::memcmp(cached.data(), reference.data(), bytes) == 0);
                 }
                 if (!std::getenv("SF_HC_TF32")) {
+                    // M=24 uses the original unfused normalization, staged
+                    // down, standalone split reduction and separate up mix.
+                    // Compare the same rows at narrow widths, including M=1
+                    // with an HMMA reference shape instead of scalar dispatch.
+                    const auto ws = gemm_internal::make_workspace_view(scratch);
+                    auto snapshot = [&](int rows, const GemmWeightCache* view) {
+                        CHECK_CUDA(cudaMemcpyAsync(d_R68, h_R68.data(), rows * kHcDim * sizeof(float),
+                                                   cudaMemcpyHostToDevice, stream));
+                        const int poison = view ? 0xa5 : 0x5a;
+                        CHECK_CUDA(cudaMemsetAsync(d_mix68, poison, rows * kHiddenSize * sizeof(float), stream));
+                        CHECK_CUDA(cudaMemsetAsync(d_inj68, poison, rows * kHcCount * sizeof(float), stream));
+                        CHECK_CUDA(cudaMemsetAsync(ws.hc_lo, poison, rows * 8 * kHcLowRank * sizeof(float), stream));
+                        const bool q8 = launch_hc_read(hc, d_R68, d_bo68, d_pi68, d_mix68, d_inj68,
+                                                       rows, scratch, stream, nullptr, 0, 8, view, {}, true);
+                        if (!q8) gemm_internal::launch_quantize_q8_1(d_mix68, ws.q8_act, rows, kHiddenSize, stream);
+                        // Store a row at a time so the leading narrow rows
+                        // can be compared byte-for-byte, including all 8 splits.
+                        const size_t stride = sizeof(float) * (kHcDim + 1 + 8 * kHcLowRank + kHiddenSize + kHcCount)
+                                            + sizeof(uint16_t) * kHcDim
+                                            + sizeof(gemm_internal::SfQ8_1) * (kHiddenSize / 32);
+                        std::vector<uint8_t> result(rows * stride);
+                        size_t offset = 0;
+                        const auto save = [&](const auto* src, int count) {
+                            const size_t bytes = count * sizeof(*src);
+                            CHECK_CUDA(cudaMemcpy2DAsync(result.data() + offset, stride, src, bytes, bytes, rows,
+                                                        cudaMemcpyDeviceToHost, stream));
+                            offset += bytes;
+                        };
+                        save(d_R68, kHcDim);
+                        save(ws.f16_act, kHcDim);
+                        save(ws.f16_row_scale, 1);
+                        for (int s = 0; s < 8; ++s) save(ws.hc_lo + s * rows * kHcLowRank, kHcLowRank);
+                        save(d_mix68, kHiddenSize);
+                        save(d_inj68, kHcCount);
+                        save(ws.q8_act, kHiddenSize / 32);
+                        CHECK_CUDA(cudaStreamSynchronize(stream));
+                        return result;
+                    };
+                    const auto raw = snapshot(24, nullptr);
+                    for (int width : {1, 4, 5, 6, 8, 9, 10, 12, 15, 16}) {
+                        const auto got = snapshot(width, cache);
+                        char label[112];
+                        std::snprintf(label, sizeof(label), "HC8 M=%d residual, packed, scale, split, mix, injection, Q8 vs M=24 bitwise", width);
+                        check_cond(label, std::memcmp(got.data(), raw.data(), got.size()) == 0);
+                    }
+
                     // One BF16 write, a unit-gate update and a final FP32
                     // read. Compare the stored residual against host rounding.
                     auto* side = reinterpret_cast<uint16_t*>(gemm_internal::make_workspace_view(scratch).ple_norm_tmp);
@@ -1468,8 +1525,61 @@ int main() {
             }
             check_cond("Cached shared Q6_K SwiGLU and down projection match unfused bitwise", equal);
 
-            // Replay the parallel router and shared expert with a different
-            // mask each time. Poison the picks to catch a missing graph edge.
+            // Remove only the router entry to force the original projection,
+            // preserving the Q6 slab pack and the rest of the fused route.
+            bool exact = ready && cache && cache->find_bf16_swiz(moe.router);
+            if (exact) {
+                const auto ws = gemm_internal::make_workspace_view(workspace);
+                struct Probe {
+                    uint32_t logits[16 * kNumExperts];
+                    int32_t ids[16 * kNumExpertsUsed];
+                    float weights[16 * kNumExpertsUsed], gates[16];
+                };
+                uint8_t* mask = nullptr;
+                CHECK_CUDA(cudaMalloc(&mask, 16));
+                for (int rows = 1; rows <= 16; ++rows) {
+                    CHECK_CUDA(cudaMemsetAsync(mask, 1, rows, stream));
+                    if (rows > 1) CHECK_CUDA(cudaMemsetAsync(mask + rows - 1, 0, 1, stream));
+                    auto run = [&](const MoeLayerWeights& layer, int poison) {
+                        Probe p{};
+                        CHECK_CUDA(cudaMemsetAsync(ws.moe_logits, 0xff, sizeof(p.logits), stream));
+                        CHECK_CUDA(cudaMemsetAsync(ws.moe_shexp_scale, poison, sizeof(p.gates), stream));
+                        CHECK_CUDA(launch_moe_layer(layer, 0, dx, dy, rows, cache, workspace, stream, mask));
+                        auto read = [&](auto* dst, const auto* src, size_t n) {
+                            CHECK_CUDA(cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToHost, stream));
+                        };
+                        read(p.logits, ws.moe_logits, sizeof(p.logits));
+                        read(p.ids, ws.moe_topk_ids, rows * kNumExpertsUsed * sizeof(int32_t));
+                        read(p.weights, ws.moe_topk_w, rows * kNumExpertsUsed * sizeof(float));
+                        read(p.gates, ws.moe_shexp_scale, rows * sizeof(float));
+                        CHECK_CUDA(cudaStreamSynchronize(stream));
+                        return p;
+                    };
+                    for (bool tie : {false, true}) {
+                        if (tie) CHECK_CUDA(cudaMemsetAsync(dx, 0, kHiddenSize * sizeof(float), stream));
+                        auto entry = cache->bf16_swiz_map.extract(moe.router.data);
+                        const auto ref = run(moe, 0xa5);
+                        const auto ref_unstaged = run(shared, 0xa5);
+                        cache->bf16_swiz_map.insert(std::move(entry));
+                        const auto got = run(moe, 0xff);
+                        const auto unstaged = run(shared, 0xff);
+                        exact &= std::memcmp(&got, &ref, sizeof(Probe)) == 0;
+                        exact &= std::memcmp(&unstaged, &ref_unstaged, sizeof(Probe)) == 0;
+                        for (int i = rows * kNumExperts; i < 16 * kNumExperts; ++i)
+                            exact &= got.logits[i] == 0xffffffffu;
+                        if (tie) {
+                            for (int i = 0; i < kNumExpertsUsed; ++i) exact &= got.ids[i] == i;
+                            CHECK_CUDA(cudaMemcpyAsync(dx, hx.data(), kHiddenSize * sizeof(float),
+                                                       cudaMemcpyHostToDevice, stream));
+                        }
+                    }
+                }
+                CHECK_CUDA(cudaFree(mask));
+            }
+            check_cond("Swizzled BF16 router M=1..16 matches raw logits, ties, scales and padded routes bitwise", exact);
+
+            // Replay the cached router with a different mask each time.
+            // Use the raw, separate-gate router as the serial reference.
             if (ready && cache) {
                 ScopedFlag router("SF_ROUTER_48"), moe_pdl("SF_MOE_PDL");
                 moe_pdl.set("1");
@@ -1485,6 +1595,8 @@ int main() {
                     router.set("1");
                     CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
                     CHECK_CUDA(cudaMemsetAsync(picks, 0xff, rows * kNumExpertsUsed * sizeof(float), stream));
+                    CHECK_CUDA(cudaMemsetAsync(gemm_internal::make_workspace_view(workspace).moe_shexp_scale,
+                                               0xff, rows * sizeof(float), stream));
                     {
                         PdlScope scope(true);
                         CHECK_CUDA(launch_moe_layer(moe, 0, dx, dy, rows, cache, workspace, stream, mask,
@@ -1494,6 +1606,7 @@ int main() {
                     CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
                     CHECK_CUDA(cudaGraphInstantiate(&exec, graph, 0));
                     router.set("0");
+                    auto entry = cache->bf16_swiz_map.extract(moe.router.data);
                     for (int active : {rows, rows / 2, 0, 1}) {
                         CHECK_CUDA(cudaMemsetAsync(mask, 0, rows, stream));
                         if (active) CHECK_CUDA(cudaMemsetAsync(mask + rows - active, 1, active, stream));
@@ -1505,11 +1618,12 @@ int main() {
                         CHECK_CUDA(cudaStreamSynchronize(stream));
                         same &= std::memcmp(serial.data(), replay.data(), n) == 0;
                     }
+                    cache->bf16_swiz_map.insert(std::move(entry));
                     CHECK_CUDA(cudaGraphExecDestroy(exec));
                     CHECK_CUDA(cudaGraphDestroy(graph));
                 }
                 CHECK_CUDA(cudaFree(mask));
-                check_cond("MoE 48-CTA graph replay matches separate scalar gate across masks bitwise", same);
+                check_cond("MoE graph replay matches raw router and separate scalar gate across masks bitwise", same);
             }
             gemm_free_workspace(cache, workspace);
         }
@@ -2781,7 +2895,7 @@ int main() {
                         M, ms / iters, gbps, tflops);
         }
 
-        // Also benchmark Cold-L2 (16 distinct slabs = 69.6 MB > 24 MiB L2!) HC8 launch_hc_read across M=1,8,16,24,32,512!
+        // Also benchmark Cold-L2 (16 distinct slabs = 69.6 MB > 24 MiB L2!) HC8 launch_hc_read across narrow and wide dispatch boundaries.
         {
             constexpr int kHcSlabs = 16;
             const size_t dnc_sz = static_cast<size_t>(kHcLowRank) * kHcDim;
@@ -2827,7 +2941,7 @@ int main() {
                 bhc[s].has_inject = true;
             }
 
-            for (int M : {1, 8, 16, 24, 32, 512}) {
+            for (int M : {1, 6, 8, 9, 12, 15, 16, 24, 32, 512}) {
                 for (int w = 0; w < 8; ++w) launch_hc_read(bhc[w & (kHcSlabs - 1)], d_hcr, nullptr, nullptr, d_hcm, d_hci, M, q6w, stream);
                 CHECK_CUDA(cudaStreamSynchronize(stream));
                 const int iters = (M <= 32) ? 80 : 32;

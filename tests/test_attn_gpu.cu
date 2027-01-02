@@ -1089,21 +1089,29 @@ void run_suite_gdn(AttnStatePool* pool, cudaStream_t stream) {
         std::printf("[PASS] GDN trees match one-row replay and full verify bitwise across forks, padding, slots and commits\n");
     }
 
-    // Compare two successive independent batches against staged tree commits.
-    // Slot 1 is inactive. Row 23 exercises a mask bit past the first 16 warps.
-    {
-        constexpr int rows = 32, steps = 2, slots = 3, layer = 7;
+    // Force the full tree recurrence in the reference, then commit the
+    // staged convolution history separately. Include a live row at bit 63.
+    for (int rows : {8, 16, 32, 48, 64}) {
+        AttnStatePool reference{};
+        reference.view = pool->view;
+        reference.view.d_scratch_gdn_chunk = nullptr;
+        reference.view.gdn_chunk_bytes = 0;
+        constexpr int steps = 2, slots = 3, layer = 7;
         constexpr size_t slot_n = state_n + conv_n;
-        constexpr size_t output_n = rows * kGdnValueDim;
-        constexpr size_t step_n = output_n + slots * slot_n;
-        static_assert(rows * steps <= kPfLen && slots * slot_n <= kPfLen * kGdnConvChannels);
+        const size_t output_n = rows * kGdnValueDim;
+        const size_t step_n = output_n + slots * slot_n;
+        static_assert(kMaxTreeNodes * steps <= kPfLen && slots * slot_n <= kPfLen * kGdnConvChannels);
         std::vector<int32_t> slot(rows, 1), pos(steps * rows, -1);
         std::vector<uint8_t> active(rows, 0);
         std::vector<uint64_t> mask(rows);
         for (int m = 0; m < rows; ++m) mask[m] = 1ULL << m;
-        const std::vector<int32_t> roots{0, 23};
+        const std::vector<int32_t> roots{0, rows - 1};
         slot[0] = 2;
-        slot[23] = 0;
+        slot[rows - 1] = 0;
+        slot[3] = slot[0];  // Production padding can alias a live slot.
+        // Slot 1 has no live rows. Exercise each padding condition alone.
+        active[1] = 1;
+        for (int t = 0; t < steps; ++t) pos[t * rows + 2] = 10 + t;
         for (int row : roots) {
             active[row] = 1;
             for (int t = 0; t < steps; ++t) pos[t * rows + row] = 8 + row + t;
@@ -1137,8 +1145,8 @@ void run_suite_gdn(AttnStatePool* pool, cudaStream_t stream) {
                 const int off = t * rows;
                 meta.d_pos = d_pos + off;
                 CUDA_CHECK(cudaMemsetAsync(d_py, 0xff, output_n * sizeof(float), stream));
-                launch_gdn_sequence(gw, layer, pool, d_px + off * kHiddenSize, d_pqkv + off * kGdnConvChannels,
-                                    d_pz + off * kGdnValueDim, d_py, meta, stream);
+                launch_gdn_sequence(gw, layer, independent ? pool : &reference, d_px + off * kHiddenSize,
+                                    d_pqkv + off * kGdnConvChannels, d_pz + off * kGdnValueDim, d_py, meta, stream);
                 for (size_t i = 0; i < roots.size(); ++i) {
                     const int row = roots[i];
                     launch_attn_commit_accepted(pool, slot[row], pos[off + row], d_rows + i, nullptr, 1,
@@ -1160,14 +1168,28 @@ void run_suite_gdn(AttnStatePool* pool, cudaStream_t stream) {
         };
         const auto staged = run(false);
         const auto direct = run(true);
+        // Both paths share convolution staging. Independently check that
+        // neither path advanced the slot assigned only to padded rows.
+        std::vector<float> inactive(slot_n);
+        CUDA_CHECK(cudaMemcpy(inactive.data(), d_pqkv + slot_n, slot_n * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+        for (int t = 0; t < steps; ++t) {
+            const size_t off = t * step_n + output_n + slot_n;
+            if (std::memcmp(direct.data() + off, inactive.data(), slot_n * sizeof(float))) {
+                std::fprintf(stderr, "FAIL: GDN inactive slot changed at M=%d step=%d\n", rows, t);
+                std::exit(1);
+            }
+        }
         for (size_t i = 0; i < staged.size(); ++i) {
             const size_t j = i % step_n;
+            const size_t row = j / kGdnValueDim;
+            const bool padded = j < output_n && (!active[row] || pos[(i / step_n) * rows + row] < 0);
             if (!std::isfinite(staged[i]) || std::memcmp(&staged[i], &direct[i], sizeof(float)) ||
-                (j < output_n && !active[j / kGdnValueDim] && direct[i] != 0.0f)) {
+                (padded && direct[i] != 0.0f)) {
                 const char* field = j < output_n ? "output" :
                     ((j - output_n) % slot_n < state_n ? "recurrent state" : "conv history");
-                std::fprintf(stderr, "FAIL: GDN independent roots %s mismatch at step %zu index %zu\n",
-                             field, i / step_n, j);
+                std::fprintf(stderr, "FAIL: GDN independent roots M=%d %s mismatch at step %zu index %zu\n",
+                             rows, field, i / step_n, j);
                 std::exit(1);
             }
         }
@@ -1177,7 +1199,7 @@ void run_suite_gdn(AttnStatePool* pool, cudaStream_t stream) {
         CUDA_CHECK(cudaFree(d_parent_idx));
         CUDA_CHECK(cudaFree(d_tree_mask));
         CUDA_CHECK(cudaFree(d_active_row));
-        std::printf("[PASS] GDN independent roots (M=32, slots 2 and 0, two steps) bitwise outputs, state and conv history\n");
+        std::printf("[PASS] GDN independent roots M=%d, two steps, bitwise outputs, state and conv history\n", rows);
     }
 
     // Benchmark 30-layer GDN prefill equivalent throughput at M = 2048

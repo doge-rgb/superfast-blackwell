@@ -232,6 +232,116 @@ void bf16_router_kernel(const uint16_t* __restrict__ w,
     }
 }
 
+// One CTA owns a 16 x 8 logit tile. Four warps stream consecutive K16
+// panels into alternating buffers. Only the consumer warp owns the running
+// accumulator, preserving the original order across all 128 K steps.
+__global__ __launch_bounds__(128, 4)
+void bf16_swiz_router_kernel(const uint4* __restrict__ w, const float* x, float* __restrict__ y,
+                              const uint16_t* __restrict__ gate, float* __restrict__ scales, int M,
+                              SfQ8_1* __restrict__ scratch, SharedExpertPrefetch weights_l2) {
+    constexpr int steps = 16, threads = 128, slots = steps * 32;
+    constexpr int panels = kHiddenSize / (16 * steps);
+    constexpr int tiles = kNumExperts / 16, packs = kHiddenSize / 64;
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int rt = blockIdx.x, mt = blockIdx.y;
+    const int m0 = mt * 8;
+    const uint4* weight = rt < tiles ? w + rt * panels * slots : nullptr;
+    if (rt < tiles) {
+        #pragma unroll
+        for (int i = tid; i < panels * slots / 8; i += threads)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(weight + i * 8));
+    }
+    pdl_wait();
+    pdl_launch_dependents();
+    if (rt >= tiles) {
+        if (gridDim.x == tiles + 1) {
+            for (int m = m0 + tid / 32; m < min(m0 + 8, M); m += 4)
+                moe_compute_shexp_gate(gate, x, scales, m, lane);
+        } else if (tid < 64) {
+            const int kb = 2 * (rt - tiles);
+            if (M <= 8)
+                pack_q6_slab(x, reinterpret_cast<Q6ActSlab<8>*>(scratch),
+                             kHiddenSize, M, kb + tid / 32, 0, lane);
+            else
+                pack_q6_slab(x, reinterpret_cast<Q6ActSlab<16>*>(scratch),
+                             kHiddenSize, M, kb + mt, 0, tid);
+        } else {
+            const int pack = rt - tiles + mt * packs;
+            unsigned line = pack * 64 + (tid - 64);
+            auto prefetch = [&](Q6WeightRange range) {
+                const unsigned lines = range.bytes / 128;
+                #pragma unroll 1
+                for (; line < lines; line += packs * gridDim.y * 64)
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(range.base + line * 128));
+                line -= lines;
+            };
+            prefetch(weights_l2.gate);
+            prefetch(weights_l2.up);
+            prefetch(weights_l2.down);
+            if (tid < 96 && pack < M)
+                moe_compute_shexp_gate(gate, x, scales, pack, lane);
+        }
+        return;
+    }
+
+    __shared__ uint4 weights[2][slots], activation[2][slots];
+    const float* row = x + min(m0 + lane / 4, M - 1) * kHiddenSize + 4 * (lane & 3);
+    float4 raw[slots / threads];
+    auto stage = [&](int panel) {
+        #pragma unroll
+        for (int i = 0; i < slots / threads; ++i) {
+            const int slot = i * threads + tid;
+            cp_async16_cg(&weights[panel & 1][slot], weight + panel * slots + slot);
+            raw[i] = *reinterpret_cast<const float4*>(row + (panel * steps + slot / 32) * 16);
+        }
+        cp_async_commit();
+    };
+    auto publish = [&](int panel) {
+        #pragma unroll
+        for (int i = 0; i < slots / threads; ++i) {
+            auto pair = [](float u, float v) {
+                const __nv_bfloat162 hi = __floats2bfloat162_rn(u, v);
+                const float2 f = __bfloat1622float2(hi);
+                const __nv_bfloat162 lo = __floats2bfloat162_rn(u - f.x, v - f.y);
+                return make_uint2(*reinterpret_cast<const uint32_t*>(&lo),
+                                  *reinterpret_cast<const uint32_t*>(&hi));
+            };
+            const uint2 b0 = pair(raw[i].x, raw[i].y), b1 = pair(raw[i].z, raw[i].w);
+            activation[panel & 1][i * threads + tid] = make_uint4(b0.x, b1.x, b0.y, b1.y);
+        }
+    };
+    float acc[4] = {};
+    stage(0);
+    publish(0);
+    #pragma unroll 1
+    for (int panel = 0; panel < panels; ++panel) {
+        cp_async_wait<0>();
+        __syncthreads();
+        if (panel + 1 < panels) stage(panel + 1);
+        if (tid < 32) {
+            #pragma unroll
+            for (int i = 0; i < steps; ++i) {
+                const uint4 a = weights[panel & 1][i * 32 + lane];
+                const uint4 b = activation[panel & 1][i * 32 + lane];
+                mma_bf16_m16n8k16(acc, a.x, a.y, a.z, a.w, b.x, b.y);
+                mma_bf16_m16n8k16(acc, a.x, a.y, a.z, a.w, b.z, b.w);
+            }
+        }
+        if (panel + 1 < panels) publish(panel + 1);
+    }
+    if (tid < 32) {
+        #pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int m = m0 + 2 * (lane & 3) + t;
+            if (m < M) {
+                const int idx = m * kNumExperts + rt * 16 + lane / 4;
+                y[idx] = acc[t];
+                y[idx + 8] = acc[t + 2];
+            }
+        }
+    }
+}
+
 // Wide 256-way router. Share each rounded activation and its residual
 // across all expert rows in the CTA, with one packed vector per K=4.
 // The K order and low-then-high products match bf16_mma_hilo_kernel.
@@ -2008,11 +2118,21 @@ cudaError_t launch_moe_layer(const MoeLayerWeights& moe, int layer_idx, const fl
             const bool merge = stage && cur_m <= 8 && opt && std::atoi(opt) != 0;
             const dim3 grid(kNumExperts / 16 + !merge + (stage ? kHiddenSize / 64 : 0), (cur_m + 7) / 8);
             const auto* w = static_cast<const uint16_t*>(moe.router.data);
-            const SharedExpertPrefetch weights_l2 = stage
+            SharedExpertPrefetch weights_l2 = stage
                 ? SharedExpertPrefetch{q6_weight_range(packed_gate), q6_weight_range(packed_up),
                                        q6_weight_range(packed_down)}
                 : SharedExpertPrefetch{};
-            if (cur_m <= 8) {
+            const auto* swiz = cur_m <= 16 && cache ? cache->find_bf16_swiz(moe.router) : nullptr;
+            if (swiz) {
+#ifdef SF_DIRECT
+                // The captured 40-layer chain favors all three matrices
+                // at M=3..7 and less traffic outside that range.
+                if (cur_m <= 2 || cur_m >= 8) weights_l2.down = {};
+#endif
+                const dim3 sw_grid(kNumExperts / 16 + (stage ? kHiddenSize / 64 : 1), grid.y);
+                launch_narrow(sw_grid, 128, bf16_swiz_router_kernel,
+                    swiz, x_chunk, ws.moe_logits, gate_w, ws.moe_shexp_scale, cur_m, ws.q8_act, weights_l2);
+            } else if (cur_m <= 8) {
                 launch_narrow(grid, 512, bf16_router_kernel<512>,
                     w, x_chunk, ws.moe_logits, gate_w, ws.moe_shexp_scale, cur_m, ws.q8_act, weights_l2);
             } else {

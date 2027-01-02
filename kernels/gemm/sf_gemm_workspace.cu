@@ -319,9 +319,10 @@ bool cache_draft_projections(const DFlash2Weights& df, GemmWeightCache& cache, c
     return cudaGetLastError() == cudaSuccess;
 }
 
-// Pre-swizzle Layer-1 PLE key/value BF16 matrices (~40 MiB) into exact 1.000x
-// MMA-fragment uint4 layout for 512-byte coalesced warp loads.
-bool cache_target_bf16(const ModelWeights& model, GemmWeightCache& cache, cudaStream_t stream) {
+// Keep PLE key/value and the target routers in separate optional slabs so
+// that a missing router allocation cannot take out the PLE cache.
+bool cache_target_bf16(const ModelWeights& model, GemmWeightCache& cache, cudaStream_t stream,
+                       bool routers) {
     std::unordered_set<const void*> seen;
     std::vector<const LinearWeight*> weights;
     size_t bytes = 0;
@@ -333,7 +334,10 @@ bool cache_target_bf16(const ModelWeights& model, GemmWeightCache& cache, cudaSt
             bytes += align256(static_cast<size_t>(w.rows) * w.cols * sizeof(uint16_t));
         }
     };
-    if (kPleLayer < kNumLayers && model.layers[kPleLayer].has_ple) {
+    if (routers) {
+        for (const auto& layer : model.layers)
+            if (layer.moe.router.rows == kNumExperts) add(layer.moe.router);
+    } else if (kPleLayer < kNumLayers && model.layers[kPleLayer].has_ple) {
         add(model.layers[kPleLayer].ple.ple_key);
         add(model.layers[kPleLayer].ple.ple_value);
     }
@@ -858,7 +862,8 @@ bool gemm_init_workspace(const ModelWeights& weights, int max_tokens, GemmWeight
         gemm_free_workspace(cache, d_ws);
         return false;
     }
-    if (out_cache && !cache_target_bf16(weights, *cache, stream)) {
+    if (out_cache && (!cache_target_bf16(weights, *cache, stream, /*routers=*/false) ||
+                      !cache_target_bf16(weights, *cache, stream, /*routers=*/true))) {
         gemm_free_workspace(cache, d_ws);
         return false;
     }
